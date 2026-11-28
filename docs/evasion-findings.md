@@ -312,6 +312,55 @@ A test that SKIPs because the hook does not fire is only safe if something
 else is loud. The nightly systemd job asserts a nonzero hit count on its
 kernel legs; a bare SKIP from `test_bulk_write.sh` must never be read as
 "the heuristic was validated on this kernel".
+### Known limit: created files, unlink, and temp-file rename-over
+
+The rapid-write counter distinguishes files that an open **created** from
+opens that modify pre-existing files (#256): bulk extraction (tar, unzip,
+rpm, git checkout) creates hundreds of new files, so those opens are
+counted in a separate ring that logs (`event=bulk-create`) instead of
+killing. The standalone kill is preserved for writes to existing files.
+
+Two evasion shapes follow from that split:
+
+1. **Create then unlink the original.** A process writes **new** files and
+   unlinks the originals, without an extension-append rename. It is not
+   caught by the rapid-write kill (new files only log) and not caught by
+   the rename heuristic (no rename of that shape).
+2. **Write a temp file then rename it over the original.** This is a real
+   regression against the merge base: before #263 the `.tmp` creations
+   fed the rapid-write kill counter, so this shape was caught. Now they
+   only log, and `is_extension_append_rename()` deliberately rejects
+   `.tmp -> fN` because the new basename is shorter. No unlink is needed.
+
+Both gaps are accepted for the kill path. Closing either needs a signal
+beyond simple event counting — for example correlating creation with a
+later unlink or replacement — and neither is claimed to be solved here.
+The second shape now has **visibility instead of detection**: the
+`security_inode_rename` kprobe counts renames that replace an existing
+regular file and emits one `event=bulk-replace` line per process
+incarnation, with **no kill path**. Killing here would reproduce #256 for
+rsync, rpm/dpkg and git, which replace thousands of files this way; the
+hash-keyed trust list ships empty and offers no default protection. tar
+and unzip do not rename at all and are unaffected.
+
+`cp -r` over an existing tree still overwrites pre-existing files and can
+trip the in-place counter; that is deliberate, since it is the same
+shape as an in-place encryption pass.
+
+**Probe dependency on thin-LTO kernels.** `event=bulk-replace` logging
+and the rename-based self-delete correlation (#233) both depend on the
+`security_inode_rename` kprobe firing. The extension-append rename kill
+does **not** — it runs off the syscall rename hooks. On Clang thin-LTO
+builds `security_inode_rename` may be inlined into `vfs_rename`, in which
+case the probe never fires and both this logging and the
+self-delete-by-rename check are silently dead there. The module exposes
+`/sys/module/av/parameters/av_inode_rename_hits` so this can be checked
+honestly rather than assumed: on the tested 7.3.6-3-cachyos host the
+rename probe **did** fire (a 120-rename burst advanced the counter by
+120 and produced one `bulk-replace` line), even though the *file-open*
+probe on that same host was dead before #265. If a kernel does show a
+dead rename probe, the #265 approach (probe `vfs_rename` instead) is the
+likely remedy.
 
 ## Overall takeaways for the report
 

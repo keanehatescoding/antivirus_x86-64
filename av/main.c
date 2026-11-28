@@ -1928,7 +1928,7 @@ static void av_fileopen_work_fn(struct work_struct *w) {
   av_behavior_check_openat_preclassified(fw->pid, abs_path, fw->flags,
                                          fw->target_pid, sensitive,
                                          fw->pseudo, fw->noise,
-                                         fw->path_hash);
+                                         fw->path_hash, fw->created);
   kfree(buf);
   path_put(&fw->path);
   put_pid(fw->target_pid);
