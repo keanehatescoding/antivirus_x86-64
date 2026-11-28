@@ -1609,6 +1609,13 @@ void av_behavior_record_exec(pid_t pid, const char *path,
       e->recent_path_filled = 0;
       e->recent_rename_next = 0;
       e->recent_rename_filled = 0;
+      /* #256: the creation-only window and its one-shot log flag belong
+       * to this task incarnation too. Without the reset, a recycled pid
+       * inherits a full creation ring and an already-set flag, so its
+       * first burst is neither counted nor logged. */
+      e->recent_created_next = 0;
+      e->recent_created_filled = 0;
+      e->bulk_create_logged = false;
     }
   }
   mutex_unlock(&behavior_lock);
