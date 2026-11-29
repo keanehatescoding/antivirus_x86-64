@@ -493,6 +493,24 @@ static inline void av_open_hook_count_hit(void) {
   else
     atomic64_inc(&av_open_probe_test_hits);
 }
+/* Read-only liveness counter for the security_inode_rename kprobe. On
+ * thin-LTO kernels the symbol can be inlined into vfs_rename and the probe
+ * never fires, which would leave both the #263 bulk-replace log AND the
+ * rename-based self-delete check (#233) silently dead. Tests read this
+ * before/after a known rename so a missing event can be reported as an
+ * honest SKIP rather than a pass. */
+static atomic_t av_inode_rename_hits = ATOMIC_INIT(0);
+
+static int av_inode_rename_hits_get(char *buffer,
+                                    const struct kernel_param *kp) {
+  return sprintf(buffer, "%d\n", atomic_read(&av_inode_rename_hits));
+}
+static const struct kernel_param_ops av_inode_rename_hits_ops = {
+    .get = av_inode_rename_hits_get,
+};
+module_param_cb(av_inode_rename_hits, &av_inode_rename_hits_ops, NULL, 0444);
+MODULE_PARM_DESC(av_inode_rename_hits,
+                 "security_inode_rename kprobe hits since load (read-only; zero after a known rename means the probe is dead on this kernel)");
 
 static inline bool av_work_admit_capped(unsigned int cap) {
   if (atomic_inc_return(&av_inflight_work) > cap) {
@@ -1645,6 +1663,67 @@ static int handler_pre_inode_unlink(struct kprobe *p, struct pt_regs *regs) {
   return 0;
 }
 
+/* ---- #263: log-only bulk-replacement accounting -----------------------
+ * security_inode_rename sees EVERY rename in the system, including the
+ * thousands of temp-file replacements a package update or rsync performs.
+ * This work item feeds only the new log-only ring in behavior.c;
+ * av_behavior_check_rename() stays on the syscall-hook path, so each
+ * replacement is counted exactly once and no kill path is touched.
+ *
+ * The cheap checks (RENAME_EXCHANGE, positive target dentry, regular
+ * source) run in the atomic pre-handler BEFORE admission or allocation.
+ * Allocation is GFP_ATOMIC and a failure just drops the event: a log-only
+ * signal can tolerate loss and must never delay or fail the rename. Path
+ * rendering mirrors schedule_selfdel_work(): dentry_path_raw() is RCU-walk
+ * and seqlock based, safe in atomic context, and gives the path WITHIN the
+ * dentry's filesystem - it can be mount-relative, not absolute. */
+struct av_replace_work {
+  struct work_struct work;
+  pid_t tgid;
+  char *path; /* PATH_MAX, dentry_path_raw() fallback */
+};
+
+static void av_replace_work_fn(struct work_struct *w) {
+  struct av_replace_work *rw = container_of(w, struct av_replace_work, work);
+
+  av_behavior_note_replace(rw->tgid, rw->path);
+  kfree(rw->path);
+  kfree(rw);
+  av_work_release();
+}
+
+static void schedule_replace_work(struct dentry *dentry) {
+  struct av_replace_work *rw;
+  char *p;
+
+  /* Bounded by the shared non-exec budget so a flood of replacements
+   * cannot pin unbounded PATH_MAX buffers. Losing events under pressure
+   * is fine here: nothing is killed based on this ring. */
+  if (!av_work_admit_nonexec())
+    return;
+
+  rw = kmalloc(sizeof(*rw), GFP_ATOMIC);
+  if (!rw) {
+    av_work_release();
+    return;
+  }
+  rw->path = kmalloc(PATH_MAX, GFP_ATOMIC);
+  if (!rw->path) {
+    kfree(rw);
+    av_work_release();
+    return;
+  }
+  p = dentry_path_raw(dentry, rw->path, PATH_MAX);
+  if (IS_ERR(p))
+    strscpy(rw->path, "?", PATH_MAX);
+  else
+    memmove(rw->path, p, strlen(p) + 1);
+
+  rw->tgid = task_tgid_nr(current);
+  INIT_WORK(&rw->work, av_replace_work_fn);
+  queue_work(av_wq, &rw->work);
+}
+
 /* security_inode_rename(old_dir, old_dentry, new_dir, new_dentry,
  * flags): a rename onto the exec'd name removes it just as an unlink
  * does (rename(decoy, own_exe)). vfs_rename() has already returned for
@@ -1660,14 +1739,26 @@ static int handler_pre_inode_unlink(struct kprobe *p, struct pt_regs *regs) {
  * a dropper replaces itself with a decoy; the protected-exe list is the
  * per-binary escape hatch, as for every behavioral kill. */
 static int handler_pre_inode_rename(struct kprobe *p, struct pt_regs *regs) {
+  const struct dentry *old_dentry =
+      (const struct dentry *)regs_get_kernel_argument(regs, 1);
   const struct inode *new_dir =
       (const struct inode *)regs_get_kernel_argument(regs, 2);
   struct dentry *new_dentry = (struct dentry *)regs_get_kernel_argument(regs, 3);
   unsigned int flags = (unsigned int)regs_get_kernel_argument(regs, 4);
 
+  atomic_inc(&av_inode_rename_hits);
   if (!new_dentry || (flags & RENAME_EXCHANGE) || !d_is_positive(new_dentry))
     return 0;
   schedule_selfdel_work(new_dir, new_dentry, true);
+
+  /* #263: count only replacements of EXISTING REGULAR files. The
+   * destination is the file being replaced, so it must be regular too:
+   * renaming a regular file over a symlink is not a regular-file
+   * replacement. Keep that check separate from the source-type check.
+   * All cheap checks are done here, before any admission or allocation.
+   * This is log-only; it never changes the rename's outcome. */
+  if (old_dentry && d_is_reg(old_dentry) && d_is_reg(new_dentry))
+    schedule_replace_work(new_dentry);
   return 0;
 }
 
@@ -1830,11 +1921,11 @@ static int handler_pre_openat(struct kprobe *p, struct pt_regs *regs) {
  * is the one the user sees, and counting both would double every open in
  * a container toward the rapid-write threshold).
  *
- * entry_file_open() freezes f_flags (O_CREAT/O_EXCL/O_TRUNC) and the
- * entry-rendered path verdicts into the work item. It does NOT capture
- * FMODE_CREATED: the work item carries no creation state, so this probe
- * alone cannot apply the created-vs-existing split from #256. That split
- * is added by #263 on top of this hook. A successful open can still be
+ * entry_file_open() freezes f_flags (O_CREAT/O_EXCL/O_TRUNC), FMODE_CREATED
+ * (from #263) and the entry-rendered path verdicts into the work item, so
+ * behavior.c can apply the created-vs-existing split from #256. #265 on
+ * its own did not capture creation state; this branch adds it. A successful
+ * open can still be
  * denied later by security_file_post_open(), so the exit handler's zero
  * return is not a final guarantee - the same residual false-positive
  * risk the old hook had. */
@@ -1928,7 +2019,7 @@ static void av_fileopen_work_fn(struct work_struct *w) {
   av_behavior_check_openat_preclassified(fw->pid, abs_path, fw->flags,
                                          fw->target_pid, sensitive,
                                          fw->pseudo, fw->noise,
-                                         fw->path_hash);
+                                         fw->path_hash, fw->created);
   kfree(buf);
   path_put(&fw->path);
   put_pid(fw->target_pid);

@@ -1,0 +1,327 @@
+#!/usr/bin/env bash
+#
+# tests/test_bulk_write.sh - #256: distinguish bulk file creation from
+# in-place modification in the rapid-write heuristic.
+#
+#   - extracting a few hundred files must NOT be killed
+#   - overwriting existing files in place must still be killed
+#   - a creation-heavy burst must log (event=bulk-create), not kill
+#   - temp-file replacements must log (event=bulk-replace), never kill;
+#     plain moves that replace nothing must not log it
+#
+# All fixtures are built BEFORE loading av.ko: generating hundreds of
+# files with the module loaded would itself trip the heuristic and kill
+# this test script.
+#
+# Usage: sudo tests/test_bulk_write.sh
+#
+set -u
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "This script needs root (insmod/rmmod). Re-run with sudo."
+    exit 1
+fi
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$REPO_ROOT/tests/avd_guard.sh"
+avd_guard || exit 1
+
+PASS=0
+FAIL=0
+pass() { PASS=$((PASS + 1)); echo "  PASS: $*"; }
+fail() { FAIL=$((FAIL + 1)); echo "  FAIL: $*"; }
+section() { echo; echo "== $* =="; }
+# The kernel ring buffer is bounded and wraps. `dmesg | wc -l` can be a
+# LARGER number than the current number of lines after it fills up, so
+# `tail -n +$MARK` silently returns nothing and a hook that DID fire
+# looks like a SKIP (observed on the Ubuntu 26.04 VM: a bulk-create line
+# was present in dmesg while the canary reported no events). This test
+# already owns the module and the daemon for its run, so clear the
+# buffer at each mark instead of trusting a line count.
+dmesg_mark() { dmesg -c >/dev/null 2>&1; echo 1; }
+dmesg_since() { dmesg; }
+# If the buffer cannot be cleared, every assertion below could match an
+# old line from a previous run. Refuse to run instead of reporting a
+# misleading PASS or SKIP.
+if ! dmesg -c >/dev/null 2>&1; then
+    echo "FAIL: cannot clear the kernel log buffer (root required)" >&2
+    exit 1
+fi
+
+WORK="$(mktemp -d /tmp/av_bulk_write.XXXXXX)" || exit 1
+AVD_PID=""
+AV_LOADED=0
+cleanup() {
+    [ -n "$AVD_PID" ] && kill "$AVD_PID" 2>/dev/null || true
+    wait "$AVD_PID" 2>/dev/null || true
+    # Only unload a module THIS run loaded. avd_guard does not require the
+    # module to be absent, so a build/insmod failure on a host with a
+    # loaded av.ko must not silently remove someone else's protection.
+    if [ "$AV_LOADED" -eq 1 ]; then
+        rmmod av 2>/dev/null || true
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+section "build"
+MAKE_ARGS=()
+if grep -q "clang version" /proc/version 2>/dev/null; then
+    MAKE_ARGS=(CC=clang LLVM=1)
+fi
+make -C "$REPO_ROOT/av" "${MAKE_ARGS[@]}" >/dev/null || {
+    fail "module build"; exit 1;
+}
+make -C "$REPO_ROOT/userspace/avd" >/dev/null || {
+    fail "avd build"; exit 1;
+}
+pass "module and avd built"
+
+section "fixtures (before loading the module)"
+SRC="$WORK/src"
+OVERWRITE="$WORK/overwrite"
+REPLACE="$WORK/replace"
+MOVE="$WORK/move"
+mkdir -p "$SRC" "$OVERWRITE" "$REPLACE" "$MOVE"
+for i in $(seq 1 240); do printf 'file %s\n' "$i" > "$SRC/file_$i.txt"; done
+for i in $(seq 1 120); do printf 'old\n' > "$OVERWRITE/f$i"; done
+# Targets for the bulk-replace (write temp, rename over existing) case.
+for i in $(seq 0 119); do printf 'old\n' > "$REPLACE/f$i"; done
+tar -czf "$WORK/archive.tgz" -C "$SRC" . || { fail "tar archive"; exit 1; }
+cat > "$WORK/writer.c" <<'CEOF'
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+/* Stay alive across the whole 2s window without exec'ing anything:
+ * shell sleep/read timeouts perturb the probe budget in this test.
+ * mode 0: overwrite fN in place; 1: create nN;
+ * mode 2: write fN.tmp and rename it OVER existing fN (replacement);
+ * mode 3: write fN.tmp and rename it to a fresh mN (plain move). */
+int main(int argc, char **argv) {
+  int i, mode = (argc > 2) ? atoi(argv[2]) : 0;
+  int create = (mode == 1);
+  if (argc < 2) return 2;
+  if (mode == 2 || mode == 3) {
+    for (i = 0; i < 120; i++) {
+      char tmp[4096], dest[4096];
+      int fd;
+      snprintf(tmp, sizeof(tmp), "%s/f%d.tmp", argv[1], i);
+      fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd >= 0) { (void)!write(fd, "new", 3); close(fd); }
+      snprintf(dest, sizeof(dest), "%s/%s%d", argv[1],
+               mode == 2 ? "f" : "m", i);
+      if (rename(tmp, dest) != 0) return 3;
+      usleep(10000);
+    }
+    return 0;
+  }
+  for (i = 0; i < 120; i++) {
+    char p[4096];
+    int fd;
+    snprintf(p, sizeof(p), "%s/%s%d", argv[1], create ? "n" : "f", i);
+    fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { (void)!write(fd, "x", 1); close(fd); }
+    usleep(10000);
+  }
+  return 0;
+}
+CEOF
+gcc -O2 -o "$WORK/writer" "$WORK/writer.c" || { fail "writer build"; exit 1; }
+pass "240-file archive, overwrite/replace fixtures and writer harness"
+
+section "load module and start avd"
+# Extra module parameters for CI and forced-hook runs, e.g.
+#   AV_INSMOD_ARGS="av_open_hook=2" sudo tests/test_bulk_write.sh
+# forces the vfs_open fallback so the creation split can be verified there.
+read -r -a INSMOD_ARGS <<< "${AV_INSMOD_ARGS:-}"
+insmod "$REPO_ROOT/av/av.ko" "${INSMOD_ARGS[@]}" || { fail "insmod"; exit 1; }
+AV_LOADED=1
+mkdir -p "$WORK/rules" "$WORK/quarantine"
+cp "$REPO_ROOT"/rules/*.yar "$WORK/rules"/
+cp "$REPO_ROOT/tests/fixtures/test.yar" "$WORK/rules/"
+(
+    cd "$REPO_ROOT" || exit 1
+    exec "$REPO_ROOT/userspace/avd/avd" "$WORK/rules" \
+        corpus/fuzzy_hashes.txt "$WORK/quarantine" corpus/tlsh_hashes.txt \
+        "$WORK/control.sock" >"$WORK/avd.log" 2>&1
+) &
+AVD_PID=$!
+for _ in $(seq 1 20); do
+    [ -S "$WORK/control.sock" ] && break
+    sleep 0.5
+done
+if [ -S "$WORK/control.sock" ]; then
+    pass "avd started"
+else
+    fail "avd did not start"
+    cat "$WORK/avd.log"
+    exit 1
+fi
+
+# The security_inode_rename probe can be inlined away on thin-LTO kernels
+# (#265). These two sections depend on THAT probe, not on the file-open
+# hook, so they run before the early SKIP below and still get coverage on
+# kernels where the write hook is dead. A missing bulk-replace line is a
+# truthful SKIP with a reason, never a silent pass: the liveness signal is
+# the read-only hit counter, independent of classification and of the new
+# ring.
+RENAME_HITS="/sys/module/av/parameters/av_inode_rename_hits"
+rename_hits() { cat "$RENAME_HITS" 2>/dev/null || echo 0; }
+
+section "1: temp-file replacement logs bulk-replace, does not kill"
+HITS_BEFORE="$(rename_hits)"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$REPLACE" 2 >/dev/null 2>&1
+rc=$?
+HITS_AFTER="$(rename_hits)"
+if [ "$rc" -eq 0 ]; then
+    pass "replacement writer survived"
+else
+    fail "replacement writer exited $rc (expected 0; this signal never kills)"
+fi
+if [ "$HITS_AFTER" -le "$HITS_BEFORE" ]; then
+    echo "  SKIP: reason=security_inode_rename-probe-inactive on $(uname -r) (hits $HITS_BEFORE -> $HITS_AFTER); see docs/evasion-findings.md"
+else
+    if dmesg_since "$MARK" | grep -q 'event=bulk-replace'; then
+        pass "bulk-replace was logged"
+    else
+        fail "no event=bulk-replace log line despite an active rename probe"
+    fi
+fi
+
+section "2: a plain move (no replaced target) does not log bulk-replace"
+HITS_BEFORE="$(rename_hits)"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$MOVE" 3 >/dev/null 2>&1
+rc=$?
+HITS_AFTER="$(rename_hits)"
+if [ "$rc" -eq 0 ]; then
+    pass "plain-move writer survived"
+else
+    fail "plain-move writer exited $rc"
+fi
+if [ "$HITS_AFTER" -le "$HITS_BEFORE" ]; then
+    echo "  SKIP: reason=security_inode_rename-probe-inactive on $(uname -r) (hits $HITS_BEFORE -> $HITS_AFTER); see docs/evasion-findings.md"
+else
+    if dmesg_since "$MARK" | grep -q 'event=bulk-replace'; then
+        fail "bulk-replace logged for renames that replaced nothing"
+    else
+        pass "no bulk-replace line for plain moves"
+    fi
+fi
+
+# The security_file_open kretprobe does not fire on some newer kernels
+# (seen on 7.3.x - see docs/evasion-findings.md). Without it none of the
+# behavioral assertions below can pass, so skip rather than fail the
+# whole suite on an unsupported stack.
+#
+# IMPORTANT: the expected bulk-create line is NOT a valid hook-activity
+# probe. If creation classification regresses and the writer is SIGKILLed,
+# no line is emitted and the old code reported a successful SKIP. Use #265's
+# read-only hit counter instead: it is incremented at the active open
+# hook's entry, before work admission, so it is non-destructive and
+# independent of the created-vs-existing classification under test.
+OPEN_HITS="/sys/module/av/parameters/av_open_hook_hits"
+open_hits() { cat "$OPEN_HITS" 2>/dev/null || echo 0; }
+section "canary: is the write-intent open hook active on this kernel?"
+mkdir -p "$WORK/canary"
+MARK="$(dmesg_mark)"
+HITS_BEFORE="$(open_hits)"
+"$WORK/writer" "$WORK/canary" 1 >/dev/null 2>&1
+create_rc=$?
+HITS_AFTER="$(open_hits)"
+create_logged=0
+if dmesg_since "$MARK" | grep -q 'event=bulk-create'; then
+    create_logged=1
+fi
+hook_active=0
+if [ "$HITS_AFTER" -gt "$HITS_BEFORE" ]; then
+    hook_active=1
+fi
+
+if [ "$hook_active" -eq 0 ]; then
+    # No independent evidence the hook ran: a truthful skip is allowed,
+    # but never when the creation canary was killed.
+    if [ "$create_rc" -eq 137 ]; then
+        fail "creation canary was killed (rc=137) but the open hook recorded no hits; refusing to skip"
+        echo "bulk-write tests: $PASS passed, $FAIL failed"
+        exit 1
+    fi
+    echo "  SKIP: reason=no-write-intent-open-hook-hits on $(uname -r); write-hook sections 3-5 skipped, rename sections 1-2 ran; see docs/evasion-findings.md"
+    echo "bulk-write tests: rename sections complete; write-hook sections skipped"
+    # A skip is only valid when the rename assertions all passed. Do not
+    # let a failed earlier section be reported as success because this
+    # kernel's write hook is inactive.
+    if [ "$FAIL" -gt 0 ]; then
+        echo "bulk-write tests: $PASS passed, $FAIL failed"
+        exit 1
+    fi
+    exit 0
+fi
+pass "write-intent open hook is active (hits $HITS_BEFORE -> $HITS_AFTER)"
+if [ "$create_rc" -eq 137 ] || [ "$create_logged" -eq 0 ]; then
+    fail "creation canary rc=$create_rc, event=bulk-create logged=$create_logged (a killed canary is a failure, never a skip)"
+fi
+if [ "$create_rc" -eq 0 ] && [ "$create_logged" -eq 1 ]; then
+    pass "write hook is active and creation classification is correct"
+fi
+
+section "3: tar extraction creates files and must not be killed"
+mkdir -p "$WORK/dst"
+MARK="$(dmesg_mark)"
+tar -xzf "$WORK/archive.tgz" -C "$WORK/dst" >/dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    pass "tar xzf of 240 files survived"
+else
+    fail "tar xzf exited $rc (killed by the behavior engine?)"
+fi
+if dmesg_since "$MARK" | grep -q 'reason="rapid file modification'; then
+    fail "extraction triggered the rapid-write kill"
+else
+    pass "no rapid-write kill for extraction"
+fi
+if [ "$(find "$WORK/dst" -type f | wc -l)" -ge 240 ]; then
+    pass "all files were extracted"
+else
+    fail "extraction was incomplete"
+fi
+
+section "4: in-place overwrites are still killed"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$OVERWRITE" 0 >/dev/null 2>&1 &
+writer=$!
+wait "$writer" 2>/dev/null
+rc=$?
+if [ "$rc" -eq 137 ]; then
+    pass "in-place overwrite writer was SIGKILLed"
+else
+    fail "in-place overwrite writer exited $rc, expected 137"
+fi
+if dmesg_since "$MARK" | grep -q 'reason="rapid file modification'; then
+    pass "rapid-write kill reason present for in-place writes"
+else
+    fail "no rapid-write kill logged for in-place writes"
+fi
+
+section "5: creation-heavy burst logs, does not kill"
+mkdir -p "$WORK/create"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$WORK/create" 1 >/dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    pass "creation-heavy writer survived"
+else
+    fail "creation-heavy writer exited $rc"
+fi
+if dmesg_since "$MARK" | grep -q 'event=bulk-create'; then
+    pass "bulk-create was logged"
+else
+    fail "no event=bulk-create log line"
+fi
+
+echo
+echo "bulk-write tests: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

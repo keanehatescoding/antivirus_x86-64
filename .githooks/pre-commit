@@ -14,13 +14,33 @@ FAIL=0
 # -z + mapfile -d '' (not plain $(...) word-splitting) so a staged
 # filename containing a space or newline still becomes exactly one
 # array element instead of being split into several bogus paths.
-mapfile -d '' -t STAGED < <(git diff --cached --name-only -z --diff-filter=ACM)
+# --no-renames: a staged rename+edit appears as status R, which the ACM
+# filter would drop entirely. Treat it as a delete plus an add so the new
+# path is scanned by both the marker check and the lint loop below.
+mapfile -d '' -t STAGED < <(git diff --cached --name-only -z --no-renames --diff-filter=ACM)
 
 if [ "${#STAGED[@]}" -eq 0 ]; then
     exit 0
 fi
 
 echo "==> pre-commit: linting staged files"
+
+# Same guard as pre-commit-hooks' check-merge-conflict hook: a stray
+# <<<<<<< / ======= / >>>>>>> line must never reach a pushed branch.
+# Do NOT use `git diff --cached --check` here: it also rejects trailing
+# whitespace, space-before-tab and blank lines at EOF, which would block
+# legitimate docs edits and train people to use --no-verify. Only inspect
+# ADDED lines for complete conflict markers: exactly seven marker chars
+# (optionally followed by a label), so a longer Markdown `==========`
+# underline is not a false positive. --no-renames makes renamed files
+# appear as adds, so their added lines are scanned too.
+MARKERS="$(git diff --cached --no-color --unified=0 --no-renames --diff-filter=ACM |
+           grep -E '^\+(<{7}([^<]|$)|={7}([^=]|$)|>{7}([^>]|$))' || true)"
+if [ -n "$MARKERS" ]; then
+    echo "  ! leftover conflict marker(s) in staged files:"
+    echo "$MARKERS" | head -10
+    FAIL=1
+fi
 
 for f in "${STAGED[@]}"; do
     [ -f "$f" ] || continue
