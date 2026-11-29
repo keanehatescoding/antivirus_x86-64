@@ -1918,11 +1918,11 @@ static int handler_pre_openat(struct kprobe *p, struct pt_regs *regs) {
  * is the one the user sees, and counting both would double every open in
  * a container toward the rapid-write threshold).
  *
- * entry_file_open() freezes f_flags (O_CREAT/O_EXCL/O_TRUNC) and the
- * entry-rendered path verdicts into the work item. It does NOT capture
- * FMODE_CREATED: the work item carries no creation state, so this probe
- * alone cannot apply the created-vs-existing split from #256. That split
- * is added by #263 on top of this hook. A successful open can still be
+ * entry_file_open() freezes f_flags (O_CREAT/O_EXCL/O_TRUNC), FMODE_CREATED
+ * (from #263) and the entry-rendered path verdicts into the work item, so
+ * behavior.c can apply the created-vs-existing split from #256. #265 on
+ * its own did not capture creation state; this branch adds it. A successful
+ * open can still be
  * denied later by security_file_post_open(), so the exit handler's zero
  * return is not a final guarantee - the same residual false-positive
  * risk the old hook had. */
