@@ -2126,8 +2126,9 @@ static int do_quarantine(int argc, char **argv)
 static int do_hook(void)
 {
     char hook_buf[128] = "";
+    bool hook_read = false;
     FILE *f;
-    long hits = -1;
+    long long hits = -1;
 
     f = fopen(MOD_PARAM_DIR "/av_active_open_hook", "r");
     if (f) {
@@ -2136,30 +2137,41 @@ static int do_hook(void)
 
             while (n && (hook_buf[n - 1] == '\n' || hook_buf[n - 1] == '\r'))
                 hook_buf[--n] = '\0';
+            hook_read = true;
         }
         fclose(f);
     }
     f = fopen(MOD_PARAM_DIR "/av_open_hook_hits", "r");
     if (f) {
-        if (fscanf(f, "%ld", &hits) != 1)
+        if (fscanf(f, "%lld", &hits) != 1)
             hits = -1;
         fclose(f);
     }
 
-    if (!hook_buf[0]) {
-        printf("ACTIVE OPEN HOOK: none (is the av module loaded?)\n");
-        printf("COVERAGE: NONE - write-intent heuristics are OFF\n");
+    /* An unreadable sysfs parameter is NOT the same as a module that
+     * successfully selected no hook. A restricted mount namespace can
+     * hide /sys even when the module is live; saying "heuristics are OFF"
+     * there would be a false security claim. */
+    if (!hook_read) {
+        printf("ACTIVE OPEN HOOK: unavailable (cannot read %s; is the "
+               "module loaded and /sys mounted?)\n",
+               MOD_PARAM_DIR "/av_active_open_hook");
+        printf("COVERAGE: UNAVAILABLE\n");
     } else {
         printf("ACTIVE OPEN HOOK: %s\n", hook_buf);
         if (!strcmp(hook_buf, "__x64_sys_openat"))
             printf("COVERAGE: UNCONFIRMED - the /dev/null self-test cannot "
                    "reach the openat syscall wrapper; check the hit count "
                    "under real write activity\n");
+        else if (!strcmp(hook_buf, "vfs_open"))
+            printf("COVERAGE: PARTIAL - atomic opens completed by "
+                   "->atomic_open()/finish_open() skip vfs_open() and are "
+                   "NOT observed; see docs/evasion-findings.md\n");
         else if (!strcmp(hook_buf, "none"))
             printf("COVERAGE: NONE - write-intent heuristics are OFF\n");
     }
     if (hits >= 0)
-        printf("WRITE-INTENT HITS: %ld\n", hits);
+        printf("WRITE-INTENT HITS: %lld\n", hits);
     else
         printf("WRITE-INTENT HITS: unavailable (module not loaded?)\n");
     return 0;

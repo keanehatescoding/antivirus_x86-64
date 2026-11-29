@@ -186,9 +186,12 @@ LTO is the normal configuration for Android GKI kernels, which is
 relevant to the arm64 direction in #261.
 
 The fix chooses **one** write-intent kretprobe at load. It prefers the
-old `security_file_open()` and falls back to `vfs_open()` only when the
-load-time `/dev/null` self-test shows the security probe never fires
-(Clang thin-LTO inlines it into the LSM static-call trampolines). On the
+old `security_file_open()` and falls back to `vfs_open()` when either
+`register_kretprobe()` fails or the load-time `/dev/null` self-test shows
+the security probe never fires (Clang thin-LTO inlines it into the LSM
+static-call trampolines). A registration failure skips the self-test for
+that probe entirely, so the fallback warning does not by itself say which
+of the two conditions fired. On the
 thin-LTO 7.3 host `vfs_open()` has live call sites while
 `security_file_open()` has none. Only one hook is ever registered, so an
 open is never counted twice and no dedup ring is needed. `av_open_hook`
@@ -231,11 +234,14 @@ handlers, so a blocked writer would otherwise pin a probe instance from
 the `maxactive` pool and a shared non-exec work slot for the whole wait.
 Enough of them would starve later regular-file opens of instances
 entirely and make unlink/rename work fail admission. FIFOs are IPC, not
-file modifications, so the entry handler drops them before counting,
-admission and allocation; regular-file write tracking is unchanged.
-(The preferred `security_file_open()` probe returns before the blocking
-`->open()` callback, so it never held the instance across that wait
-anyway.)
+file modifications, so `entry_file_open()` drops them before counting,
+admission and allocation; regular-file write tracking is unchanged. This
+exclusion applies to the `security_file_open` and `vfs_open` kretprobes
+only: if the legacy `__x64_sys_openat` hook is selected, its
+`handler_pre_openat()` has no VFS inode to inspect and still counts and
+queues write-intent FIFO opens. (The preferred `security_file_open()`
+probe returns before the blocking `->open()` callback, so it never held
+the instance across that wait anyway.)
 
 Three observability signals exist:
 

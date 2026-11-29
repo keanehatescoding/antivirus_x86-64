@@ -4,20 +4,22 @@
 # blocked FIFO writers could exhaust the open-probe budget.
 #
 # An O_WRONLY open of a FIFO with no reader blocks in fifo_open(). With the
-# vfs_open kretprobe that wait sits between the entry and return handlers,
-# so each blocked writer used to pin a probe instance from the maxactive
-# pool and a shared non-exec work slot until a reader appeared. Enough of
-# them starved later regular-file opens of instances and made unlink/rename
-# work fail admission. entry_file_open() now drops FIFOs before counting,
-# admission and allocation.
+# vfs_open kretprobe that wait sits between the entry and return handlers.
+# The old entry handler admitted work and pinned a path before the wait, so
+# enough blocked writers starved regular-file opens and unlink/rename work.
+# entry_file_open() now drops FIFOs before counting/admission/allocation,
+# and all work admission moved to the return handler.
 #
 # Signal: write-intent opens of a path containing /.ssh/ are killed in
-# kernel (rc 137) by the behavior engine. A FIFO open that is filtered
-# queues no event, so the helper survives. That is deterministic, unlike
-# reading av_open_hook_hits from a busy host where unrelated opens move
-# the counter too.
+# kernel (rc 137) by the behavior engine. A filtered FIFO open queues no
+# event, so its helper survives. The concurrency section keeps a batch of
+# blocked writers alive and requires a fresh regular-file control to still
+# be detected, so survival alone cannot hide exhausted tracking resources.
 #
-# NEEDS THE LIVE KERNEL MODULE with a write-intent open hook active.
+# The legacy __x64_sys_openat handler has no VFS inode to check and still
+# counts FIFO opens, so this test is only meaningful for the two kretprobes.
+#
+# NEEDS THE LIVE KERNEL MODULE with security_file_open or vfs_open active.
 # Usage: sudo tests/evasion/test_fifo_open_hook.sh
 # Exit: 0 all checks passed, 1 a check failed, 2 prerequisites/inconclusive.
 #
@@ -27,10 +29,29 @@ if ! lsmod 2>/dev/null | grep -q '^av '; then
     echo "The av kernel module is not loaded (lsmod shows no 'av')."
     exit 2
 fi
-echo "active open hook: $(cat /sys/module/av/parameters/av_active_open_hook 2>/dev/null || echo unknown)"
+HOOK="$(cat /sys/module/av/parameters/av_active_open_hook 2>/dev/null || echo unavailable)"
+echo "active open hook: $HOOK"
+case "$HOOK" in
+    security_file_open|vfs_open) ;;
+    *)
+        echo "SKIP: the FIFO filter lives in the kretprobes; active hook is '$HOOK'."
+        echo "The legacy openat handler has no VFS inode to inspect."
+        exit 2
+        ;;
+esac
 
 TESTDIR="$(mktemp -d -- /tmp/fifo_open_hook.XXXXXX)" || exit 2
-trap 'rm -rf "$TESTDIR"' EXIT
+writers=()
+# shellcheck disable=SC2329 # invoked indirectly via the INT/TERM/EXIT trap
+cleanup() {
+    trap - INT TERM EXIT
+    if [ "${#writers[@]}" -gt 0 ]; then
+        for w in "${writers[@]}"; do kill "$w" 2>/dev/null || true; done
+        for w in "${writers[@]}"; do wait "$w" 2>/dev/null || true; done
+    fi
+    rm -rf "$TESTDIR"
+}
+trap cleanup INT TERM EXIT
 
 HELPER="$TESTDIR/openprobe"
 cat > "$TESTDIR/openprobe.c" <<'EOF'
@@ -71,6 +92,7 @@ fi
 SENS="$TESTDIR/.ssh"
 mkdir -p "$SENS"
 CONTROL="$SENS/control"
+CONTROL2="$SENS/control_concurrent"
 FIFO="$SENS/fifo"
 mkfifo "$FIFO" || exit 2
 
@@ -89,8 +111,7 @@ if [ "$rc" -ne 137 ]; then
 fi
 pass "control sensitive-path write was detected (rc=137)"
 
-# 1. A FIFO open that does not block (O_RDWR) must be filtered: no event,
-#    so the helper survives instead of being killed.
+# 1. A FIFO open that does not block (O_RDWR) must be filtered.
 "$HELPER" fifo-rw "$FIFO" >/dev/null 2>&1
 rc=$?
 if [ "$rc" -eq 0 ]; then
@@ -101,20 +122,39 @@ else
     bad "FIFO open helper failed unexpectedly (rc=$rc)"
 fi
 
-# 2. A writer blocked in fifo_open() (no reader) must not be counted or
-#    hold a probe instance / work slot while it waits: no event means no
-#    kill, so it is still alive after the verdict window.
-"$HELPER" fifo-block "$FIFO" 2>/dev/null &
-writer=$!
+# 2. Keep a batch of writers blocked in fifo_open() (no reader). Each must
+#    survive, and a fresh regular-file control must still be detected while
+#    they are blocked: that is the signal that neither probe instances nor
+#    admission slots were consumed by the stalled opens.
+N=64
+for ((i = 0; i < N; i++)); do
+    "$HELPER" fifo-block "$FIFO" 2>/dev/null &
+    writers+=("$!")
+done
 sleep 3
-if kill -0 "$writer" 2>/dev/null; then
-    pass "writer blocked in fifo_open() was not counted (still alive)"
+alive=0
+for w in "${writers[@]}"; do
+    kill -0 "$w" 2>/dev/null && alive=$((alive + 1))
+done
+if [ "$alive" -eq "$N" ]; then
+    pass "$N blocked FIFO writers were not counted (all still alive)"
 else
-    wait "$writer"
-    rc=$?
-    bad "blocked FIFO writer was counted and killed (rc=$rc)"
+    bad "only $alive/$N blocked FIFO writers still alive"
 fi
-kill "$writer" 2>/dev/null || true
-wait "$writer" 2>/dev/null || true
+
+"$HELPER" regular "$CONTROL2" >/dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 137 ]; then
+    pass "regular-file control still detected while $N opens were blocked"
+else
+    bad "regular-file control not detected while FIFO writers blocked (rc=$rc)"
+fi
+
+# Reap normally so the EXIT trap does not act on already-waited pids.
+for w in "${writers[@]}"; do
+    kill "$w" 2>/dev/null || true
+    wait "$w" 2>/dev/null || true
+done
+writers=()
 
 exit "$fail"

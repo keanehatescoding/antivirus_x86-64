@@ -244,6 +244,14 @@ static struct workqueue_struct *av_wq;
  * load is a far smaller risk than exhausting atomic memory
  * system-wide, which affects every other kernel subsystem too. */
 #define AV_MAX_INFLIGHT_WORK 4096
+/* Kretprobe instances for the write-intent open probe, independent of the
+ * work budget above: a callback that blocks after security_file_open()
+ * (FUSE, FIFO) holds an instance until it returns, but takes no work slot
+ * now that admission moved to the return handler. Larger than the work
+ * cap so a burst of stalled opens cannot starve unrelated opens of probe
+ * instances; still bounded so the per-instance observation records cannot
+ * grow without limit. */
+#define AV_OPEN_PROBE_MAXACTIVE 8192
 /* Slots reserved exclusively for the exec hook: openat/unlink/
  * unlinkat/rename/renameat/renameat2 are capped at
  * (AV_MAX_INFLIGHT_WORK - AV_EXEC_RESERVED_WORK) via
@@ -397,10 +405,17 @@ MODULE_PARM_DESC(av_file_open_nmissed,
  * hook is not firing at all - nmissed above cannot tell you that, because
  * it only counts misses of a probe that actually ran. Exposed to sysfs
  * so CI (and operators) can assert coverage on a given kernel. */
-static atomic_t av_open_hook_hits = ATOMIC_INIT(0);
+static atomic64_t av_open_hook_hits = ATOMIC64_INIT(0);
+/* Candidates are registered and self-tested before selection. While false,
+ * entry handlers only count hits and release their probe instance: they
+ * never pin a path, allocate work or take an admission slot. That way
+ * unregistering a candidate whose self-test failed cannot strand return
+ * handlers that would have released those references (Linux disables
+ * outstanding return handlers on unregister rather than calling them). */
+static bool av_open_probe_live;
 static int av_open_hook_hits_get(char *buffer,
                                  const struct kernel_param *kp) {
-  return sprintf(buffer, "%d\n", atomic_read(&av_open_hook_hits));
+  return sprintf(buffer, "%lld\n", (long long)atomic64_read(&av_open_hook_hits));
 }
 static const struct kernel_param_ops av_open_hook_hits_ops = {
     .get = av_open_hook_hits_get,
@@ -1671,7 +1686,12 @@ static int handler_pre_openat(struct kprobe *p, struct pt_regs *regs) {
    * scheduling work for events behavior.c would discard anyway. */
   if (!(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)))
     return 0;
-  atomic_inc(&av_open_hook_hits);
+  atomic64_inc(&av_open_hook_hits);
+  /* Provisional candidate: count only, take no admission slot. The
+   * legacy hook has no return handler to release work if it is
+   * unregistered after a failed selection. */
+  if (!av_open_probe_live)
+    return 0;
 
   /* Resolve dfd BEFORE allocating/copying anything else - if the fd
    * doesn't resolve (bogus/racing close) there's nothing useful to
@@ -1748,6 +1768,27 @@ static int handler_pre_openat(struct kprobe *p, struct pt_regs *regs) {
  * denied later by security_file_post_open(), so the exit handler's zero
  * return is not a final guarantee - the same residual false-positive
  * risk the old hook had. */
+/* Observation captured at kretprobe entry. It lives in ri->data and is
+ * deliberately small: while the probed function runs (vfs_open() can block
+ * in a filesystem ->open() callback for FUSE or a FIFO) the only resource
+ * held is this pinned path/pid pair and the kretprobe instance itself.
+ * Work admission, the fw allocation and queueing happen in exit_file_open()
+ * once the open is known to have succeeded, so a storm of stalled opens
+ * cannot consume the shared non-exec work budget. */
+struct av_fileopen_obs {
+  struct path path;
+  struct pid *target_pid;
+  pid_t pid;
+  int flags;
+  bool sensitive;
+  bool sensitive_known;
+  bool pseudo;
+  bool noise;
+  bool created; /* FMODE_CREATED at entry; consumed by #263's split */
+  u32 path_hash;
+  bool has_path; /* this instance owns the pinned path/pid in the fields above */
+};
+
 struct av_fileopen_work {
   struct work_struct work;
   struct pid *target_pid;
@@ -1762,6 +1803,9 @@ struct av_fileopen_work {
   bool sensitive_known;
   bool pseudo;
   bool noise;
+  /* FMODE_CREATED at entry. #265 captures it but does not consume it;
+   * #263's created-vs-existing split is the consumer. */
+  bool created;
   u32 path_hash; /* rapid-write sliding-window key from the entry path */
   struct path path; /* pinned with path_get() in the entry handler, released
                      * in av_fileopen_work_fn(); d_path()'d there only for
@@ -1832,11 +1876,10 @@ static int entry_file_open(struct kretprobe_instance *ri,
                            struct pt_regs *regs) {
   const struct path *path;
   const struct file *file;
-  struct av_fileopen_work **slot = (struct av_fileopen_work **)ri->data;
-  struct av_fileopen_work *fw;
+  struct av_fileopen_obs *obs = (struct av_fileopen_obs *)ri->data;
   unsigned int flags;
 
-  *slot = NULL;
+  obs->has_path = false;
   if (av_open_hook_is_security) {
     file = (const struct file *)regs_get_kernel_argument(regs, 0);
     path = file ? &file->f_path : NULL;
@@ -1844,15 +1887,9 @@ static int entry_file_open(struct kretprobe_instance *ri,
     path = (const struct path *)regs_get_kernel_argument(regs, 0);
     file = (const struct file *)regs_get_kernel_argument(regs, 1);
   }
-  /* Every exit below here must return 1: a kretprobe instance is held from
-   * entry until the probed function returns, and vfs_open() can block for a
-   * long time (e.g. a read-only FIFO open with no writer). Returning 0 on a
-   * filtered call would keep that instance reserved for the whole wait;
-   * maxactive blocked readers then starve later write opens of instances
-   * and entry_file_open() is skipped entirely. Returning 1 releases the
-   * instance immediately - there is no pinned path/pid or work budget to
-   * release on any of these paths. The single return 0 at the end is the
-   * only one that owns pinned references and needs exit_file_open(). */
+  /* A filtered call returns 1 so the kretprobe instance is recycled
+   * immediately instead of being held across a blocking filesystem
+   * callback. Only the return 0 at the end owns a pinned path/pid. */
   if (!file || !path || (current->flags & PF_KTHREAD))
     return 1;
   if (file->f_mode & FMODE_BACKING)
@@ -1864,38 +1901,29 @@ static int entry_file_open(struct kretprobe_instance *ri,
    * are the overwhelming majority and behavior.c would discard them. */
   if (!(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)))
     return 1;
-  /* A FIFO opened for writing with no reader blocks in fifo_open() until
-   * one appears. On the vfs_open() kretprobe that wait happens between
-   * entry and return, so each blocked writer would pin a kretprobe
-   * instance from the maxactive pool AND a shared non-exec work slot.
-   * Enough of them starves later regular-file opens of instances (the
-   * entry handler is skipped entirely) and makes unlink/rename work
-   * fail admission. FIFOs are IPC, not file modifications, so drop them
-   * here - before hits, admission and allocation - and release the
-   * instance immediately with 1. Regular-file tracking is untouched. */
-  /* d_inode() returns NULL for a negative dentry, and an inode can still
-   * be NULL on some filesystems' atomic-open paths. d_is_positive() makes
-   * the first guard explicit; keep the inode check as well so this can
-   * never dereference NULL in kretprobe (atomic) context. */
+  /* FIFOs are IPC, not file modifications. A FIFO writer with no reader
+   * blocks in fifo_open() between entry and return, so admitting one here
+   * would pin its instance (and, before the completion design, a work
+   * slot) for the whole wait. Drop them before hits/admission/allocation.
+   * The legacy __x64_sys_openat handler has no equivalent VFS inode, so
+   * this exclusion covers the two kretprobes only. */
   if (path->dentry && d_is_positive(path->dentry)) {
     const struct inode *inode = d_inode(path->dentry);
 
     if (inode && S_ISFIFO(inode->i_mode))
       return 1;
   }
-  atomic_inc(&av_open_hook_hits);
+  atomic64_inc(&av_open_hook_hits);
 
-  if (!av_work_admit_nonexec())
+  /* A candidate probe is still being self-tested: count the hit, but take
+   * no admission slot and pin nothing, so unregistering it on failure
+   * cannot strand references the disabled return handler would have
+   * released. */
+  if (!av_open_probe_live)
     return 1;
-
-  fw = kmalloc(sizeof(*fw), GFP_ATOMIC);
-  if (!fw) {
-    av_work_release();
-    return 1;
-  }
 
   /* Freeze the policy input while the pathname is still the one the
-   * kernel observed. A concurrent rename of an ancestor keeps fw->path
+   * kernel observed. A concurrent rename of an ancestor keeps obs->path
    * valid (path_get pins the object) but changes what d_path() would
    * return in the worker; the legacy openat hook copied the string and
    * kept the original classification. d_path() here is atomic-safe
@@ -1904,10 +1932,6 @@ static int entry_file_open(struct kretprobe_instance *ri,
   {
     char *buf = kmalloc(PATH_MAX, GFP_ATOMIC);
     const char *entry_path = NULL;
-    bool sensitive = false;
-    bool pseudo = false;
-    bool noise = false;
-    u32 path_hash;
 
     if (buf) {
       entry_path = d_path(path, buf, PATH_MAX);
@@ -1915,13 +1939,13 @@ static int entry_file_open(struct kretprobe_instance *ri,
         entry_path = NULL;
     }
     if (entry_path) {
-      sensitive = av_behavior_path_is_sensitive(entry_path);
-      pseudo = av_behavior_path_is_pseudo_fs(entry_path);
-      noise = av_behavior_path_is_rapid_write_noise(entry_path);
+      obs->sensitive = av_behavior_path_is_sensitive(entry_path);
+      obs->pseudo = av_behavior_path_is_pseudo_fs(entry_path);
+      obs->noise = av_behavior_path_is_rapid_write_noise(entry_path);
       /* The counting key must be the observed pathname: a worker that
        * renders after a batch of renames can collapse /documents/f1..f51
        * onto /documents/sink and defeat the sliding-window threshold. */
-      path_hash = av_behavior_path_hash(entry_path);
+      obs->path_hash = av_behavior_path_hash(entry_path);
     } else {
       /* Entry rendering failed. Keep the key distinct per (tgid, dentry)
        * so unresolved opens do not merge into one bucket; a constant
@@ -1931,54 +1955,74 @@ static int entry_file_open(struct kretprobe_instance *ri,
 
       snprintf(fallback, sizeof(fallback), "<unresolved:%d:%p>",
                task_tgid_nr(current), path->dentry);
-      path_hash = av_behavior_path_hash(fallback);
+      obs->path_hash = av_behavior_path_hash(fallback);
+      /* 'sensitive' is unknown, not a real "no" verdict: the worker must
+       * reclassify from its own render or fail closed. */
+      obs->sensitive = false;
     }
-    fw->sensitive_known = (entry_path != NULL);
+    obs->sensitive_known = (entry_path != NULL);
     kfree(buf);
-    /* On a successful render all verdicts are frozen here. On failure,
-     * pseudo/noise keep their safe "not excluded" defaults (so a genuine
-     * cache/journal open is counted rather than dropped), path_hash is the
-     * per-(tgid,dentry) placeholder, and 'sensitive' is flagged unknown:
-     * the worker must not read the default false as a real "not sensitive"
-     * verdict - it reclassifies from its own render or fails closed. */
-    fw->sensitive = sensitive;
-    fw->pseudo = pseudo;
-    fw->noise = noise;
-    fw->path_hash = path_hash;
   }
 
-  /* Pin the path argument, not file->f_path (uninitialised at entry). */
-  fw->path = *path;
-  path_get(&fw->path);
-  fw->flags = (int)flags;
-  fw->pid = task_tgid_nr(current);
-  fw->target_pid = get_task_pid(current, PIDTYPE_PID);
-  *slot = fw;
-  /* Per the kretprobe contract, 0 (not 1) means the return handler runs
-   * on function return. Returning 1 would recycle the instance, skip
-   * exit_file_open(), and leak the pinned path/pid/budget slot. */
+  /* Pin the path argument, not file->f_path (uninitialised at vfs_open
+   * entry). The pinned reference is handed to the work item in the exit
+   * handler; no admission slot is held while the open is in flight. */
+  obs->path = *path;
+  path_get(&obs->path);
+  obs->flags = (int)flags;
+  /* FMODE_CREATED is set before both security_file_open() and vfs_open()
+   * run (namei.c do_open()), so it is valid at kretprobe entry. */
+  obs->created = !!(file->f_mode & FMODE_CREATED);
+  obs->pid = task_tgid_nr(current);
+  obs->target_pid = get_task_pid(current, PIDTYPE_PID);
+  obs->has_path = true;
+  /* Per the kretprobe contract, 0 means the return handler runs. It is
+   * the only place that knows whether the open succeeded. */
   return 0;
 }
 
 /* Exit half: only an open vfs_open() reported as successful becomes a
  * behavioral event; counting a rejected attempt would risk killing a
- * process for a write the kernel never permitted. */
+ * process for a write the kernel never permitted. Admission and the fw
+ * allocation happen here, not at entry, so a stalled filesystem callback
+ * holds a probe instance but never a shared work slot. */
 static int exit_file_open(struct kretprobe_instance *ri,
                           struct pt_regs *regs) {
-  struct av_fileopen_work **slot = (struct av_fileopen_work **)ri->data;
-  struct av_fileopen_work *fw = *slot;
+  struct av_fileopen_obs *obs = (struct av_fileopen_obs *)ri->data;
+  struct av_fileopen_work *fw;
 
-  if (!fw)
+  if (!obs->has_path)
     return 0;
-
+  obs->has_path = false; /* this handler now owns the pinned path/pid */
   if (regs_return_value(regs) != 0) {
-    path_put(&fw->path);
-    put_pid(fw->target_pid);
-    kfree(fw);
-    av_work_release();
+    path_put(&obs->path);
+    put_pid(obs->target_pid);
     return 0;
   }
-
+  if (!av_work_admit_nonexec()) {
+    path_put(&obs->path);
+    put_pid(obs->target_pid);
+    return 0;
+  }
+  fw = kmalloc(sizeof(*fw), GFP_ATOMIC);
+  if (!fw) {
+    av_work_release();
+    path_put(&obs->path);
+    put_pid(obs->target_pid);
+    return 0;
+  }
+  /* Ownership of the entry-pinned path and pid moves to the work item;
+   * do not path_get()/get_task_pid() again here. */
+  fw->path = obs->path;
+  fw->target_pid = obs->target_pid;
+  fw->pid = obs->pid;
+  fw->flags = obs->flags;
+  fw->sensitive = obs->sensitive;
+  fw->sensitive_known = obs->sensitive_known;
+  fw->created = obs->created;
+  fw->pseudo = obs->pseudo;
+  fw->noise = obs->noise;
+  fw->path_hash = obs->path_hash;
   INIT_WORK(&fw->work, av_fileopen_work_fn);
   queue_work(av_wq, &fw->work);
   return 0;
@@ -2000,8 +2044,8 @@ static bool av_open_probe_selftest(const char *sym) {
    * a confirmation (or a disproof) of __x64_sys_openat coverage. */
   bool legacy = !strcmp(sym, "__x64_sys_openat");
   struct file *f;
-  int before = atomic_read(&av_open_hook_hits);
-  int after;
+  long long before = atomic64_read(&av_open_hook_hits);
+  long long after;
 
   f = filp_open("/dev/null", O_WRONLY | O_NOCTTY, 0);
   if (IS_ERR(f)) {
@@ -2011,16 +2055,16 @@ static bool av_open_probe_selftest(const char *sym) {
     return false;
   }
   filp_close(f, NULL);
-  after = atomic_read(&av_open_hook_hits);
+  after = atomic64_read(&av_open_hook_hits);
   if (after <= before) {
     if (legacy)
       pr_err("kernel-av: %s registered, but filp_open() does not enter the "
              "openat syscall path so this self-test cannot observe it "
-             "(hits %d -> %d); write-intent coverage is UNCONFIRMED\n",
+             "(hits %lld -> %lld); write-intent coverage is UNCONFIRMED\n",
              sym, before, after);
     else
       pr_err("kernel-av: %s open hook registered but never fired in self-test "
-             "(hits %d -> %d, nmissed=%d); write-intent heuristics would be "
+             "(hits %lld -> %lld, nmissed=%d); write-intent heuristics would be "
              "INACTIVE\n",
              sym, before, after, kr_active ? kr_active->nmissed : 0);
     return false;
@@ -2033,7 +2077,7 @@ static bool av_open_probe_selftest(const char *sym) {
             sym);
     return false;
   }
-  pr_info("kernel-av: %s self-test passed (write-intent hits %d -> %d)\n",
+  pr_info("kernel-av: %s self-test passed (write-intent hits %lld -> %lld)\n",
           sym, before, after);
   return true;
 }
@@ -2059,6 +2103,9 @@ static int av_register_legacy_hook(void) {
            "coverage is UNCONFIRMED on this kernel (the /dev/null self-test "
            "cannot reach the syscall entry path - check av_open_hook_hits "
            "under real write activity)\n");
+  /* The hook is registered; from here on handler_pre_openat() may queue
+   * work, so let it do so. */
+  av_open_probe_live = true;
   return 0;
 }
 
@@ -2073,15 +2120,21 @@ static int av_register_open_probe(void) {
     return av_register_legacy_hook();
   }
   /* The kernel default when maxactive == 0 is only max(10, 2*CPUs).
-   * A fanotify/LSM permission check can hold an instance for a long
-   * time; once that many opens are in flight, further opens skip the
-   * entry handler entirely and the work budget never sees them. Size
-   * the pool to the non-exec work-admission cap instead, so admission
-   * (and its fail-open policy under overload) stays in control. */
-  kr_file_open.maxactive = AV_MAX_INFLIGHT_WORK - AV_EXEC_RESERVED_WORK;
+   * Deliberately do NOT tie this to the work-admission cap any more:
+   * a filesystem callback (FUSE FUSE_OPEN, or a FIFO wait) can hold a
+   * return instance long after security_file_open() has returned, and
+   * exhausting the pool would skip entry_file_open() for unrelated
+   * opens. Admission and allocation now happen in the exit handler, so
+   * the shared work budget is never held across that wait. The instance
+   * pool is still bounded (each instance carries one av_fileopen_obs);
+   * a sufficiently large storm of stalled callbacks can still make the
+   * probe skip opens - nmissed reports that. */
+  kr_file_open.maxactive = AV_OPEN_PROBE_MAXACTIVE;
+  kr_file_open.data_size = sizeof(struct av_fileopen_obs);
   kr_file_open.entry_handler = entry_file_open;
   kr_file_open.handler = exit_file_open;
-  kr_file_open_vfs.maxactive = kr_file_open.maxactive;
+  kr_file_open_vfs.maxactive = AV_OPEN_PROBE_MAXACTIVE;
+  kr_file_open_vfs.data_size = sizeof(struct av_fileopen_obs);
   kr_file_open_vfs.entry_handler = entry_file_open;
   kr_file_open_vfs.handler = exit_file_open;
 
@@ -2118,6 +2171,10 @@ static int av_register_open_probe(void) {
     }
     kr_active = rp;
     if (av_open_probe_selftest(sym)) {
+      /* Selection succeeded: outstanding entry-owned records cannot
+       * exist from the provisional phase, and this probe is now the
+       * one whose return handler owns all future work. */
+      av_open_probe_live = true;
       av_active_open_hook = sym;
       if (!av_open_hook_is_security)
         pr_warn("kernel-av: vfs_open fallback active: atomic opens that "
@@ -2146,6 +2203,9 @@ static int av_register_open_probe(void) {
 }
 
 static void av_unregister_open_probe(void) {
+  /* Stop taking new admission slots before removing the return handlers;
+   * anything already queued drains through av_wq as usual. */
+  av_open_probe_live = false;
   if (av_legacy_openat_hook)
     unregister_kprobe(&kp_openat);
   else if (kr_active)
