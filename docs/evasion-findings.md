@@ -236,7 +236,12 @@ exactly when the filesystem finishes the open itself, so the two probes
 are disjoint by construction and need no dedup. On the atomic-open path
 `FMODE_CREATED` is set by the VFS/`->atomic_open()` before
 `security_file_open()`, so `tar` onto an NFS mount is still classified as
-creation once #263 consumes that bit.
+creation once #263 consumes that bit. The split was verified on the
+fallback as well: running the full `tests/test_bulk_write.sh` with
+`AV_INSMOD_ARGS="av_open_hook=2"` on Ubuntu 7.0 and Fedora 6.17, with
+`av_active_open_hook=vfs_open`, passed 16/16 on both — tar extraction
+survived, in-place overwrites were still killed, and bulk-create was
+logged.
 
 **FIFO opens are excluded before admission.** A FIFO opened for writing
 with no reader blocks in `fifo_open()` until one appears. From the

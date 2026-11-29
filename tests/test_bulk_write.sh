@@ -126,7 +126,11 @@ gcc -O2 -o "$WORK/writer" "$WORK/writer.c" || { fail "writer build"; exit 1; }
 pass "240-file archive, overwrite/replace fixtures and writer harness"
 
 section "load module and start avd"
-insmod "$REPO_ROOT/av/av.ko" || { fail "insmod"; exit 1; }
+# Extra module parameters for CI and forced-hook runs, e.g.
+#   AV_INSMOD_ARGS="av_open_hook=2" sudo tests/test_bulk_write.sh
+# forces the vfs_open fallback so the creation split can be verified there.
+read -r -a INSMOD_ARGS <<< "${AV_INSMOD_ARGS:-}"
+insmod "$REPO_ROOT/av/av.ko" "${INSMOD_ARGS[@]}" || { fail "insmod"; exit 1; }
 mkdir -p "$WORK/rules" "$WORK/quarantine"
 cp "$REPO_ROOT"/rules/*.yar "$WORK/rules"/
 cp "$REPO_ROOT/tests/fixtures/test.yar" "$WORK/rules/"
