@@ -203,12 +203,23 @@ remains the last-resort escape hatch.
 `security_file_open()` sees both normal opens (`vfs_open()` →
 `do_dentry_open()`) and atomic opens (`->atomic_open()` → `finish_open()`
 → `do_dentry_open()`). The work item freezes `f_flags` and the
-entry-rendered verdicts but does **not** capture `FMODE_CREATED`, so this
-probe alone cannot apply the created-vs-existing split from #256; #263
-adds the creation state and the split. Either hook can still be denied
+entry-rendered verdicts. It does carry `FMODE_CREATED` from `av_fileopen_obs`
+into the work item, but **#265 has no consumer for it**: the field exists
+only so #263's created-vs-existing split survives the rebase. #263 is the
+consumer and applies the split from #256. Either hook can still be denied
 later by `security_file_post_open()`, so a zero return is not a final
 guarantee. `av_file_open_nmissed` cannot detect a never-entered probe;
 it counts only missed return instances.
+
+The entry handler deliberately takes **no** path, pid or work-slot
+reference: it stores only a borrowed `struct file` pointer in `ri->data`,
+and the return handler pins the path and admits work once the open is
+known to have succeeded. `unregister_kretprobe()` disables outstanding
+return handlers rather than calling them, so on `rmmod` while a FUSE or
+FIFO opener is blocked there is no reference of ours to leak (a leaked
+vfsmount would prevent unmounting that filesystem). Work admission and
+allocation are likewise deferred to the return handler, so a stalled
+filesystem callback cannot consume the shared work budget.
 
 **Known limit on the `vfs_open()` fallback: atomic opens are invisible.**
 `do_open()` calls `vfs_open()` only when `FMODE_OPENED` is not set
@@ -250,7 +261,9 @@ Three observability signals exist:
   Check this before attributing any result to a particular probe.
 - `av_open_hook_hits` (read-only) counts write-intent opens seen by the
   active hook's entry handler, before work admission. Zero after real
-  write activity means the hook is not firing.
+  write activity means the hook is not firing. `avctl hook` prints both
+  this and `OPEN PROBE MISSED`; the module logs once when the missed count
+  first becomes nonzero so instance exhaustion is not silent.
 - At load time the module opens `/dev/null` for writing and checks that
   `av_open_hook_hits` moved. `security_file_open` is tried first; if it
   registers but never fires, it is unregistered and `vfs_open` is tried;

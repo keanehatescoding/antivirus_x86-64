@@ -2129,6 +2129,7 @@ static int do_hook(void)
     bool hook_read = false;
     FILE *f;
     long long hits = -1;
+    long missed = -1;
 
     f = fopen(MOD_PARAM_DIR "/av_active_open_hook", "r");
     if (f) {
@@ -2145,6 +2146,12 @@ static int do_hook(void)
     if (f) {
         if (fscanf(f, "%lld", &hits) != 1)
             hits = -1;
+        fclose(f);
+    }
+    f = fopen(MOD_PARAM_DIR "/av_file_open_nmissed", "r");
+    if (f) {
+        if (fscanf(f, "%ld", &missed) != 1)
+            missed = -1;
         fclose(f);
     }
 
@@ -2174,6 +2181,13 @@ static int do_hook(void)
         printf("WRITE-INTENT HITS: %lld\n", hits);
     else
         printf("WRITE-INTENT HITS: unavailable (module not loaded?)\n");
+    /* A nonzero value means the probe ran but had no free instance for
+     * some opens, so write-intent coverage may be incomplete. */
+    if (missed >= 0)
+        printf("OPEN PROBE MISSED: %ld%s\n", missed,
+               missed > 0 ? " (write-intent coverage may be incomplete)" : "");
+    else
+        printf("OPEN PROBE MISSED: unavailable (module not loaded?)\n");
     return 0;
 }
 

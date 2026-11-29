@@ -385,10 +385,27 @@ MODULE_PARM_DESC(av_active_open_hook,
  * budget never gets a chance to decide. It counts ALL opens, including
  * read-only ones the entry handler would have filtered out, so a nonzero
  * value signals that write-intent coverage MAY have been lost, not that
- * a qualifying write was definitely missed. With maxactive sized to the
- * work budget (see av_register_open_probe()) this should stay at zero. */
+ * a qualifying write was definitely missed. A callback that blocks after
+ * security_file_open() (FUSE, FIFO) holds an instance until it returns, so
+ * a sustained storm can push this above zero even though the work budget
+ * is untouched - that is why avctl hook reports it too. */
+static bool av_open_nmissed_warned;
+static void av_open_nmissed_check(void) {
+  int nmissed;
+
+  if (av_open_nmissed_warned || !kr_active)
+    return;
+  nmissed = kr_active->nmissed;
+  if (nmissed > 0) {
+    av_open_nmissed_warned = true;
+    pr_warn("kernel-av: open probe missed %d invocation(s) since load - "
+            "write-intent coverage may be incomplete; check 'avctl hook' "
+            "and av_file_open_nmissed\n", nmissed);
+  }
+}
 static int av_file_open_nmissed_get(char *buffer,
                                     const struct kernel_param *kp) {
+  av_open_nmissed_check();
   return sprintf(buffer, "%d\n", kr_active ? kr_active->nmissed : 0);
 }
 static const struct kernel_param_ops av_file_open_nmissed_ops = {
@@ -1768,16 +1785,17 @@ static int handler_pre_openat(struct kprobe *p, struct pt_regs *regs) {
  * denied later by security_file_post_open(), so the exit handler's zero
  * return is not a final guarantee - the same residual false-positive
  * risk the old hook had. */
-/* Observation captured at kretprobe entry. It lives in ri->data and is
- * deliberately small: while the probed function runs (vfs_open() can block
- * in a filesystem ->open() callback for FUSE or a FIFO) the only resource
- * held is this pinned path/pid pair and the kretprobe instance itself.
- * Work admission, the fw allocation and queueing happen in exit_file_open()
- * once the open is known to have succeeded, so a storm of stalled opens
- * cannot consume the shared non-exec work budget. */
+/* Observation captured at kretprobe entry. It lives in ri->data and holds
+ * NO references at all: no path_get(), no get_task_pid(), no work slot.
+ * That is deliberate - unregister_kretprobe() disables the return handlers
+ * of outstanding instances rather than calling them, so any reference
+ * taken at entry would leak on rmmod while a FUSE/FIFO opener is blocked,
+ * pinning a mount and preventing unmount. The raw struct file pointer is
+ * safe here: the open itself holds a reference to it until the probed
+ * function returns, and the exit handler runs in the opening task's
+ * context. Work admission, allocation and path pinning happen there. */
 struct av_fileopen_obs {
-  struct path path;
-  struct pid *target_pid;
+  const struct file *file; /* borrowed; valid only until probed fn returns */
   pid_t pid;
   int flags;
   bool sensitive;
@@ -1786,7 +1804,7 @@ struct av_fileopen_obs {
   bool noise;
   bool created; /* FMODE_CREATED at entry; consumed by #263's split */
   u32 path_hash;
-  bool has_path; /* this instance owns the pinned path/pid in the fields above */
+  bool has_file;
 };
 
 struct av_fileopen_work {
@@ -1879,7 +1897,8 @@ static int entry_file_open(struct kretprobe_instance *ri,
   struct av_fileopen_obs *obs = (struct av_fileopen_obs *)ri->data;
   unsigned int flags;
 
-  obs->has_path = false;
+  obs->has_file = false;
+  av_open_nmissed_check();
   if (av_open_hook_is_security) {
     file = (const struct file *)regs_get_kernel_argument(regs, 0);
     path = file ? &file->f_path : NULL;
@@ -1964,18 +1983,17 @@ static int entry_file_open(struct kretprobe_instance *ri,
     kfree(buf);
   }
 
-  /* Pin the path argument, not file->f_path (uninitialised at vfs_open
-   * entry). The pinned reference is handed to the work item in the exit
-   * handler; no admission slot is held while the open is in flight. */
-  obs->path = *path;
-  path_get(&obs->path);
+  /* Borrow the file pointer only. The open itself holds the file (and
+   * therefore its path/vfsmount) until the probed function returns, so no
+   * reference of ours can outlive the return handler on unload. The exit
+   * handler pins what the work item needs. */
+  obs->file = file;
   obs->flags = (int)flags;
   /* FMODE_CREATED is set before both security_file_open() and vfs_open()
    * run (namei.c do_open()), so it is valid at kretprobe entry. */
   obs->created = !!(file->f_mode & FMODE_CREATED);
   obs->pid = task_tgid_nr(current);
-  obs->target_pid = get_task_pid(current, PIDTYPE_PID);
-  obs->has_path = true;
+  obs->has_file = true;
   /* Per the kretprobe contract, 0 means the return handler runs. It is
    * the only place that knows whether the open succeeded. */
   return 0;
@@ -1991,37 +2009,32 @@ static int exit_file_open(struct kretprobe_instance *ri,
   struct av_fileopen_obs *obs = (struct av_fileopen_obs *)ri->data;
   struct av_fileopen_work *fw;
 
-  if (!obs->has_path)
+  if (!obs->has_file)
     return 0;
-  obs->has_path = false; /* this handler now owns the pinned path/pid */
-  if (regs_return_value(regs) != 0) {
-    path_put(&obs->path);
-    put_pid(obs->target_pid);
+  obs->has_file = false; /* this handler is the only consumer */
+  if (regs_return_value(regs) != 0)
+    return 0; /* a rejected write did no harm; never kill for it */
+  if (!av_work_admit_nonexec())
     return 0;
-  }
-  if (!av_work_admit_nonexec()) {
-    path_put(&obs->path);
-    put_pid(obs->target_pid);
-    return 0;
-  }
   fw = kmalloc(sizeof(*fw), GFP_ATOMIC);
   if (!fw) {
     av_work_release();
-    path_put(&obs->path);
-    put_pid(obs->target_pid);
     return 0;
   }
-  /* Ownership of the entry-pinned path and pid moves to the work item;
-   * do not path_get()/get_task_pid() again here. */
-  fw->path = obs->path;
-  fw->target_pid = obs->target_pid;
+  /* Pin only now, in the opening task's context with a live struct file.
+   * Nothing is pinned at entry, so an outstanding instance on rmmod
+   * cannot leak a path/vfsmount reference. d_path() in the worker still
+   * uses the frozen verdicts above and only renders for the log line. */
+  fw->path = obs->file->f_path;
+  path_get(&fw->path);
+  fw->target_pid = get_task_pid(current, PIDTYPE_PID);
   fw->pid = obs->pid;
   fw->flags = obs->flags;
   fw->sensitive = obs->sensitive;
   fw->sensitive_known = obs->sensitive_known;
-  fw->created = obs->created;
   fw->pseudo = obs->pseudo;
   fw->noise = obs->noise;
+  fw->created = obs->created;
   fw->path_hash = obs->path_hash;
   INIT_WORK(&fw->work, av_fileopen_work_fn);
   queue_work(av_wq, &fw->work);
@@ -2163,6 +2176,7 @@ static int av_register_open_probe(void) {
     }
 
     av_open_hook_is_security = (rp == &kr_file_open);
+    av_open_nmissed_warned = false;
     ret = register_kretprobe(rp);
     if (ret < 0) {
       pr_warn("kernel-av: register_kretprobe(%s) failed: %d; %s\n", sym, ret,
@@ -2206,6 +2220,7 @@ static void av_unregister_open_probe(void) {
   /* Stop taking new admission slots before removing the return handlers;
    * anything already queued drains through av_wq as usual. */
   av_open_probe_live = false;
+  av_open_nmissed_warned = false;
   if (av_legacy_openat_hook)
     unregister_kprobe(&kp_openat);
   else if (kr_active)
