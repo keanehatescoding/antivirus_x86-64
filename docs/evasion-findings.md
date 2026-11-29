@@ -193,8 +193,9 @@ thin-LTO 7.3 host `vfs_open()` has live call sites while
 `security_file_open()` has none. Only one hook is ever registered, so an
 open is never counted twice and no dedup ring is needed. `av_open_hook`
 forces either probe (`1` = security_file_open, `2` = vfs_open) for
-debugging, and the read-only `av_active_open_hook` reports which one won;
-`av_legacy_openat_hook=1` remains the last-resort escape hatch.
+debugging (values outside 0..2 are rejected), and the read-only
+`av_active_open_hook` reports which one won; `av_legacy_openat_hook=1`
+remains the last-resort escape hatch.
 
 `security_file_open()` sees both normal opens (`vfs_open()` →
 `do_dentry_open()`) and atomic opens (`->atomic_open()` → `finish_open()`
@@ -235,7 +236,9 @@ Three observability signals exist:
   `av_open_hook_hits` moved. `security_file_open` is tried first; if it
   registers but never fires, it is unregistered and `vfs_open` is tried;
   if neither works, the module falls back to the legacy
-  `__x64_sys_openat` kprobe. The legacy hook is a syscall-entry hook
+  `__x64_sys_openat` kprobe, which is self-tested too: if it also fails
+  to fire, the module logs that write-intent heuristics are INACTIVE
+  rather than claiming coverage. The legacy hook is a syscall-entry hook
   with no access to the VFS-layer `FMODE_CREATED` bit, so newly created
   files cannot be distinguished from modifications of existing ones
   there. That fallback reintroduces the bulk-extraction false positive

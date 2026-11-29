@@ -337,9 +337,26 @@ MODULE_PARM_DESC(av_legacy_openat_hook,
  * back to the legacy openat hook if the chosen probe cannot be used, so a
  * bad choice never leaves the system with no write-intent coverage. */
 static int av_open_hook; /* 0 = auto, 1 = security_file_open, 2 = vfs_open */
-module_param(av_open_hook, int, 0444);
+static int av_open_hook_set(const char *val, const struct kernel_param *kp) {
+  int ret = param_set_int(val, kp);
+
+  if (ret)
+    return ret;
+  /* Anything outside 0..2 would silently fall through to auto in the
+   * selection loop. Reject it at load/sysfs-write time instead. */
+  if (av_open_hook < 0 || av_open_hook > 2) {
+    pr_err("kernel-av: av_open_hook=%d out of range (0..2)\n", av_open_hook);
+    return -EINVAL;
+  }
+  return 0;
+}
+static const struct kernel_param_ops av_open_hook_ops = {
+    .set = av_open_hook_set,
+    .get = param_get_int,
+};
+module_param_cb(av_open_hook, &av_open_hook_ops, &av_open_hook, 0444);
 MODULE_PARM_DESC(av_open_hook,
-                 "Force a write-intent open kretprobe: 0 = auto (prefer security_file_open, fall back to vfs_open), 1 = security_file_open only, 2 = vfs_open only (default 0; debugging aid)");
+                 "Force a write-intent open kretprobe: 0 = auto (prefer security_file_open, fall back to vfs_open), 1 = security_file_open only, 2 = vfs_open only (default 0; debugging aid; values outside 0..2 are rejected)");
 
 /* Which hook actually won at load, for operators and CI. */
 static const char *av_active_open_hook = "none";
@@ -1971,7 +1988,7 @@ static bool av_open_probe_selftest(const char *sym) {
   filp_close(f, NULL);
   after = atomic_read(&av_open_hook_hits);
   if (after <= before) {
-    pr_err("kernel-av: %s kretprobe registered but never fired in self-test "
+    pr_err("kernel-av: %s open hook registered but never fired in self-test "
            "(hits %d -> %d, nmissed=%d); write-intent heuristics would be "
            "INACTIVE\n",
            sym, before, after, kr_active ? kr_active->nmissed : 0);
@@ -1982,17 +1999,35 @@ static bool av_open_probe_selftest(const char *sym) {
   return true;
 }
 
+/* Register the last-resort syscall hook. It can be inlined away too on
+ * Clang-LTO kernels, so a successful register_kprobe() is not proof of
+ * coverage - run the same /dev/null self-test and make a dead hook loud. */
+static int av_register_legacy_hook(void) {
+  int ret;
+
+  kp_openat.pre_handler = handler_pre_openat;
+  av_legacy_openat_hook = true;
+  kr_active = NULL;
+  av_open_hook_is_security = false;
+  av_active_open_hook = "__x64_sys_openat";
+  ret = register_kprobe(&kp_openat);
+  if (ret < 0)
+    return ret;
+  if (!av_open_probe_selftest("__x64_sys_openat"))
+    pr_err("kernel-av: legacy __x64_sys_openat hook registered but did not "
+           "fire; write-intent heuristics are INACTIVE on this kernel\n");
+  return 0;
+}
+
 /* Register whichever open probe this load uses. Defined after the
  * handlers so the kretprobe callbacks are in scope. */
 static int av_register_open_probe(void) {
   int attempt;
 
   if (av_legacy_openat_hook) {
-    kp_openat.pre_handler = handler_pre_openat;
-    av_active_open_hook = "__x64_sys_openat";
     pr_info("kernel-av: av_legacy_openat_hook=1, write-intent opens tracked "
             "via __x64_sys_openat\n");
-    return register_kprobe(&kp_openat);
+    return av_register_legacy_hook();
   }
   /* The kernel default when maxactive == 0 is only max(10, 2*CPUs).
    * A fanotify/LSM permission check can hold an instance for a long
@@ -2061,13 +2096,10 @@ static int av_register_open_probe(void) {
    * modification of an existing file. On a creation-heavy workload that
    * means the old bulk-extraction false positive is back; operators can
    * use the trust list for a specific binary. */
-  av_legacy_openat_hook = true;
-  kp_openat.pre_handler = handler_pre_openat;
-  av_active_open_hook = "__x64_sys_openat";
   pr_warn("kernel-av: falling back to __x64_sys_openat for write-intent "
           "opens; creation-vs-modification discrimination is unavailable "
           "on this path and bulk extraction may trip the rapid-write kill\n");
-  return register_kprobe(&kp_openat);
+  return av_register_legacy_hook();
 }
 
 static void av_unregister_open_probe(void) {
