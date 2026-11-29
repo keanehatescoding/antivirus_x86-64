@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# test_open_hook_coverage_evasion.sh - baseline for moving the write-intent
-# open hook from the __x64_sys_openat kprobe to security_file_open (#105/#94).
+# test_open_hook_coverage_evasion.sh - coverage of the write-intent
+# security_file_open / vfs_open kretprobe (#105/#94).
 #
 # Question this answers: does the sensitive-path write-intent heuristic
 # ("write-intent open of sensitive path", av/behavior.c) still fire when the
@@ -14,25 +14,23 @@
 #
 #   control   openat(2), literal resident path       must be DETECTED, or the
 #                                                    run is INCONCLUSIVE
-#   open      raw open(2) syscall                    not hooked today
-#   creat     raw creat(2) syscall                   not hooked today
-#   openat2   raw openat2(2) syscall                 not hooked today
-#   symlink   openat() of a symlink whose target     hook sees the link name,
-#             is the sensitive file                  not the resolved target
-#   cold      openat() with the path string in a     the kprobe copies the
-#             not-yet-faulted-in file mapping        string in atomic context
-#                                                    and cannot fault it in
+#   open      raw open(2) syscall                    should be DETECTED: the
+#                                                    VFS hook sees every spelling
+#   creat     raw creat(2) syscall                   should be DETECTED
+#   openat2   raw openat2(2) syscall                 should be DETECTED
+#   symlink   openat() of a symlink whose target     should be DETECTED: the
+#             is the sensitive file                  VFS hook sees the resolved
+#                                                    target, not the link name
+#   cold      openat() with the path string in a     should be DETECTED: the
+#             not-yet-faulted-in file mapping        hook never copies user memory
 #
-# NOT covered: the user-memory TOCTOU (another thread rewriting the path
-# string between the hook's copy and the kernel's own). It cannot be made
-# deterministic without stalling the kernel's copy, and a flip-flopping
-# string trips the heuristic on whichever read happens to see the
-# sensitive name, so it would prove nothing either way.
+# NOT covered: the old user-memory TOCTOU (another thread rewriting the
+# path string between the syscall hook's copy and the kernel's own). The
+# VFS hook does not read user memory, so that race no longer applies.
 #
-# Expected today (syscall-entry kprobe): control DETECTED, the rest EVADED
-# except possibly symlink (depends on whether resolve_absolute_path follows
-# symlinks - this test is what settles that). Expected after the
-# security_file_open swap: everything DETECTED. Use --strict then.
+# Expected with the write-intent kretprobe: all cases DETECTED. --strict
+# asserts that; without it, an EVADED non-control case is only reported.
+# INCONCLUSIVE still means the control was not killed (dead hook).
 #
 # NEEDS THE LIVE KERNEL MODULE - run this in your VM, not standalone.
 # Usage: tests/evasion/test_open_hook_coverage_evasion.sh [--strict]
@@ -107,8 +105,9 @@ int main(int argc, char **argv)
 		fd = syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
 	} else if (!strcmp(mode, "cold")) {
 		/* path names a file holding the real target path + NUL. Map it
-		 * without touching it, so no PTE exists when the kernel's
-		 * syscall-entry hook tries to copy the string. */
+		 * without touching it, so no PTE exists; the old syscall-entry
+		 * hook copied the string in atomic context and dropped the
+		 * event, while the VFS hook never reads user memory. */
 		int sfd = open(path, O_RDONLY);
 		char *map;
 
@@ -198,9 +197,8 @@ if [ "$CONTROL_OK" -ne 1 ]; then
 fi
 
 echo "$EVADED case(s) evaded, $INCONCLUSIVE case(s) inconclusive."
-echo "Today's expectation: open/creat/openat2/cold EVADED (hook coverage and"
-echo "atomic-context copy gaps); symlink is the open question this settles."
-echo "After the security_file_open swap, re-run with --strict: all must be DETECTED."
+echo "With the write-intent kretprobe, all cases should be DETECTED; --strict"
+echo "fails on any EVADED non-control case."
 
 if [ "$STRICT" -eq 1 ] && [ "$EVADED" -gt 0 ]; then
     exit 1

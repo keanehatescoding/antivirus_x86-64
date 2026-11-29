@@ -16,8 +16,8 @@
 # blocked writers alive and requires a fresh regular-file control to still
 # be detected, so survival alone cannot hide exhausted tracking resources.
 #
-# The legacy __x64_sys_openat handler has no VFS inode to check and still
-# counts FIFO opens, so this test is only meaningful for the two kretprobes.
+# The FIFO filter lives in the kretprobe entry handler, so this test is
+# only meaningful when one of the two write-intent kretprobes is active.
 #
 # NEEDS THE LIVE KERNEL MODULE with security_file_open or vfs_open active.
 # Usage: sudo tests/evasion/test_fifo_open_hook.sh
@@ -35,7 +35,6 @@ case "$HOOK" in
     security_file_open|vfs_open) ;;
     *)
         echo "SKIP: the FIFO filter lives in the kretprobes; active hook is '$HOOK'."
-        echo "The legacy openat handler has no VFS inode to inspect."
         exit 2
         ;;
 esac
