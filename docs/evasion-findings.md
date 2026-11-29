@@ -348,6 +348,17 @@ and unzip do not rename at all and are unaffected.
 trip the in-place counter; that is deliberate, since it is the same
 shape as an in-place encryption pass.
 
+**The legacy openat fallback does not get the #256 split.** When the
+module falls back to `av_legacy_openat_hook=1`,
+`av_behavior_check_openat()` has no `struct file *` and therefore no
+`FMODE_CREATED`; it passes `created=false`, so every write-intent open,
+including one that just created its file, is counted in the existing-file
+kill ring and a bulk extraction can still be killed. The creation-only
+ring and `event=bulk-create` belong to the `security_file_open`/
+`vfs_open` path only. This preserves the fallback's pre-#263 behavior
+rather than introducing a new regression, and is another reason the
+fallback is not a remedy for a dead write-intent probe.
+
 **Probe dependency on thin-LTO kernels.** `event=bulk-replace` logging
 and the rename-based self-delete correlation (#233) both depend on the
 `security_inode_rename` kprobe firing. The extension-append rename kill
