@@ -1873,7 +1873,11 @@ static int entry_file_open(struct kretprobe_instance *ri,
    * fail admission. FIFOs are IPC, not file modifications, so drop them
    * here - before hits, admission and allocation - and release the
    * instance immediately with 1. Regular-file tracking is untouched. */
-  if (path->dentry) {
+  /* d_inode() returns NULL for a negative dentry, and an inode can still
+   * be NULL on some filesystems' atomic-open paths. d_is_positive() makes
+   * the first guard explicit; keep the inode check as well so this can
+   * never dereference NULL in kretprobe (atomic) context. */
+  if (path->dentry && d_is_positive(path->dentry)) {
     const struct inode *inode = d_inode(path->dentry);
 
     if (inode && S_ISFIFO(inode->i_mode))
