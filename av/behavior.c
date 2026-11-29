@@ -130,6 +130,17 @@
  * MAX_TRACKED_PATHS above - sized
  * to exactly cover the threshold. */
 
+/* #263: renames that REPLACE an existing regular file are counted in their
+ * own sliding window and LOG (event=bulk-replace) once per process
+ * incarnation - never kill. This restores visibility lost when created-file
+ * opens stopped feeding the rapid-write kill counter: write fN.tmp, rename
+ * over fN is exactly what rsync/rpm/dpkg/git do, so a kill path here would
+ * reproduce #256 for package managers. Separate ring, same window/threshold
+ * as the write-open counter; the log is bounded to one line per process. */
+#define REPLACE_WINDOW_MS WRITE_OPEN_WINDOW_MS
+#define REPLACE_THRESHOLD WRITE_OPEN_THRESHOLD
+#define MAX_TRACKED_REPLACES REPLACE_THRESHOLD
+
 /* Paths under these prefixes are excluded from BOTH the rapid-write
  * counter and the sensitive-path check entirely - not just given a
  * pass on one heuristic. These are pseudo-filesystems (sysfs, procfs)
@@ -334,10 +345,22 @@ struct av_behavior_entry {
   unsigned long recent_created_jiffies[MAX_TRACKED_PATHS];
   unsigned int recent_created_next;
   unsigned int recent_created_filled;
-  /* Log the creation burst once per process, not once per file: a
-   * ratelimited pr_info can be suppressed by an earlier extraction and
-   * hide a later burst entirely. */
+  /* Log the creation burst once per process incarnation, not once per
+   * file and not re-armed by a count dropping back below the threshold:
+   * a ratelimited pr_info can be suppressed by an earlier extraction and
+   * hide a later burst entirely, and a cleared flag lets a single burst
+   * emit several lines after an unlink/recreate of a counted path. */
   bool bulk_create_logged;
+
+  /* Rename-over-existing-target ring (#263). Own ring and one-shot flag,
+   * fed only by av_behavior_note_replace() from the inode-level rename
+   * probe - never from the syscall rename hook, so each replacement is
+   * counted exactly once. Log-only: no kill path uses this ring. */
+  u32 recent_replace_hashes[MAX_TRACKED_REPLACES];
+  unsigned long recent_replace_jiffies[MAX_TRACKED_REPLACES];
+  unsigned int recent_replace_next;
+  unsigned int recent_replace_filled;
+  bool bulk_replace_logged;
 
   /* Same true-sliding-window dedup-ring-buffer idea as
    * recent_path_hashes above, but for the rename heuristic: counts
@@ -1616,6 +1639,11 @@ void av_behavior_record_exec(pid_t pid, const char *path,
       e->recent_created_next = 0;
       e->recent_created_filled = 0;
       e->bulk_create_logged = false;
+      /* #263: the replacement ring and its log flag belong to this task
+       * incarnation too, for the same reason as the creation ring. */
+      e->recent_replace_next = 0;
+      e->recent_replace_filled = 0;
+      e->bulk_replace_logged = false;
     }
   }
   mutex_unlock(&behavior_lock);
@@ -1676,19 +1704,19 @@ static void av_behavior_check_openat_common(pid_t pid, const char *path,
           e->recent_created_hashes, e->recent_created_jiffies,
           MAX_TRACKED_PATHS, &e->recent_created_next,
           &e->recent_created_filled);
-      if (created_n > WRITE_OPEN_THRESHOLD) {
-        if (!e->bulk_create_logged) {
-          char *esc = av_log_escape(path, GFP_KERNEL);
+      if (created_n > WRITE_OPEN_THRESHOLD && !e->bulk_create_logged) {
+        char *esc = av_log_escape(path, GFP_KERNEL);
 
-          e->bulk_create_logged = true;
-          pr_info(
-              "kernel-av: event=bulk-create type=behavioral path=\"%s\" "
-              "count=%u (new files; not killed)\n",
-              av_log_str(esc), created_n);
-          kfree(esc);
-        }
-      } else {
-        e->bulk_create_logged = false;
+        /* One line per process incarnation. Do not reset this on the
+         * count falling back below the threshold: unlink-and-recreate
+         * of a recently counted path makes sliding_window_note() return
+         * zero, which would otherwise let one burst log twice. */
+        e->bulk_create_logged = true;
+        pr_info(
+            "kernel-av: event=bulk-create type=behavioral path=\"%s\" "
+            "count=%u (new files; not killed)\n",
+            av_log_str(esc), created_n);
+        kfree(esc);
       }
     } else {
       unsigned int in_window = sliding_window_note(
@@ -2280,6 +2308,51 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
     kill_with_reason(
         target_pid, newpath,
         "rapid extension-append renames (possible ransomware encryption pass)");
+}
+
+/* #263: log-only accounting for renames that REPLACE an existing regular
+ * file. Called from the work item queued by main.c's security_inode_rename
+ * kprobe - NEVER from the syscall rename hooks, which continue to drive
+ * av_behavior_check_rename() (extension-append kill + sensitive-path check)
+ * unchanged. Feeding one replacement from both paths would double-count it.
+ *
+ * The decision to log is made here on the path rendered at hook time, not
+ * on a worker-rendered name: an ancestor can be renamed before the worker
+ * runs, and a late string could collapse distinct files onto one name.
+ * Trusted / pseudo-fs / noise exemptions match the other volume-based
+ * signals; this function has no kill path of any kind, so losing an event
+ * under pressure is acceptable. */
+void av_behavior_note_replace(pid_t pid, const char *path) {
+  struct av_behavior_entry *e;
+  u32 path_hash;
+
+  if (path_is_pseudo_fs(path) || path_is_rapid_write_noise(path))
+    return;
+
+  path_hash = full_name_hash(NULL, path, strlen(path));
+  mutex_lock(&behavior_lock);
+  e = get_or_create_entry(pid);
+  if (e && !e->trusted) {
+    unsigned int in_window = sliding_window_note(
+        path_hash, jiffies, REPLACE_WINDOW_MS, e->recent_replace_hashes,
+        e->recent_replace_jiffies, MAX_TRACKED_REPLACES,
+        &e->recent_replace_next, &e->recent_replace_filled);
+
+    if (in_window > REPLACE_THRESHOLD && !e->bulk_replace_logged) {
+      char *esc = av_log_escape(path, GFP_KERNEL);
+
+      /* Once per process incarnation: re-arming on a count falling back
+       * below the threshold would let one long replacement burst emit
+       * several lines. PID reuse resets the flag in
+       * av_behavior_record_exec(). */
+      e->bulk_replace_logged = true;
+      pr_info("kernel-av: event=bulk-replace type=behavioral path=\"%s\" "
+              "count=%u (existing files replaced; not killed)\n",
+              av_log_str(esc), in_window);
+      kfree(esc);
+    }
+  }
+  mutex_unlock(&behavior_lock);
 }
 
 int av_behavior_init(void) {

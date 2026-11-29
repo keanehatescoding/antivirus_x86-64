@@ -6,6 +6,8 @@
 #   - extracting a few hundred files must NOT be killed
 #   - overwriting existing files in place must still be killed
 #   - a creation-heavy burst must log (event=bulk-create), not kill
+#   - temp-file replacements must log (event=bulk-replace), never kill;
+#     plain moves that replace nothing must not log it
 #
 # All fixtures are built BEFORE loading av.ko: generating hundreds of
 # files with the module loaded would itself trip the heuristic and kill
@@ -73,9 +75,13 @@ pass "module and avd built"
 section "fixtures (before loading the module)"
 SRC="$WORK/src"
 OVERWRITE="$WORK/overwrite"
-mkdir -p "$SRC" "$OVERWRITE"
+REPLACE="$WORK/replace"
+MOVE="$WORK/move"
+mkdir -p "$SRC" "$OVERWRITE" "$REPLACE" "$MOVE"
 for i in $(seq 1 240); do printf 'file %s\n' "$i" > "$SRC/file_$i.txt"; done
 for i in $(seq 1 120); do printf 'old\n' > "$OVERWRITE/f$i"; done
+# Targets for the bulk-replace (write temp, rename over existing) case.
+for i in $(seq 0 119); do printf 'old\n' > "$REPLACE/f$i"; done
 tar -czf "$WORK/archive.tgz" -C "$SRC" . || { fail "tar archive"; exit 1; }
 cat > "$WORK/writer.c" <<'CEOF'
 #include <fcntl.h>
@@ -83,10 +89,28 @@ cat > "$WORK/writer.c" <<'CEOF'
 #include <stdlib.h>
 #include <unistd.h>
 /* Stay alive across the whole 2s window without exec'ing anything:
- * shell sleep/read timeouts perturb the probe budget in this test. */
+ * shell sleep/read timeouts perturb the probe budget in this test.
+ * mode 0: overwrite fN in place; 1: create nN;
+ * mode 2: write fN.tmp and rename it OVER existing fN (replacement);
+ * mode 3: write fN.tmp and rename it to a fresh mN (plain move). */
 int main(int argc, char **argv) {
-  int i, create = (argc > 2 && atoi(argv[2]) == 1);
+  int i, mode = (argc > 2) ? atoi(argv[2]) : 0;
+  int create = (mode == 1);
   if (argc < 2) return 2;
+  if (mode == 2 || mode == 3) {
+    for (i = 0; i < 120; i++) {
+      char tmp[4096], dest[4096];
+      int fd;
+      snprintf(tmp, sizeof(tmp), "%s/f%d.tmp", argv[1], i);
+      fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd >= 0) { (void)!write(fd, "new", 3); close(fd); }
+      snprintf(dest, sizeof(dest), "%s/%s%d", argv[1],
+               mode == 2 ? "f" : "m", i);
+      if (rename(tmp, dest) != 0) return 3;
+      usleep(10000);
+    }
+    return 0;
+  }
   for (i = 0; i < 120; i++) {
     char p[4096];
     int fd;
@@ -99,7 +123,7 @@ int main(int argc, char **argv) {
 }
 CEOF
 gcc -O2 -o "$WORK/writer" "$WORK/writer.c" || { fail "writer build"; exit 1; }
-pass "240-file archive, 120 overwrite fixtures and writer harness"
+pass "240-file archive, overwrite/replace fixtures and writer harness"
 
 section "load module and start avd"
 insmod "$REPO_ROOT/av/av.ko" || { fail "insmod"; exit 1; }
@@ -125,22 +149,113 @@ else
     exit 1
 fi
 
+# The security_inode_rename probe can be inlined away on thin-LTO kernels
+# (#265). These two sections depend on THAT probe, not on the file-open
+# hook, so they run before the early SKIP below and still get coverage on
+# kernels where the write hook is dead. A missing bulk-replace line is a
+# truthful SKIP with a reason, never a silent pass: the liveness signal is
+# the read-only hit counter, independent of classification and of the new
+# ring.
+RENAME_HITS="/sys/module/av/parameters/av_inode_rename_hits"
+rename_hits() { cat "$RENAME_HITS" 2>/dev/null || echo 0; }
+
+section "1: temp-file replacement logs bulk-replace, does not kill"
+HITS_BEFORE="$(rename_hits)"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$REPLACE" 2 >/dev/null 2>&1
+rc=$?
+HITS_AFTER="$(rename_hits)"
+if [ "$rc" -eq 0 ]; then
+    pass "replacement writer survived"
+else
+    fail "replacement writer exited $rc (expected 0; this signal never kills)"
+fi
+if [ "$HITS_AFTER" -le "$HITS_BEFORE" ]; then
+    echo "  SKIP: reason=security_inode_rename-probe-inactive on $(uname -r) (hits $HITS_BEFORE -> $HITS_AFTER); see docs/evasion-findings.md"
+else
+    if dmesg_since "$MARK" | grep -q 'event=bulk-replace'; then
+        pass "bulk-replace was logged"
+    else
+        fail "no event=bulk-replace log line despite an active rename probe"
+    fi
+fi
+
+section "2: a plain move (no replaced target) does not log bulk-replace"
+HITS_BEFORE="$(rename_hits)"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$MOVE" 3 >/dev/null 2>&1
+rc=$?
+HITS_AFTER="$(rename_hits)"
+if [ "$rc" -eq 0 ]; then
+    pass "plain-move writer survived"
+else
+    fail "plain-move writer exited $rc"
+fi
+if [ "$HITS_AFTER" -le "$HITS_BEFORE" ]; then
+    echo "  SKIP: reason=security_inode_rename-probe-inactive on $(uname -r) (hits $HITS_BEFORE -> $HITS_AFTER); see docs/evasion-findings.md"
+else
+    if dmesg_since "$MARK" | grep -q 'event=bulk-replace'; then
+        fail "bulk-replace logged for renames that replaced nothing"
+    else
+        pass "no bulk-replace line for plain moves"
+    fi
+fi
+
 # The security_file_open kretprobe does not fire on some newer kernels
 # (seen on 7.3.x - see docs/evasion-findings.md). Without it none of the
 # behavioral assertions below can pass, so skip rather than fail the
 # whole suite on an unsupported stack.
-section "canary: does the write hook fire on this kernel?"
-mkdir -p "$WORK/canary"
+#
+# IMPORTANT: the expected bulk-create line is NOT a valid hook-activity
+# probe. If creation classification regresses and the writer is SIGKILLed,
+# no line is emitted and the old code reported a successful SKIP. Use an
+# independent signal instead: a write-intent open under /.ssh/ is killed
+# by the sensitive-path rule regardless of created-vs-existing counting.
+# Once #265 lands, switch to its hook hit counter - non-destructive and
+# equally independent of classification.
+section "canary: is the security_file_open hook active on this kernel?"
+mkdir -p "$WORK/canary" "$WORK/.ssh"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$WORK/.ssh" 1 >/dev/null 2>&1
+sensitive_rc=$?
+sensitive_logged=0
+if dmesg_since "$MARK" | grep -q 'reason="write-intent open of sensitive path"'; then
+    sensitive_logged=1
+fi
+hook_active=0
+if [ "$sensitive_rc" -eq 137 ] || [ "$sensitive_logged" -eq 1 ]; then
+    hook_active=1
+fi
+
 MARK="$(dmesg_mark)"
 "$WORK/writer" "$WORK/canary" 1 >/dev/null 2>&1
-if ! dmesg_since "$MARK" | grep -q 'event=bulk-create'; then
-    echo "  SKIP: no security_file_open behavior events on $(uname -r); see docs/evasion-findings.md"
-    echo "bulk-write tests: skipped (hook not active)"
+create_rc=$?
+create_logged=0
+if dmesg_since "$MARK" | grep -q 'event=bulk-create'; then
+    create_logged=1
+fi
+
+if [ "$hook_active" -eq 0 ]; then
+    # No independent evidence the hook ran: a truthful skip is allowed,
+    # but never when the creation canary was killed.
+    if [ "$create_rc" -eq 137 ]; then
+        fail "creation canary was killed (rc=137) but no independent hook signal; refusing to skip"
+        echo "bulk-write tests: $PASS passed, $FAIL failed"
+        exit 1
+    fi
+    echo "  SKIP: reason=no-security_file_open-events on $(uname -r); write-hook sections 3-5 skipped, rename sections 1-2 ran; see docs/evasion-findings.md"
+    echo "bulk-write tests: rename sections complete; write-hook sections skipped"
     exit 0
 fi
-pass "write hook is active"
+pass "security_file_open hook is active (sensitive canary rc=$sensitive_rc)"
+if [ "$create_rc" -eq 137 ] || [ "$create_logged" -eq 0 ]; then
+    fail "creation canary rc=$create_rc, event=bulk-create logged=$create_logged (a killed canary is a failure, never a skip)"
+fi
+if [ "$create_rc" -eq 0 ] && [ "$create_logged" -eq 1 ]; then
+    pass "write hook is active and creation classification is correct"
+fi
 
-section "1: tar extraction creates files and must not be killed"
+section "3: tar extraction creates files and must not be killed"
 mkdir -p "$WORK/dst"
 MARK="$(dmesg_mark)"
 tar -xzf "$WORK/archive.tgz" -C "$WORK/dst" >/dev/null 2>&1
@@ -161,7 +276,7 @@ else
     fail "extraction was incomplete"
 fi
 
-section "2: in-place overwrites are still killed"
+section "4: in-place overwrites are still killed"
 MARK="$(dmesg_mark)"
 "$WORK/writer" "$OVERWRITE" 0 >/dev/null 2>&1 &
 writer=$!
@@ -178,7 +293,7 @@ else
     fail "no rapid-write kill logged for in-place writes"
 fi
 
-section "3: creation-heavy burst logs, does not kill"
+section "5: creation-heavy burst logs, does not kill"
 mkdir -p "$WORK/create"
 MARK="$(dmesg_mark)"
 "$WORK/writer" "$WORK/create" 1 >/dev/null 2>&1

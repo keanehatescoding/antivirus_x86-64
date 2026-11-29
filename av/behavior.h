@@ -174,6 +174,15 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
                                const char *newpath, struct pid *target_pid);
 
+/* #263: log-only accounting for a rename that replaced an EXISTING regular
+ * file. Called from the work item queued by the security_inode_rename kprobe
+ * in main.c, never from the syscall rename hooks (those keep feeding
+ * av_behavior_check_rename()). Emits at most one event=bulk-replace line per
+ * process incarnation; there is deliberately no kill path. `pid` is the
+ * tgid - see the note above. `path` is the hook-time rendering of the new
+ * (replaced) name; it may be mount-relative. */
+void av_behavior_note_replace(pid_t pid, const char *path);
+
 /* Trusted-binary-hash management, mirroring sigtable.c's pattern.
  * Returns 0 on success, negative errno on failure (-EINVAL for a
  * malformed hex string, -ENOMEM on allocation failure). */
