@@ -179,24 +179,38 @@ static struct kprobe kp_inode_rename = {
 static struct kprobe kp_openat = {
     .symbol_name = "__x64_sys_openat",
 };
-/* Write-intent open tracking at the VFS layer (#105, #94): vfs_open()
- * receives the struct file the kernel actually resolved, for every open
- * that reaches the VFS (open/creat/openat/openat2, kernel-internal), so
- * there is no user string to copy and no syscall ABI to name. kp_openat
- * above is kept only behind av_legacy_openat_hook.
+/* Write-intent open tracking (#105, #94). Exactly ONE kretprobe is active:
+ * security_file_open() is preferred because it is called from
+ * do_dentry_open() on BOTH the normal path (vfs_open() -> do_dentry_open())
+ * and the atomic-open path (fs -> finish_open() -> do_dentry_open()). It
+ * therefore preserves the coverage the old probe had, including NFSv4/FUSE
+ * atomic opens that set FMODE_OPENED and skip vfs_open() entirely.
  *
- * vfs_open() is chosen over security_file_open() because the latter is
- * inlined into the LSM static-call trampolines on Clang thin-LTO kernels
- * (the out-of-line symbol has no callers there), and over do_dentry_open()
- * because that is inlined into vfs_open() on the same builds. On the
- * thin-LTO 7.3 host vfs_open() has 8 live call sites, while security_file
- * _open() and __x64_sys_openat() have none. A kretprobe gives us the
- * open's return value so failed opens can be dropped. */
+ * On Clang thin-LTO kernels security_file_open() is inlined into the LSM
+ * static-call trampolines and the out-of-line symbol has no callers. The
+ * load-time /dev/null self-test detects that and falls back to vfs_open(),
+ * which still has live call sites there. Never register both: an open that
+ * reaches both hooks would be counted twice toward the rapid-write
+ * threshold. kp_openat is a last-resort escape hatch behind
+ * av_legacy_openat_hook. A kretprobe gives us the open's return value so
+ * failed opens can be dropped. */
 struct av_fileopen_work; /* defined with the deferred work item below */
 static struct kretprobe kr_file_open = {
+    .kp.symbol_name = "security_file_open",
+    .data_size = sizeof(struct av_fileopen_work *),
+};
+/* Separate struct for the fallback: re-registering the same kretprobe
+ * after unregistering it fails with -EINVAL because registration state
+ * (kp.addr, list heads) is left behind. */
+static struct kretprobe kr_file_open_vfs = {
     .kp.symbol_name = "vfs_open",
     .data_size = sizeof(struct av_fileopen_work *),
 };
+static struct kretprobe *kr_active; /* whichever is currently registered */
+/* Set when the security_file_open probe is registered: its arguments are
+ * (file, cred) and file->f_path is already initialised, unlike vfs_open()
+ * where the path is argument 0 and file->f_path is not yet set. */
+static bool av_open_hook_is_security;
 static struct kprobe kp_unlink = {
     .symbol_name = "__x64_sys_unlink",
 };
@@ -315,9 +329,32 @@ MODULE_PARM_DESC(av_toctou_test_delay_ms,
 static bool av_legacy_openat_hook;
 module_param(av_legacy_openat_hook, bool, 0444);
 MODULE_PARM_DESC(av_legacy_openat_hook,
-                 "Track write-intent opens via the legacy __x64_sys_openat kprobe instead of vfs_open (default 0 = vfs_open); escape hatch");
+                 "Track write-intent opens via the legacy __x64_sys_openat kprobe instead of either kretprobe (default 0 = prefer security_file_open, fall back to vfs_open); escape hatch");
 
-/* Read-only observability for the vfs_open kretprobe. nmissed
+/* Force one of the two kretprobes for debugging. 0 (default) = prefer
+ * security_file_open, fall back to vfs_open when its self-test fails;
+ * 1 = security_file_open only; 2 = vfs_open only. Forced modes still fall
+ * back to the legacy openat hook if the chosen probe cannot be used, so a
+ * bad choice never leaves the system with no write-intent coverage. */
+static int av_open_hook; /* 0 = auto, 1 = security_file_open, 2 = vfs_open */
+module_param(av_open_hook, int, 0444);
+MODULE_PARM_DESC(av_open_hook,
+                 "Force a write-intent open kretprobe: 0 = auto (prefer security_file_open, fall back to vfs_open), 1 = security_file_open only, 2 = vfs_open only (default 0; debugging aid)");
+
+/* Which hook actually won at load, for operators and CI. */
+static const char *av_active_open_hook = "none";
+static int av_active_open_hook_get(char *buffer,
+                                   const struct kernel_param *kp) {
+  return sprintf(buffer, "%s\n", av_active_open_hook);
+}
+static const struct kernel_param_ops av_active_open_hook_ops = {
+    .get = av_active_open_hook_get,
+};
+module_param_cb(av_active_open_hook, &av_active_open_hook_ops, NULL, 0444);
+MODULE_PARM_DESC(av_active_open_hook,
+                 "active write-intent open hook (read-only: security_file_open, vfs_open, __x64_sys_openat, or none)");
+
+/* Read-only observability for the active open kretprobe. nmissed
  * counts probe hits for which no return-probe instance was available: in
  * that case even entry_file_open() is skipped, so the work-admission
  * budget never gets a chance to decide. It counts ALL opens, including
@@ -327,14 +364,14 @@ MODULE_PARM_DESC(av_legacy_openat_hook,
  * work budget (see av_register_open_probe()) this should stay at zero. */
 static int av_file_open_nmissed_get(char *buffer,
                                     const struct kernel_param *kp) {
-  return sprintf(buffer, "%d\n", kr_file_open.nmissed);
+  return sprintf(buffer, "%d\n", kr_active ? kr_active->nmissed : 0);
 }
 static const struct kernel_param_ops av_file_open_nmissed_ops = {
     .get = av_file_open_nmissed_get,
 };
 module_param_cb(av_file_open_nmissed, &av_file_open_nmissed_ops, NULL, 0444);
 MODULE_PARM_DESC(av_file_open_nmissed,
-                 "vfs_open kretprobe instances missed since load (read-only; nonzero means write-intent open coverage may have been lost)");
+                 "active open kretprobe instances missed since load (read-only; nonzero means write-intent open coverage may have been lost)");
 
 /* How many write-intent opens the ACTIVE hook's entry handler has seen
  * since load, counted before work admission so an overloaded workqueue
@@ -1686,12 +1723,14 @@ static int handler_pre_openat(struct kprobe *p, struct pt_regs *regs) {
  * is the one the user sees, and counting both would double every open in
  * a container toward the rapid-write threshold).
  *
- * vfs_open() receives the struct file before do_dentry_open() runs, so
- * both f_flags (O_CREAT/O_EXCL/O_TRUNC) and FMODE_CREATED are intact;
- * entry_file_open() freezes them into the work item. A successful
- * vfs_open() can still be denied later by security_file_post_open(), so
- * the exit handler's zero return is not a final guarantee - the same
- * residual false-positive risk the old hook had. */
+ * entry_file_open() freezes f_flags (O_CREAT/O_EXCL/O_TRUNC) and the
+ * entry-rendered path verdicts into the work item. It does NOT capture
+ * FMODE_CREATED: the work item carries no creation state, so this probe
+ * alone cannot apply the created-vs-existing split from #256. That split
+ * is added by #263 on top of this hook. A successful open can still be
+ * denied later by security_file_post_open(), so the exit handler's zero
+ * return is not a final guarantee - the same residual false-positive
+ * risk the old hook had. */
 struct av_fileopen_work {
   struct work_struct work;
   struct pid *target_pid;
@@ -1765,42 +1804,58 @@ static void av_fileopen_work_fn(struct work_struct *w) {
   av_work_release();
 }
 
-/* vfs_open(const struct path *path, struct file *file) - entry half.
- * Argument 1 (rsi) is the file, argument 0 (rdi) is the resolved path.
- * The path MUST come from argument 0: do_dentry_open() has not run yet,
- * so file->f_path is still uninitialised here. Nothing is queued in this
- * half; the exit handler drops opens that returned an error. */
+/* Entry half for whichever kretprobe won at load:
+ *  security_file_open(file, cred): argument 0 is the file. do_dentry_open()
+ *      has already set file->f_path before the LSM call, so use it.
+ *  vfs_open(path, file): argument 0 is the resolved path, argument 1 the
+ *      file. file->f_path is still uninitialised here, so the path MUST
+ *      come from argument 0.
+ * Nothing is queued in this half; the exit handler drops failed opens. */
 static int entry_file_open(struct kretprobe_instance *ri,
                            struct pt_regs *regs) {
-  const struct path *path =
-      (const struct path *)regs_get_kernel_argument(regs, 0);
-  const struct file *file =
-      (const struct file *)regs_get_kernel_argument(regs, 1);
+  const struct path *path;
+  const struct file *file;
   struct av_fileopen_work **slot = (struct av_fileopen_work **)ri->data;
   struct av_fileopen_work *fw;
   unsigned int flags;
 
   *slot = NULL;
+  if (av_open_hook_is_security) {
+    file = (const struct file *)regs_get_kernel_argument(regs, 0);
+    path = file ? &file->f_path : NULL;
+  } else {
+    path = (const struct path *)regs_get_kernel_argument(regs, 0);
+    file = (const struct file *)regs_get_kernel_argument(regs, 1);
+  }
+  /* Every exit below here must return 1: a kretprobe instance is held from
+   * entry until the probed function returns, and vfs_open() can block for a
+   * long time (e.g. a read-only FIFO open with no writer). Returning 0 on a
+   * filtered call would keep that instance reserved for the whole wait;
+   * maxactive blocked readers then starve later write opens of instances
+   * and entry_file_open() is skipped entirely. Returning 1 releases the
+   * instance immediately - there is no pinned path/pid or work budget to
+   * release on any of these paths. The single return 0 at the end is the
+   * only one that owns pinned references and needs exit_file_open(). */
   if (!file || !path || (current->flags & PF_KTHREAD))
-    return 0;
+    return 1;
   if (file->f_mode & FMODE_BACKING)
-    return 0;
+    return 1;
   flags = file->f_flags;
   if (flags & O_PATH)
-    return 0;
+    return 1;
   /* Same cheap integer pre-filter as the syscall hook: read-only opens
    * are the overwhelming majority and behavior.c would discard them. */
   if (!(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)))
-    return 0;
+    return 1;
   atomic_inc(&av_open_hook_hits);
 
   if (!av_work_admit_nonexec())
-    return 0;
+    return 1;
 
   fw = kmalloc(sizeof(*fw), GFP_ATOMIC);
   if (!fw) {
     av_work_release();
-    return 0;
+    return 1;
   }
 
   /* Freeze the policy input while the pathname is still the one the
@@ -1901,7 +1956,7 @@ static int exit_file_open(struct kretprobe_instance *ri,
  * context and require the entry handler to have seen it. /dev/null is
  * a pseudo-file the behavior engine ignores, so the self-test does not
  * feed a real event into the rapid-write window. */
-static bool av_open_probe_selftest(void) {
+static bool av_open_probe_selftest(const char *sym) {
   struct file *f;
   int before = atomic_read(&av_open_hook_hits);
   int after;
@@ -1916,25 +1971,25 @@ static bool av_open_probe_selftest(void) {
   filp_close(f, NULL);
   after = atomic_read(&av_open_hook_hits);
   if (after <= before) {
-    pr_err("kernel-av: vfs_open kretprobe registered but never "
-           "fired in self-test (hits %d -> %d, nmissed=%d); write-intent "
-           "heuristics would be INACTIVE\n",
-           before, after, kr_file_open.nmissed);
+    pr_err("kernel-av: %s kretprobe registered but never fired in self-test "
+           "(hits %d -> %d, nmissed=%d); write-intent heuristics would be "
+           "INACTIVE\n",
+           sym, before, after, kr_active ? kr_active->nmissed : 0);
     return false;
   }
-  pr_info("kernel-av: vfs_open self-test passed (write-intent "
-          "hits %d -> %d)\n",
-          before, after);
+  pr_info("kernel-av: %s self-test passed (write-intent hits %d -> %d)\n",
+          sym, before, after);
   return true;
 }
 
 /* Register whichever open probe this load uses. Defined after the
  * handlers so the kretprobe callbacks are in scope. */
 static int av_register_open_probe(void) {
-  int ret;
+  int attempt;
 
   if (av_legacy_openat_hook) {
     kp_openat.pre_handler = handler_pre_openat;
+    av_active_open_hook = "__x64_sys_openat";
     pr_info("kernel-av: av_legacy_openat_hook=1, write-intent opens tracked "
             "via __x64_sys_openat\n");
     return register_kprobe(&kp_openat);
@@ -1948,18 +2003,58 @@ static int av_register_open_probe(void) {
   kr_file_open.maxactive = AV_MAX_INFLIGHT_WORK - AV_EXEC_RESERVED_WORK;
   kr_file_open.entry_handler = entry_file_open;
   kr_file_open.handler = exit_file_open;
-  ret = register_kretprobe(&kr_file_open);
-  if (ret < 0) {
-    pr_warn("kernel-av: register_kretprobe(vfs_open) failed: %d; "
-            "falling back to the legacy openat hook\n",
-            ret);
-    goto fallback;
-  }
-  if (av_open_probe_selftest())
-    return 0;
-  unregister_kretprobe(&kr_file_open);
+  kr_file_open_vfs.maxactive = kr_file_open.maxactive;
+  kr_file_open_vfs.entry_handler = entry_file_open;
+  kr_file_open_vfs.handler = exit_file_open;
 
-fallback:
+  /* At most one kretprobe is ever registered. security_file_open() covers
+   * both normal and atomic opens, so prefer it; vfs_open() is only used
+   * where the LTO kernel has inlined the security hook away. av_open_hook
+   * forces either choice for debugging. */
+  for (attempt = 0; attempt < 2; attempt++) {
+    struct kretprobe *rp;
+    const char *sym;
+    int ret;
+
+    if (av_open_hook == 1) {
+      rp = &kr_file_open;
+      sym = kr_file_open.kp.symbol_name;
+      if (attempt)
+        break;
+    } else if (av_open_hook == 2) {
+      rp = &kr_file_open_vfs;
+      sym = kr_file_open_vfs.kp.symbol_name;
+      if (attempt)
+        break;
+    } else {
+      rp = attempt ? &kr_file_open_vfs : &kr_file_open;
+      sym = rp->kp.symbol_name;
+    }
+
+    av_open_hook_is_security = (rp == &kr_file_open);
+    ret = register_kretprobe(rp);
+    if (ret < 0) {
+      pr_warn("kernel-av: register_kretprobe(%s) failed: %d; %s\n", sym, ret,
+              av_open_hook ? "using legacy openat hook" : "trying next hook");
+      continue;
+    }
+    kr_active = rp;
+    if (av_open_probe_selftest(sym)) {
+      av_active_open_hook = sym;
+      if (!av_open_hook_is_security)
+        pr_warn("kernel-av: vfs_open fallback active: atomic opens that "
+                "set FMODE_OPENED via ->atomic_open()/finish_open() skip "
+                "vfs_open() and are NOT observed; see "
+                "docs/evasion-findings.md\n");
+      return 0;
+    }
+    kr_active = NULL;
+    pr_warn("kernel-av: %s self-test failed; unregistering and %s\n", sym,
+            av_open_hook ? "using legacy openat hook" : "trying next hook");
+    unregister_kretprobe(rp);
+  }
+  av_open_hook_is_security = false;
+
   /* Restoring coverage is more important than keeping the VFS-layer
    * signal. The legacy hook sees only syscall arguments, so it cannot
    * know the VFS FMODE_CREATED bit: every write looks like a
@@ -1968,6 +2063,7 @@ fallback:
    * use the trust list for a specific binary. */
   av_legacy_openat_hook = true;
   kp_openat.pre_handler = handler_pre_openat;
+  av_active_open_hook = "__x64_sys_openat";
   pr_warn("kernel-av: falling back to __x64_sys_openat for write-intent "
           "opens; creation-vs-modification discrimination is unavailable "
           "on this path and bulk extraction may trip the rapid-write kill\n");
@@ -1977,8 +2073,11 @@ fallback:
 static void av_unregister_open_probe(void) {
   if (av_legacy_openat_hook)
     unregister_kprobe(&kp_openat);
-  else
-    unregister_kretprobe(&kr_file_open);
+  else if (kr_active)
+    unregister_kretprobe(kr_active);
+  kr_active = NULL;
+  av_active_open_hook = "none";
+  av_open_hook_is_security = false;
 }
 
 /* ---- unlink/unlinkat: sensitive-path deletion (self-delete is the
@@ -2454,7 +2553,8 @@ static int __init av_init(void) {
   if (ret < 0) {
     pr_err("kernel-av: register open probe (%s) failed: %d\n",
            av_legacy_openat_hook ? kp_openat.symbol_name
-                                 : kr_file_open.kp.symbol_name, ret);
+                                 : (kr_active ? kr_active->kp.symbol_name
+                                              : "none"), ret);
     goto err_kp_bprm_check;
   }
 

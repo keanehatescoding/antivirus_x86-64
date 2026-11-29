@@ -185,36 +185,63 @@ This is a property of the **build**, not the version number — and Clang
 LTO is the normal configuration for Android GKI kernels, which is
 relevant to the arm64 direction in #261.
 
-The fix is to probe `vfs_open()` instead. On the thin-LTO host it has 8
-live call sites (from `path_openat`, `dentry_open`, `vfs_lookup_open`,
-`backing_file_open`, ...); `do_dentry_open()` has none (inlined into
-`vfs_open`), and `path_openat()` fires but has no `struct file *` at
-entry. At `vfs_open()` entry the file pointer is argument 1, and both
-`f_flags` and `FMODE_CREATED` are intact (`do_dentry_open()` has not run
-yet), so the creation/modification split from #256 still works. Caveats:
-overlayfs opens a backing file per user open (already filtered via
-`FMODE_BACKING`), filesystems using `atomic_open()` may skip `vfs_open()`
-entirely, and `security_file_post_open()` can still deny after a zero
-return. `av_file_open_nmissed` cannot detect a never-entered probe; it
-counts only missed return instances.
+The fix chooses **one** write-intent kretprobe at load. It prefers the
+old `security_file_open()` and falls back to `vfs_open()` only when the
+load-time `/dev/null` self-test shows the security probe never fires
+(Clang thin-LTO inlines it into the LSM static-call trampolines). On the
+thin-LTO 7.3 host `vfs_open()` has live call sites while
+`security_file_open()` has none. Only one hook is ever registered, so an
+open is never counted twice and no dedup ring is needed. `av_open_hook`
+forces either probe (`1` = security_file_open, `2` = vfs_open) for
+debugging, and the read-only `av_active_open_hook` reports which one won;
+`av_legacy_openat_hook=1` remains the last-resort escape hatch.
 
-Two observability guarantees now exist:
+`security_file_open()` sees both normal opens (`vfs_open()` →
+`do_dentry_open()`) and atomic opens (`->atomic_open()` → `finish_open()`
+→ `do_dentry_open()`). The work item freezes `f_flags` and the
+entry-rendered verdicts but does **not** capture `FMODE_CREATED`, so this
+probe alone cannot apply the created-vs-existing split from #256; #263
+adds the creation state and the split. Either hook can still be denied
+later by `security_file_post_open()`, so a zero return is not a final
+guarantee. `av_file_open_nmissed` cannot detect a never-entered probe;
+it counts only missed return instances.
 
-- `av_file_open_hits` (read-only sysfs param) counts write-intent opens
-  seen by the active hook's entry handler, before work admission. Zero
-  after real write activity means the hook is not firing.
+**Known limit on the `vfs_open()` fallback: atomic opens are invisible.**
+`do_open()` calls `vfs_open()` only when `FMODE_OPENED` is not set
+(verified in the v6.12, v6.18 and v7.3 sources). A filesystem that
+finishes an open itself via `->atomic_open()` → `finish_open()` →
+`do_dentry_open()` sets `FMODE_OPENED`, so `vfs_open()` is skipped — an
+uncached NFSv4 `O_WRONLY|O_TRUNC` open on v6.17 is the documented case,
+and FUSE can behave the same way. The preferred `security_file_open()`
+probe sees both paths. On thin-LTO hosts, where that probe is dead, this
+is a fallback-only limit: the old probe had no coverage there either, so
+no capability is lost. A follow-up issue tracks a complementary
+`finish_open()` kprobe: `finish_open()` is exported and is reached
+exactly when the filesystem finishes the open itself, so the two probes
+are disjoint by construction and need no dedup. On the atomic-open path
+`FMODE_CREATED` is set by the VFS/`->atomic_open()` before
+`security_file_open()`, so `tar` onto an NFS mount is still classified as
+creation once #263 consumes that bit.
+
+Three observability signals exist:
+
+- `av_active_open_hook` (read-only) reports the winner:
+  `security_file_open`, `vfs_open`, `__x64_sys_openat`, or `none`.
+  Check this before attributing any result to a particular probe.
+- `av_open_hook_hits` (read-only) counts write-intent opens seen by the
+  active hook's entry handler, before work admission. Zero after real
+  write activity means the hook is not firing.
 - At load time the module opens `/dev/null` for writing and checks that
-  `av_file_open_hits` moved. If the kretprobe registered but did not
-  fire, it logs an error, unregisters and **falls back** to the legacy
-  `__x64_sys_openat` kprobe. On Clang-LTO kernels that fallback is also
-  dead, so it only makes the failure loud — it does **not** restore
-  coverage. The legacy hook is a syscall-entry hook with no access to the
-  VFS-layer
-  `FMODE_CREATED` bit, so newly created files cannot be distinguished
-  from modifications of existing ones there. A fallback therefore also
-  reintroduces the bulk-extraction false positive described in #256 —
-  operators should check `dmesg` for the fallback warning before
-  attributing a false positive to the creation/modification split.
+  `av_open_hook_hits` moved. `security_file_open` is tried first; if it
+  registers but never fires, it is unregistered and `vfs_open` is tried;
+  if neither works, the module falls back to the legacy
+  `__x64_sys_openat` kprobe. The legacy hook is a syscall-entry hook
+  with no access to the VFS-layer `FMODE_CREATED` bit, so newly created
+  files cannot be distinguished from modifications of existing ones
+  there. That fallback reintroduces the bulk-extraction false positive
+  described in #256 — operators should check `av_active_open_hook` and
+  `dmesg` for the fallback warning before attributing a false positive
+  to the creation/modification split.
 
 The legacy workaround is not guaranteed either: on the same 7.3 host,
 loading with `av_legacy_openat_hook=1` registered the `__x64_sys_openat`
