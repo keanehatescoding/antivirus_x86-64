@@ -1864,6 +1864,21 @@ static int entry_file_open(struct kretprobe_instance *ri,
    * are the overwhelming majority and behavior.c would discard them. */
   if (!(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)))
     return 1;
+  /* A FIFO opened for writing with no reader blocks in fifo_open() until
+   * one appears. On the vfs_open() kretprobe that wait happens between
+   * entry and return, so each blocked writer would pin a kretprobe
+   * instance from the maxactive pool AND a shared non-exec work slot.
+   * Enough of them starves later regular-file opens of instances (the
+   * entry handler is skipped entirely) and makes unlink/rename work
+   * fail admission. FIFOs are IPC, not file modifications, so drop them
+   * here - before hits, admission and allocation - and release the
+   * instance immediately with 1. Regular-file tracking is untouched. */
+  if (path->dentry) {
+    const struct inode *inode = d_inode(path->dentry);
+
+    if (inode && S_ISFIFO(inode->i_mode))
+      return 1;
+  }
   atomic_inc(&av_open_hook_hits);
 
   if (!av_work_admit_nonexec())
@@ -1974,6 +1989,12 @@ static int exit_file_open(struct kretprobe_instance *ri,
  * a pseudo-file the behavior engine ignores, so the self-test does not
  * feed a real event into the rapid-write window. */
 static bool av_open_probe_selftest(const char *sym) {
+  /* filp_open() enters the VFS directly and never runs the openat syscall
+   * wrapper, so this probe cannot exercise the legacy kprobe either way:
+   * a zero delta is expected even when the hook works, and a nonzero one
+   * can come from an unrelated concurrent open. Never call either result
+   * a confirmation (or a disproof) of __x64_sys_openat coverage. */
+  bool legacy = !strcmp(sym, "__x64_sys_openat");
   struct file *f;
   int before = atomic_read(&av_open_hook_hits);
   int after;
@@ -1988,10 +2009,24 @@ static bool av_open_probe_selftest(const char *sym) {
   filp_close(f, NULL);
   after = atomic_read(&av_open_hook_hits);
   if (after <= before) {
-    pr_err("kernel-av: %s open hook registered but never fired in self-test "
-           "(hits %d -> %d, nmissed=%d); write-intent heuristics would be "
-           "INACTIVE\n",
-           sym, before, after, kr_active ? kr_active->nmissed : 0);
+    if (legacy)
+      pr_err("kernel-av: %s registered, but filp_open() does not enter the "
+             "openat syscall path so this self-test cannot observe it "
+             "(hits %d -> %d); write-intent coverage is UNCONFIRMED\n",
+             sym, before, after);
+    else
+      pr_err("kernel-av: %s open hook registered but never fired in self-test "
+             "(hits %d -> %d, nmissed=%d); write-intent heuristics would be "
+             "INACTIVE\n",
+             sym, before, after, kr_active ? kr_active->nmissed : 0);
+    return false;
+  }
+  if (legacy) {
+    /* Do not mistake a concurrent open for a pass - see above. */
+    pr_info("kernel-av: %s registered; hit count moved during the self-test, "
+            "but filp_open() cannot reach the syscall entry path, so "
+            "write-intent coverage is UNCONFIRMED\n",
+            sym);
     return false;
   }
   pr_info("kernel-av: %s self-test passed (write-intent hits %d -> %d)\n",
@@ -2001,7 +2036,9 @@ static bool av_open_probe_selftest(const char *sym) {
 
 /* Register the last-resort syscall hook. It can be inlined away too on
  * Clang-LTO kernels, so a successful register_kprobe() is not proof of
- * coverage - run the same /dev/null self-test and make a dead hook loud. */
+ * coverage. The /dev/null self-test cannot reach a syscall entry point;
+ * it can only report coverage as UNCONFIRMED, so operators must confirm
+ * with av_open_hook_hits under real write activity. */
 static int av_register_legacy_hook(void) {
   int ret;
 
@@ -2014,8 +2051,10 @@ static int av_register_legacy_hook(void) {
   if (ret < 0)
     return ret;
   if (!av_open_probe_selftest("__x64_sys_openat"))
-    pr_err("kernel-av: legacy __x64_sys_openat hook registered but did not "
-           "fire; write-intent heuristics are INACTIVE on this kernel\n");
+    pr_err("kernel-av: legacy __x64_sys_openat hook registered; write-intent "
+           "coverage is UNCONFIRMED on this kernel (the /dev/null self-test "
+           "cannot reach the syscall entry path - check av_open_hook_hits "
+           "under real write activity)\n");
   return 0;
 }
 

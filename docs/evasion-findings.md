@@ -224,6 +224,19 @@ are disjoint by construction and need no dedup. On the atomic-open path
 `security_file_open()`, so `tar` onto an NFS mount is still classified as
 creation once #263 consumes that bit.
 
+**FIFO opens are excluded before admission.** A FIFO opened for writing
+with no reader blocks in `fifo_open()` until one appears. From the
+`vfs_open()` kretprobe that wait sits between the entry and return
+handlers, so a blocked writer would otherwise pin a probe instance from
+the `maxactive` pool and a shared non-exec work slot for the whole wait.
+Enough of them would starve later regular-file opens of instances
+entirely and make unlink/rename work fail admission. FIFOs are IPC, not
+file modifications, so the entry handler drops them before counting,
+admission and allocation; regular-file write tracking is unchanged.
+(The preferred `security_file_open()` probe returns before the blocking
+`->open()` callback, so it never held the instance across that wait
+anyway.)
+
 Three observability signals exist:
 
 - `av_active_open_hook` (read-only) reports the winner:
@@ -236,9 +249,12 @@ Three observability signals exist:
   `av_open_hook_hits` moved. `security_file_open` is tried first; if it
   registers but never fires, it is unregistered and `vfs_open` is tried;
   if neither works, the module falls back to the legacy
-  `__x64_sys_openat` kprobe, which is self-tested too: if it also fails
-  to fire, the module logs that write-intent heuristics are INACTIVE
-  rather than claiming coverage. The legacy hook is a syscall-entry hook
+  `__x64_sys_openat` kprobe. Its coverage is **UNCONFIRMED**: the
+  `/dev/null` self-test uses `filp_open()`, which never enters the
+  openat syscall wrapper, so the module says so rather than claiming
+  either coverage or failure from that test. Confirm it instead with
+  real write activity and `av_open_hook_hits`. The legacy hook is a
+  syscall-entry hook
   with no access to the VFS-layer `FMODE_CREATED` bit, so newly created
   files cannot be distinguished from modifications of existing ones
   there. That fallback reintroduces the bulk-extraction false positive
