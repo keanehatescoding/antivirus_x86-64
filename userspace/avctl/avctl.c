@@ -35,6 +35,7 @@
  * NOT the kernel headers/toolchain - see Makefile in this directory).
  */
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2126,7 +2127,9 @@ static int do_quarantine(int argc, char **argv)
 static int do_hook(void)
 {
     char hook_buf[128] = "";
+    char test_buf[128] = "";
     bool hook_read = false;
+    bool test_read = false;
     FILE *f;
     long long hits = -1;
     long missed = -1;
@@ -2154,6 +2157,17 @@ static int do_hook(void)
             missed = -1;
         fclose(f);
     }
+    f = fopen(MOD_PARAM_DIR "/av_open_hook_selftest", "r");
+    if (f) {
+        if (fgets(test_buf, sizeof(test_buf), f)) {
+            size_t n = strlen(test_buf);
+
+            while (n && (test_buf[n - 1] == '\n' || test_buf[n - 1] == '\r'))
+                test_buf[--n] = '\0';
+            test_read = true;
+        }
+        fclose(f);
+    }
 
     /* An unreadable sysfs parameter is NOT the same as a module that
      * successfully selected no hook. A restricted mount namespace can
@@ -2176,6 +2190,17 @@ static int do_hook(void)
                    "NOT observed; see docs/evasion-findings.md\n");
         else if (!strcmp(hook_buf, "none"))
             printf("COVERAGE: NONE - write-intent heuristics are OFF\n");
+        else if (test_read && !strcmp(test_buf, "inconclusive"))
+            printf("COVERAGE: UNCONFIRMED - the self-test target was "
+                   "unavailable; check the hit count under real write "
+                   "activity\n");
+        if (test_read)
+            printf("SELF-TEST: %s%s\n", test_buf,
+                   !strcmp(test_buf, "inconclusive")
+                       ? " (hook kept registered; coverage is UNCONFIRMED, not INACTIVE)"
+                       : (!strcmp(test_buf, "legacy-unconfirmed")
+                              ? " (filp_open cannot reach the syscall path; coverage UNCONFIRMED)"
+                              : ""));
     }
     if (hits >= 0)
         printf("WRITE-INTENT HITS: %lld\n", hits);

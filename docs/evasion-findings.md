@@ -260,19 +260,29 @@ Three observability signals exist:
   `security_file_open`, `vfs_open`, `__x64_sys_openat`, or `none`.
   Check this before attributing any result to a particular probe.
 - `av_open_hook_hits` (read-only) counts write-intent opens seen by the
-  active hook's entry handler, before work admission. Zero after real
-  write activity means the hook is not firing. `avctl hook` prints both
-  this and `OPEN PROBE MISSED`; the module logs once when the missed count
-  first becomes nonzero so instance exhaustion is not silent.
+  **currently active** hook's entry handler, before work admission. Hits
+  seen while a candidate is still being self-tested go to a separate
+  counter, so a candidate that fails and is unregistered cannot leave
+  hits attributed to the hook `avctl hook` reports. Zero after real
+  write activity means the hook is not firing. `avctl hook` prints this,
+  `OPEN PROBE MISSED` and `SELF-TEST`; the module logs once when the
+  missed count first becomes nonzero so instance exhaustion is not
+  silent.
 - At load time the module opens `/dev/null` for writing and checks that
-  `av_open_hook_hits` moved. `security_file_open` is tried first; if it
-  registers but never fires, it is unregistered and `vfs_open` is tried;
-  if neither works, the module falls back to the legacy
-  `__x64_sys_openat` kprobe. Its coverage is **UNCONFIRMED**: the
-  `/dev/null` self-test uses `filp_open()`, which never enters the
-  openat syscall wrapper, so the module says so rather than claiming
-  either coverage or failure from that test. Confirm it instead with
-  real write activity and `av_open_hook_hits`. The legacy hook is a
+  the self-test counter moved. It verifies first that the pinned target
+  resolves to a character device, and opens with `O_NONBLOCK`, so a
+  stray FIFO at `/dev/null` in the loader's root cannot hang module
+  load. `security_file_open` is tried first; if it registers but never
+  fires, it is unregistered and `vfs_open` is tried; if neither works,
+  the module falls back to the legacy `__x64_sys_openat` kprobe. If the
+  test target itself is unavailable, **that is not a probe failure**:
+  the candidate stays registered, coverage is reported as **UNCONFIRMED**
+  (not INACTIVE) via `av_open_hook_selftest` and `avctl hook`, and no
+  probe miss is counted. The legacy hook's coverage is likewise
+  **UNCONFIRMED**: no `filp_open()` is attempted for it at all, because
+  that call never enters the openat syscall wrapper and can confirm
+  neither coverage nor failure. Confirm it instead with real write
+  activity and `av_open_hook_hits`. The legacy hook is a
   syscall-entry hook
   with no access to the VFS-layer `FMODE_CREATED` bit, so newly created
   files cannot be distinguished from modifications of existing ones
@@ -280,6 +290,16 @@ Three observability signals exist:
   described in #256 — operators should check `av_active_open_hook` and
   `dmesg` for the fallback warning before attributing a false positive
   to the creation/modification split.
+
+The probe instance pool is sized by the load-time-only
+`av_open_probe_maxactive` parameter (default `8192`, clamped to
+`256..32768`). Linux allocates a pointer ring of
+`roundup_pow_of_two(maxactive)` entries **per possible CPU** for each
+kretprobe: at the default that is 64 KiB/CPU, or 16 MiB on a 256-CPU
+host, allocated even with no opens in flight. Raise it only when
+`OPEN PROBE MISSED` shows that stalled filesystem callbacks exhausted
+the pool; the counter is the signal, and raising the cap costs memory
+on every CPU.
 
 The legacy workaround is not guaranteed either: on the same 7.3 host,
 loading with `av_legacy_openat_hook=1` registered the `__x64_sys_openat`

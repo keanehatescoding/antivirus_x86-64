@@ -42,7 +42,7 @@ esac
 
 TESTDIR="$(mktemp -d -- /tmp/fifo_open_hook.XXXXXX)" || exit 2
 writers=()
-# shellcheck disable=SC2329 # invoked indirectly via the INT/TERM/EXIT trap
+# shellcheck disable=SC2329 # invoked indirectly via the EXIT trap
 cleanup() {
     trap - INT TERM EXIT
     if [ "${#writers[@]}" -gt 0 ]; then
@@ -51,7 +51,13 @@ cleanup() {
     fi
     rm -rf "$TESTDIR"
 }
-trap cleanup INT TERM EXIT
+# A signal trap does not terminate bash by itself: an INT/TERM handler that
+# only cleans up would return and the test would continue against a deleted
+# helper directory. Exit with the conventional signal statuses instead; the
+# EXIT trap still runs cleanup on either path.
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 HELPER="$TESTDIR/openprobe"
 cat > "$TESTDIR/openprobe.c" <<'EOF'
