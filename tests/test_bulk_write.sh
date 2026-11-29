@@ -208,46 +208,41 @@ fi
 #
 # IMPORTANT: the expected bulk-create line is NOT a valid hook-activity
 # probe. If creation classification regresses and the writer is SIGKILLed,
-# no line is emitted and the old code reported a successful SKIP. Use an
-# independent signal instead: a write-intent open under /.ssh/ is killed
-# by the sensitive-path rule regardless of created-vs-existing counting.
-# Once #265 lands, switch to its hook hit counter - non-destructive and
-# equally independent of classification.
-section "canary: is the security_file_open hook active on this kernel?"
-mkdir -p "$WORK/canary" "$WORK/.ssh"
+# no line is emitted and the old code reported a successful SKIP. Use #265's
+# read-only hit counter instead: it is incremented at the active open
+# hook's entry, before work admission, so it is non-destructive and
+# independent of the created-vs-existing classification under test.
+OPEN_HITS="/sys/module/av/parameters/av_open_hook_hits"
+open_hits() { cat "$OPEN_HITS" 2>/dev/null || echo 0; }
+section "canary: is the write-intent open hook active on this kernel?"
+mkdir -p "$WORK/canary"
 MARK="$(dmesg_mark)"
-"$WORK/writer" "$WORK/.ssh" 1 >/dev/null 2>&1
-sensitive_rc=$?
-sensitive_logged=0
-if dmesg_since "$MARK" | grep -q 'reason="write-intent open of sensitive path"'; then
-    sensitive_logged=1
-fi
-hook_active=0
-if [ "$sensitive_rc" -eq 137 ] || [ "$sensitive_logged" -eq 1 ]; then
-    hook_active=1
-fi
-
-MARK="$(dmesg_mark)"
+HITS_BEFORE="$(open_hits)"
 "$WORK/writer" "$WORK/canary" 1 >/dev/null 2>&1
 create_rc=$?
+HITS_AFTER="$(open_hits)"
 create_logged=0
 if dmesg_since "$MARK" | grep -q 'event=bulk-create'; then
     create_logged=1
+fi
+hook_active=0
+if [ "$HITS_AFTER" -gt "$HITS_BEFORE" ]; then
+    hook_active=1
 fi
 
 if [ "$hook_active" -eq 0 ]; then
     # No independent evidence the hook ran: a truthful skip is allowed,
     # but never when the creation canary was killed.
     if [ "$create_rc" -eq 137 ]; then
-        fail "creation canary was killed (rc=137) but no independent hook signal; refusing to skip"
+        fail "creation canary was killed (rc=137) but the open hook recorded no hits; refusing to skip"
         echo "bulk-write tests: $PASS passed, $FAIL failed"
         exit 1
     fi
-    echo "  SKIP: reason=no-security_file_open-events on $(uname -r); write-hook sections 3-5 skipped, rename sections 1-2 ran; see docs/evasion-findings.md"
+    echo "  SKIP: reason=no-write-intent-open-hook-hits on $(uname -r); write-hook sections 3-5 skipped, rename sections 1-2 ran; see docs/evasion-findings.md"
     echo "bulk-write tests: rename sections complete; write-hook sections skipped"
     exit 0
 fi
-pass "security_file_open hook is active (sensitive canary rc=$sensitive_rc)"
+pass "write-intent open hook is active (hits $HITS_BEFORE -> $HITS_AFTER)"
 if [ "$create_rc" -eq 137 ] || [ "$create_logged" -eq 0 ]; then
     fail "creation canary rc=$create_rc, event=bulk-create logged=$create_logged (a killed canary is a failure, never a skip)"
 fi
