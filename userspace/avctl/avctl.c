@@ -15,6 +15,7 @@
  *   avctl protect list
  *   avctl policy get
  *   avctl policy set <fail-open|fail-closed>
+ *   avctl hook
  *   avctl save <file>
  *   avctl load <file>
  *   avctl scan <absolute-path>
@@ -34,6 +35,7 @@
  * NOT the kernel headers/toolchain - see Makefile in this directory).
  */
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +55,11 @@
 #define TRUST_PROC_PATH "/proc/kernel_av_trusted"
 #define PROTECTED_PROC_PATH "/proc/kernel_av_protected"
 #define POLICY_PROC_PATH "/proc/kernel_av_daemon_policy"
+
+/* Read-only module parameters. avctl's /proc-backed commands already
+ * read kernel state directly; these are the same kind of state, but
+ * exported by the module through sysfs. */
+#define MOD_PARAM_DIR "/sys/module/av/parameters"
 
 /* Matches avd's own DEFAULT_CONTROL_SOCK_PATH (userspace/avd/avd.c) -
  * not shared via a header since the two sides only need to agree on
@@ -165,6 +172,7 @@ static void usage(const char *prog)
         "  %s protect list\n"
         "  %s policy get\n"
         "  %s policy set <fail-open|fail-closed>\n"
+        "  %s hook\n"
         "  %s save <file|->\n"
         "  %s load <file>\n"
         "  %s scan <absolute-path>\n"
@@ -172,7 +180,7 @@ static void usage(const char *prog)
         "  %s quarantine restore <id>\n"
         "  %s quarantine delete <id>\n",
         prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
-        prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog);
 }
 
 static int do_list_generic(const char *path, const char *header_algo)
@@ -2106,6 +2114,108 @@ static int do_quarantine(int argc, char **argv)
     }
 }
 
+/* Report the write-intent open hook the kernel module actually selected,
+ * plus its hit counter. This is deliberately an avctl command rather than
+ * a new STATUS field: STATUS is a fixed-width, tab-separated wire format
+ * with field-count assertions, and this state must be visible even when
+ * avd is not running.
+ *
+ * The legacy __x64_sys_openat kprobe cannot be self-tested - filp_open()
+ * never enters the syscall wrapper - so its load-time check says nothing
+ * either way. Make that explicit here: an operator must not read the
+ * legacy hook as either proven working or proven dead from dmesg alone. */
+static int do_hook(void)
+{
+    char hook_buf[128] = "";
+    char test_buf[128] = "";
+    bool hook_read = false;
+    bool test_read = false;
+    FILE *f;
+    long long hits = -1;
+    long missed = -1;
+
+    f = fopen(MOD_PARAM_DIR "/av_active_open_hook", "r");
+    if (f) {
+        if (fgets(hook_buf, sizeof(hook_buf), f)) {
+            size_t n = strlen(hook_buf);
+
+            while (n && (hook_buf[n - 1] == '\n' || hook_buf[n - 1] == '\r'))
+                hook_buf[--n] = '\0';
+            hook_read = true;
+        }
+        fclose(f);
+    }
+    f = fopen(MOD_PARAM_DIR "/av_open_hook_hits", "r");
+    if (f) {
+        if (fscanf(f, "%lld", &hits) != 1)
+            hits = -1;
+        fclose(f);
+    }
+    f = fopen(MOD_PARAM_DIR "/av_file_open_nmissed", "r");
+    if (f) {
+        if (fscanf(f, "%ld", &missed) != 1)
+            missed = -1;
+        fclose(f);
+    }
+    f = fopen(MOD_PARAM_DIR "/av_open_hook_selftest", "r");
+    if (f) {
+        if (fgets(test_buf, sizeof(test_buf), f)) {
+            size_t n = strlen(test_buf);
+
+            while (n && (test_buf[n - 1] == '\n' || test_buf[n - 1] == '\r'))
+                test_buf[--n] = '\0';
+            test_read = true;
+        }
+        fclose(f);
+    }
+
+    /* An unreadable sysfs parameter is NOT the same as a module that
+     * successfully selected no hook. A restricted mount namespace can
+     * hide /sys even when the module is live; saying "heuristics are OFF"
+     * there would be a false security claim. */
+    if (!hook_read) {
+        printf("ACTIVE OPEN HOOK: unavailable (cannot read %s; is the "
+               "module loaded and /sys mounted?)\n",
+               MOD_PARAM_DIR "/av_active_open_hook");
+        printf("COVERAGE: UNAVAILABLE\n");
+    } else {
+        printf("ACTIVE OPEN HOOK: %s\n", hook_buf);
+        if (!strcmp(hook_buf, "__x64_sys_openat"))
+            printf("COVERAGE: UNCONFIRMED - the /dev/null self-test cannot "
+                   "reach the openat syscall wrapper; check the hit count "
+                   "under real write activity\n");
+        else if (!strcmp(hook_buf, "vfs_open"))
+            printf("COVERAGE: PARTIAL - atomic opens completed by "
+                   "->atomic_open()/finish_open() skip vfs_open() and are "
+                   "NOT observed; see docs/evasion-findings.md\n");
+        else if (!strcmp(hook_buf, "none"))
+            printf("COVERAGE: NONE - write-intent heuristics are OFF\n");
+        else if (test_read && !strcmp(test_buf, "inconclusive"))
+            printf("COVERAGE: UNCONFIRMED - the self-test target was "
+                   "unavailable; check the hit count under real write "
+                   "activity\n");
+        if (test_read)
+            printf("SELF-TEST: %s%s\n", test_buf,
+                   !strcmp(test_buf, "inconclusive")
+                       ? " (hook kept registered; coverage is UNCONFIRMED, not INACTIVE)"
+                       : (!strcmp(test_buf, "legacy-unconfirmed")
+                              ? " (filp_open cannot reach the syscall path; coverage UNCONFIRMED)"
+                              : ""));
+    }
+    if (hits >= 0)
+        printf("WRITE-INTENT HITS: %lld\n", hits);
+    else
+        printf("WRITE-INTENT HITS: unavailable (module not loaded?)\n");
+    /* A nonzero value means the probe ran but had no free instance for
+     * some opens, so write-intent coverage may be incomplete. */
+    if (missed >= 0)
+        printf("OPEN PROBE MISSED: %ld%s\n", missed,
+               missed > 0 ? " (write-intent coverage may be incomplete)" : "");
+    else
+        printf("OPEN PROBE MISSED: unavailable (module not loaded?)\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -2121,6 +2231,8 @@ int main(int argc, char **argv)
         return do_protect(argc, argv);
     } else if (!strcmp(argv[1], "policy")) {
         return do_policy(argc, argv);
+    } else if (!strcmp(argv[1], "hook")) {
+        return do_hook();
     } else if (!strcmp(argv[1], "save")) {
         if (argc < 3) {
             usage(argv[0]);
