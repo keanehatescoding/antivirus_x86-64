@@ -51,10 +51,16 @@ fi
 
 WORK="$(mktemp -d /tmp/av_bulk_write.XXXXXX)" || exit 1
 AVD_PID=""
+AV_LOADED=0
 cleanup() {
     [ -n "$AVD_PID" ] && kill "$AVD_PID" 2>/dev/null || true
     wait "$AVD_PID" 2>/dev/null || true
-    rmmod av 2>/dev/null || true
+    # Only unload a module THIS run loaded. avd_guard does not require the
+    # module to be absent, so a build/insmod failure on a host with a
+    # loaded av.ko must not silently remove someone else's protection.
+    if [ "$AV_LOADED" -eq 1 ]; then
+        rmmod av 2>/dev/null || true
+    fi
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -131,6 +137,7 @@ section "load module and start avd"
 # forces the vfs_open fallback so the creation split can be verified there.
 read -r -a INSMOD_ARGS <<< "${AV_INSMOD_ARGS:-}"
 insmod "$REPO_ROOT/av/av.ko" "${INSMOD_ARGS[@]}" || { fail "insmod"; exit 1; }
+AV_LOADED=1
 mkdir -p "$WORK/rules" "$WORK/quarantine"
 cp "$REPO_ROOT"/rules/*.yar "$WORK/rules"/
 cp "$REPO_ROOT/tests/fixtures/test.yar" "$WORK/rules/"
@@ -244,6 +251,13 @@ if [ "$hook_active" -eq 0 ]; then
     fi
     echo "  SKIP: reason=no-write-intent-open-hook-hits on $(uname -r); write-hook sections 3-5 skipped, rename sections 1-2 ran; see docs/evasion-findings.md"
     echo "bulk-write tests: rename sections complete; write-hook sections skipped"
+    # A skip is only valid when the rename assertions all passed. Do not
+    # let a failed earlier section be reported as success because this
+    # kernel's write hook is inactive.
+    if [ "$FAIL" -gt 0 ]; then
+        echo "bulk-write tests: $PASS passed, $FAIL failed"
+        exit 1
+    fi
     exit 0
 fi
 pass "write-intent open hook is active (hits $HITS_BEFORE -> $HITS_AFTER)"

@@ -1751,10 +1751,13 @@ static int handler_pre_inode_rename(struct kprobe *p, struct pt_regs *regs) {
     return 0;
   schedule_selfdel_work(new_dir, new_dentry, true);
 
-  /* #263: count only replacements of EXISTING REGULAR files. All cheap
-   * checks are done here, before any admission or allocation. This is
-   * log-only; it never changes the rename's outcome. */
-  if (old_dentry && d_is_reg(old_dentry))
+  /* #263: count only replacements of EXISTING REGULAR files. The
+   * destination is the file being replaced, so it must be regular too:
+   * renaming a regular file over a symlink is not a regular-file
+   * replacement. Keep that check separate from the source-type check.
+   * All cheap checks are done here, before any admission or allocation.
+   * This is log-only; it never changes the rename's outcome. */
+  if (old_dentry && d_is_reg(old_dentry) && d_is_reg(new_dentry))
     schedule_replace_work(new_dentry);
   return 0;
 }

@@ -349,8 +349,10 @@ The second shape now has **visibility instead of detection**: the
 regular file and emits one `event=bulk-replace` line per process
 incarnation, with **no kill path**. Killing here would reproduce #256 for
 rsync, rpm/dpkg and git, which replace thousands of files this way; the
-hash-keyed trust list ships empty and offers no default protection. tar
-and unzip do not rename at all and are unaffected.
+hash-keyed trust list ships empty and offers no default protection. The
+tested `tar -xzf` extraction mode and unzip do not rename existing files
+and are unaffected; GNU tar's `--backup` mode does rename them before
+extraction and is not covered by this claim.
 
 `cp -r` over an existing tree still overwrites pre-existing files and can
 trip the in-place counter; that is deliberate, since it is the same
