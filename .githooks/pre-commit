@@ -24,9 +24,15 @@ echo "==> pre-commit: linting staged files"
 
 # Same guard as pre-commit-hooks' check-merge-conflict hook: a stray
 # <<<<<<< / ======= / >>>>>>> line must never reach a pushed branch.
-# git diff --check reports "leftover conflict marker" with a file:line.
-if ! git diff --cached --check --diff-filter=ACM; then
-    echo "  ! leftover conflict marker(s) in staged files"
+# Do NOT use `git diff --cached --check` here: it also rejects trailing
+# whitespace, space-before-tab and blank lines at EOF, which would block
+# legitimate docs edits and train people to use --no-verify. Only inspect
+# ADDED lines for the seven-character conflict markers.
+MARKERS="$(git diff --cached --no-color --unified=0 --diff-filter=ACM |
+           grep -E '^\+(<{7}|={7}|>{7})' || true)"
+if [ -n "$MARKERS" ]; then
+    echo "  ! leftover conflict marker(s) in staged files:"
+    echo "$MARKERS" | head -10
     FAIL=1
 fi
 
