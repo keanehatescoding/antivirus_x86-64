@@ -167,6 +167,223 @@ precisely: the implementation bug is gone; the inherent limitation of
 finite counting-based rate limiting is not, and isn't something this
 design can fully close.
 
+## 5. Write-intent hook coverage depends on the kernel
+
+Write-intent opens feed both the rapid-write and the sensitive-path-write
+heuristics; if the hook never fires, neither heuristic runs, while the
+rest of avd keeps working and nothing in the logs says why. This is not
+hypothetical. On the host's Clang/thin-LTO 7.3.6-3-cachyos build,
+`security_file_open()` has **zero call sites** — `do_dentry_open()` calls
+the `__SCT__lsm_static_call_file_open_*` trampolines directly — and the
+legacy `__x64_sys_openat()` symbol also has zero call sites because
+syscalls dispatch through `x64_sys_call()`. Live tracefs probes on both
+recorded zero hits while `security_bprm_check` recorded six, so kprobes
+in general still work. GCC-built kernels are fine: Fedora 6.17.1 and
+Ubuntu 7.0.0 both fired the old hook (11/11 in `test_bulk_write.sh`;
+an earlier Ubuntu SKIP was a wrapped-`dmesg` harness bug, now fixed).
+This is a property of the **build**, not the version number — and Clang
+LTO is the normal configuration for Android GKI kernels, which is
+relevant to the arm64 direction in #261.
+
+The fix chooses **one** write-intent kretprobe at load. It prefers the
+old `security_file_open()` and falls back to `vfs_open()` when either
+`register_kretprobe()` fails or the load-time `/dev/null` self-test shows
+the security probe never fires (Clang thin-LTO inlines it into the LSM
+static-call trampolines). A registration failure skips the self-test for
+that probe entirely, so the fallback warning does not by itself say which
+of the two conditions fired. On the
+thin-LTO 7.3 host `vfs_open()` has live call sites while
+`security_file_open()` has none. Only one hook is ever registered, so an
+open is never counted twice and no dedup ring is needed. `av_open_hook`
+forces either probe (`1` = security_file_open, `2` = vfs_open) for
+debugging (values outside 0..2 are rejected), and the read-only
+`av_active_open_hook` reports which one won; `av_legacy_openat_hook=1`
+remains the last-resort escape hatch.
+
+`security_file_open()` sees both normal opens (`vfs_open()` →
+`do_dentry_open()`) and atomic opens (`->atomic_open()` → `finish_open()`
+→ `do_dentry_open()`). The work item freezes `f_flags` and the
+entry-rendered verdicts. It does carry `FMODE_CREATED` from `av_fileopen_obs`
+into the work item, but **#265 has no consumer for it**: the field exists
+only so #263's created-vs-existing split survives the rebase. #263 is the
+consumer and applies the split from #256. Either hook can still be denied
+later by `security_file_post_open()`, so a zero return is not a final
+guarantee. `av_file_open_nmissed` cannot detect a never-entered probe;
+it counts only missed return instances.
+
+The entry handler deliberately takes **no** path, pid or work-slot
+reference: it stores only a borrowed `struct file` pointer in `ri->data`,
+and the return handler pins the path and admits work once the open is
+known to have succeeded. `unregister_kretprobe()` disables outstanding
+return handlers rather than calling them, so on `rmmod` while a FUSE or
+FIFO opener is blocked there is no reference of ours to leak (a leaked
+vfsmount would prevent unmounting that filesystem). Work admission and
+allocation are likewise deferred to the return handler, so a stalled
+filesystem callback cannot consume the shared work budget.
+
+**Known limit on the `vfs_open()` fallback: atomic opens are invisible.**
+`do_open()` calls `vfs_open()` only when `FMODE_OPENED` is not set
+(verified in the v6.12, v6.18 and v7.3 sources). A filesystem that
+finishes an open itself via `->atomic_open()` → `finish_open()` →
+`do_dentry_open()` sets `FMODE_OPENED`, so `vfs_open()` is skipped — an
+uncached NFSv4 `O_WRONLY|O_TRUNC` open on v6.17 is the documented case,
+and FUSE can behave the same way. The preferred `security_file_open()`
+probe sees both paths. On thin-LTO hosts, where that probe is dead, this
+is a fallback-only limit: the old probe had no coverage there either, so
+no capability is lost. A follow-up issue tracks a complementary
+`finish_open()` kprobe: `finish_open()` is exported and is reached
+exactly when the filesystem finishes the open itself, so the two probes
+are disjoint by construction and need no dedup. On the atomic-open path
+`FMODE_CREATED` is set by the VFS/`->atomic_open()` before
+`security_file_open()`, so `tar` onto an NFS mount is still classified as
+creation once #263 consumes that bit. The split was verified on the
+fallback as well: running the full `tests/test_bulk_write.sh` with
+`AV_INSMOD_ARGS="av_open_hook=2"` on Ubuntu 7.0, Fedora 6.17 and the
+Clang thin-LTO 7.3.6 host (where the fallback is the auto-selected
+production path), with `av_active_open_hook=vfs_open`, passed 16/16 on
+all three — tar extraction survived, in-place overwrites were still
+killed, and bulk-create was logged. The host run used `pkexec` because
+the local sudoers file does not allow that script directly; the
+production module and `avd.service` were restored afterwards.
+
+**FIFO opens are excluded before admission.** A FIFO opened for writing
+with no reader blocks in `fifo_open()` until one appears. From the
+`vfs_open()` kretprobe that wait sits between the entry and return
+handlers, so a blocked writer would otherwise pin a probe instance from
+the `maxactive` pool and a shared non-exec work slot for the whole wait.
+Enough of them would starve later regular-file opens of instances
+entirely and make unlink/rename work fail admission. FIFOs are IPC, not
+file modifications, so `entry_file_open()` drops them before counting,
+admission and allocation; regular-file write tracking is unchanged. This
+exclusion applies to the `security_file_open` and `vfs_open` kretprobes
+only: if the legacy `__x64_sys_openat` hook is selected, its
+`handler_pre_openat()` has no VFS inode to inspect and still counts and
+queues write-intent FIFO opens. (The preferred `security_file_open()`
+probe returns before the blocking `->open()` callback, so it never held
+the instance across that wait anyway.)
+
+Three observability signals exist:
+
+- `av_active_open_hook` (read-only) reports the winner:
+  `security_file_open`, `vfs_open`, `__x64_sys_openat`, or `none`.
+  Check this before attributing any result to a particular probe.
+- `av_open_hook_hits` (read-only) counts write-intent opens seen by the
+  **currently active** hook's entry handler, before work admission. Hits
+  seen while a candidate is still being self-tested go to a separate
+  counter, so a candidate that fails and is unregistered cannot leave
+  hits attributed to the hook `avctl hook` reports. Zero after real
+  write activity means the hook is not firing. `avctl hook` prints this,
+  `OPEN PROBE MISSED` and `SELF-TEST`; the module logs once when the
+  missed count first becomes nonzero so instance exhaustion is not
+  silent.
+- At load time the module opens `/dev/null` for writing and checks that
+  the self-test counter moved. It verifies first that the pinned target
+  resolves to a character device, and opens with `O_NONBLOCK`, so a
+  stray FIFO at `/dev/null` in the loader's root cannot hang module
+  load. `security_file_open` is tried first; if it registers but never
+  fires, it is unregistered and `vfs_open` is tried; if neither works,
+  the module falls back to the legacy `__x64_sys_openat` kprobe. If the
+  test target itself is unavailable, **that is not a probe failure**:
+  the candidate stays registered, coverage is reported as **UNCONFIRMED**
+  (not INACTIVE) via `av_open_hook_selftest` and `avctl hook`, and no
+  probe miss is counted. The legacy hook's coverage is likewise
+  **UNCONFIRMED**: no `filp_open()` is attempted for it at all, because
+  that call never enters the openat syscall wrapper and can confirm
+  neither coverage nor failure. Confirm it instead with real write
+  activity and `av_open_hook_hits`. The legacy hook is a
+  syscall-entry hook
+  with no access to the VFS-layer `FMODE_CREATED` bit, so newly created
+  files cannot be distinguished from modifications of existing ones
+  there. That fallback reintroduces the bulk-extraction false positive
+  described in #256 — operators should check `av_active_open_hook` and
+  `dmesg` for the fallback warning before attributing a false positive
+  to the creation/modification split.
+
+The probe instance pool is sized by the load-time-only
+`av_open_probe_maxactive` parameter (default `8192`, clamped to
+`256..32768`). Linux allocates a pointer ring of
+`roundup_pow_of_two(maxactive)` entries **per possible CPU** for each
+kretprobe: at the default that is 64 KiB/CPU, or 16 MiB on a 256-CPU
+host, allocated even with no opens in flight. Raise it only when
+`OPEN PROBE MISSED` shows that stalled filesystem callbacks exhausted
+the pool; the counter is the signal, and raising the cap costs memory
+on every CPU.
+
+The legacy workaround is not guaranteed either: on the same 7.3 host,
+loading with `av_legacy_openat_hook=1` registered the `__x64_sys_openat`
+kprobe (visible in `/sys/kernel/debug/kprobes/list`) but still saw zero
+hits after 80 write-intent `open()` calls. The fallback is therefore
+best-effort coverage, not a promise; the observable signal is the hit
+counter plus the CI assertion, not the module's load success.
+
+A test that SKIPs because the hook does not fire is only safe if something
+else is loud. The nightly systemd job asserts a nonzero hit count on its
+kernel legs; a bare SKIP from `test_bulk_write.sh` must never be read as
+"the heuristic was validated on this kernel".
+
+### Known limit: created files, unlink, and temp-file rename-over
+
+The rapid-write counter distinguishes files that an open **created** from
+opens that modify pre-existing files (#256): bulk extraction (tar, unzip,
+rpm, git checkout) creates hundreds of new files, so those opens are
+counted in a separate ring that logs (`event=bulk-create`) instead of
+killing. The standalone kill is preserved for writes to existing files.
+
+Two evasion shapes follow from that split:
+
+1. **Create then unlink the original.** A process writes **new** files and
+   unlinks the originals, without an extension-append rename. It is not
+   caught by the rapid-write kill (new files only log) and not caught by
+   the rename heuristic (no rename of that shape).
+2. **Write a temp file then rename it over the original.** This is a real
+   regression against the merge base: before #263 the `.tmp` creations
+   fed the rapid-write kill counter, so this shape was caught. Now they
+   only log, and `is_extension_append_rename()` deliberately rejects
+   `.tmp -> fN` because the new basename is shorter. No unlink is needed.
+
+Both gaps are accepted for the kill path. Closing either needs a signal
+beyond simple event counting — for example correlating creation with a
+later unlink or replacement — and neither is claimed to be solved here.
+The second shape now has **visibility instead of detection**: the
+`security_inode_rename` kprobe counts renames that replace an existing
+regular file and emits one `event=bulk-replace` line per process
+incarnation, with **no kill path**. Killing here would reproduce #256 for
+rsync, rpm/dpkg and git, which replace thousands of files this way; the
+hash-keyed trust list ships empty and offers no default protection. The
+tested `tar -xzf` extraction mode and unzip do not rename existing files
+and are unaffected; GNU tar's `--backup` mode does rename them before
+extraction and is not covered by this claim.
+
+`cp -r` over an existing tree still overwrites pre-existing files and can
+trip the in-place counter; that is deliberate, since it is the same
+shape as an in-place encryption pass.
+
+**The legacy openat fallback does not get the #256 split.** When the
+module falls back to `av_legacy_openat_hook=1`,
+`av_behavior_check_openat()` has no `struct file *` and therefore no
+`FMODE_CREATED`; it passes `created=false`, so every write-intent open,
+including one that just created its file, is counted in the existing-file
+kill ring and a bulk extraction can still be killed. The creation-only
+ring and `event=bulk-create` belong to the `security_file_open`/
+`vfs_open` path only. This preserves the fallback's pre-#263 behavior
+rather than introducing a new regression, and is another reason the
+fallback is not a remedy for a dead write-intent probe.
+
+**Probe dependency on thin-LTO kernels.** `event=bulk-replace` logging
+and the rename-based self-delete correlation (#233) both depend on the
+`security_inode_rename` kprobe firing. The extension-append rename kill
+does **not** — it runs off the syscall rename hooks. On Clang thin-LTO
+builds `security_inode_rename` may be inlined into `vfs_rename`, in which
+case the probe never fires and both this logging and the
+self-delete-by-rename check are silently dead there. The module exposes
+`/sys/module/av/parameters/av_inode_rename_hits` so this can be checked
+honestly rather than assumed: on the tested 7.3.6-3-cachyos host the
+rename probe **did** fire (a 120-rename burst advanced the counter by
+120 and produced one `bulk-replace` line), even though the *file-open*
+probe on that same host was dead before #265. If a kernel does show a
+dead rename probe, the #265 approach (probe `vfs_rename` instead) is the
+likely remedy.
+
 ## Overall takeaways for the report
 
 - Every individual detection layer has a known, demonstrable evasion.
