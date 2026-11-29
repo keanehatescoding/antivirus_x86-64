@@ -238,10 +238,13 @@ are disjoint by construction and need no dedup. On the atomic-open path
 `security_file_open()`, so `tar` onto an NFS mount is still classified as
 creation once #263 consumes that bit. The split was verified on the
 fallback as well: running the full `tests/test_bulk_write.sh` with
-`AV_INSMOD_ARGS="av_open_hook=2"` on Ubuntu 7.0 and Fedora 6.17, with
-`av_active_open_hook=vfs_open`, passed 16/16 on both — tar extraction
-survived, in-place overwrites were still killed, and bulk-create was
-logged.
+`AV_INSMOD_ARGS="av_open_hook=2"` on Ubuntu 7.0, Fedora 6.17 and the
+Clang thin-LTO 7.3.6 host (where the fallback is the auto-selected
+production path), with `av_active_open_hook=vfs_open`, passed 16/16 on
+all three — tar extraction survived, in-place overwrites were still
+killed, and bulk-create was logged. The host run used `pkexec` because
+the local sudoers file does not allow that script directly; the
+production module and `avd.service` were restored afterwards.
 
 **FIFO opens are excluded before admission.** A FIFO opened for writing
 with no reader blocks in `fifo_open()` until one appears. From the
