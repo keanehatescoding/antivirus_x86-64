@@ -2384,16 +2384,41 @@ static void analyze_content(int fd, const char *path, const char *hash,
     fprintf(stderr, "avd: yr_rules_scan_fd(\"%s\") failed: error %d\n", path,
             ret);
     out->inconclusive = true;
-    /* Only an insufficient-memory failure on a file the sender sized past
-     * the scan cap establishes the deterministic condition this policy
-     * exists for: libyara maps the whole file, so a padded sample can
-     * make that mapping fail every time. ERROR_INSUFFICIENT_MEMORY also
-     * covers transient system-wide OOM on a small file, and the other
-     * YARA errors (timeout, IO, malformed input) are transient or
-     * content-dependent - all of those stay inconclusive and fail open. */
+    /* A scan cap is 256 MiB for the fuzzy/TLSH passes, but YARA maps
+     * the whole file. Two mapping/allocation failures are deterministic
+     * when they track the file size rather than system state:
+     *   - ERROR_INSUFFICIENT_MEMORY on a file at/past the scan cap: a
+     *     padded sample can make libyara's ELF module allocations fail
+     *     every time (transient system-wide OOM on a small file is the
+     *     same code, so the size gate excludes it).
+     *   - ERROR_COULD_NOT_MAP_FILE when the file exceeds this process's
+     *     (or, under privsep, the worker's inherited) address-space
+     *     budget: mmap() of an oversized file fails deterministically
+     *     under a finite RLIMIT_AS. Transient ENOMEM is a different
+     *     code (ERROR_INSUFFICIENT_MEMORY) and stays fail-open.
+     * Native scan timeouts and the other YARA errors stay inconclusive. */
     if (ret == ERROR_INSUFFICIENT_MEMORY && fstat(fd, &st) == 0 &&
         st.st_size >= (off_t)MAX_FUZZY_TLSH_FILE_SIZE)
       out->over_limit = true;
+    if (ret == ERROR_COULD_NOT_MAP_FILE) {
+      struct rlimit as_limit;
+      unsigned long long budget = 0;
+      bool finite = false;
+
+      /* The current process's own limit is the right budget: under privsep
+       * the worker inherits it (and startup refuses a finite value below
+       * the scan budget), so a finite limit here only happens in
+       * in-process mode, which is exactly where this classification
+       * matters. */
+      if (getrlimit(RLIMIT_AS, &as_limit) == 0 &&
+          as_limit.rlim_cur != RLIM_INFINITY) {
+        finite = true;
+        budget = as_limit.rlim_cur;
+      }
+      if (finite && fstat(fd, &st) == 0 &&
+          (unsigned long long)st.st_size > budget)
+        out->over_limit = true;
+    }
     return;
   }
 

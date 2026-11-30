@@ -614,7 +614,11 @@ attacker-controlled — padding a malicious sample is enough to trigger it —
 so it is a policy decision instead of a silent allow. Under privsep the
 worker sends this decision in its reply's `over_limit` flag; a native YARA
 timeout, a dead worker or transient out-of-memory on a small file leaves it
-unset and still fails open.
+unset and still fails open. The classification is deliberately narrow:
+`ERROR_INSUFFICIENT_MEMORY` counts only when the file is at or past the
+256 MiB scan cap, and `ERROR_COULD_NOT_MAP_FILE` counts only when the file
+exceeds the process's (or the worker's inherited) address-space budget;
+transient `ENOMEM` and other YARA errors stay inconclusive.
 
 - `AVD_SCAN_LIMIT_POLICY=deny` (default): log loudly and send `FAN_DENY`,
   without quarantining a file for which there is no malware verdict.

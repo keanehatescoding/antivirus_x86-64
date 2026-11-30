@@ -813,13 +813,10 @@ echo "== a file bigger than the worker's data limit =="
 # verdict mismatch; the shell and systemd unit both default to unlimited.
 if [ "$(id -u)" -eq 0 ]; then
     as_kib=$(ulimit -v)
-    # Mirror privsep_start(): RLIMIT_AS is checked against VmSize (not
-    # VmData) plus one whole-file mapping and the allocation headroom.
-    vm_kib=$(awk '/^VmSize:/ {print $2; exit}' /proc/self/status)
-    headroom_kib=$(( ${AVD_PRIVSEP_DATA_HEADROOM_MB:-1024} * 1024 ))
-    need_kib=$(( ${vm_kib:-0} + 262144 + headroom_kib ))
-    if [ "$as_kib" != "unlimited" ] && [ "$as_kib" -lt "$need_kib" ]; then
-        fail "ulimit -v is ${as_kib} KiB (RLIMIT_AS); a worker needs at least ${need_kib} KiB (VmSize + 256 MiB mapping + ${headroom_kib} KiB headroom) - raise it (or set LimitAS=infinity) before running this case"
+    # big-inproc only needs libyara to map the 256 MiB file; it does not
+    # use the worker's address-space budget.
+    if [ "$as_kib" != "unlimited" ] && [ "$as_kib" -lt 262144 ]; then
+        fail "ulimit -v is ${as_kib} KiB (RLIMIT_AS); libyara must map up to 256 MiB - raise it (or set LimitAS=infinity) before running this case"
         exit 1
     fi
 fi
@@ -834,6 +831,18 @@ fi
 if [ "$(id -u)" -ne 0 ]; then
     echo "  SKIP: the worker half needs root"
 else
+    # The privsep run uses 64 MiB of allocation headroom (HARNESS_BIG).
+    if [ "$(id -u)" -eq 0 ]; then
+        as_kib=$(ulimit -v)
+        if [ "$as_kib" != "unlimited" ]; then
+            vm_kib=$(awk '/^VmSize:/ {print $2; exit}' /proc/self/status)
+            need_kib=$(( ${vm_kib:-0} + 262144 + 64 * 1024 ))
+            if [ "$as_kib" -lt "$need_kib" ]; then
+                fail "ulimit -v is ${as_kib} KiB (RLIMIT_AS); the privsep worker needs at least ${need_kib} KiB (VmSize + 256 MiB mapping + 64 MiB headroom) - raise it (or set LimitAS=infinity) before running this case"
+                exit 1
+            fi
+        fi
+    fi
     run_mode big-privsep HARNESS_BIG=1 HARNESS_PRIVSEP=1
     lim="$(sed -n 's/^WORKER_DATA_LIMIT_MB //p' "$OUT")"
     if [ -n "$lim" ] && [ "$lim" -lt 200 ]; then
@@ -867,7 +876,9 @@ else
             fail "in a worker: quarantine ($(grep '^QDIR' "$OUT"))"
         fi
     elif [ "$denied" -eq 1 ]; then
-        if grep -qx 'QDIR files=0 metas=0' "$OUT" &&
+        if printf '%s' "$got" | grep -q 'verdict=0' &&
+           printf '%s' "$got" | grep -q 'inconclusive=1' &&
+           grep -qx 'QDIR files=0 metas=0' "$OUT" &&
            printf '%s' "$got" | grep -q 'still_at_path=1'; then
             pass "in a worker: no quarantine for an over-limit file with no verdict"
         else
