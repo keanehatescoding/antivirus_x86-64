@@ -1343,8 +1343,8 @@ static struct av_behavior_entry *get_or_create_entry(pid_t pid) {
  * "/etc/passwd.bak", "/etc/passwd.new", or any other .../etc/passwd*
  * path - not just the real file. Since this feeds a heuristic that
  * can get a process killed (path_is_sensitive() below, via
- * av_behavior_check_openat()/_unlink()/_rename()), a backup/staging
- * file with the real name as a prefix shouldn't count as touching
+ * av_behavior_check_openat_preclassified()/_unlink()/_rename()), a
+ * backup/staging file with the real name as a prefix shouldn't count as touching
  * the sensitive path itself. Requires a '/' or end-of-string right
  * after the match - i.e. the matched segment has to be a complete
  * path component, not merely a prefix of one. Needles that already
@@ -1735,17 +1735,6 @@ static void av_behavior_check_openat_common(pid_t pid, const char *path,
   else if (rapid)
     kill_with_reason(target_pid, path,
                      "rapid file modification (possible ransomware pattern)");
-}
-
-void av_behavior_check_openat(pid_t pid, const char *path, int flags,
-                              struct pid *target_pid) {
-  av_behavior_check_openat_common(pid, path, flags, target_pid,
-                                  path_is_sensitive(path),
-                                  path_is_pseudo_fs(path),
-                                  path_is_rapid_write_noise(path),
-                                  av_behavior_path_hash(path),
-                                  false); /* legacy openat hook has no
-                                             FMODE_CREATED information */
 }
 
 void av_behavior_check_openat_preclassified(pid_t pid, const char *path,
@@ -2274,8 +2263,8 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
   sensitive = path_is_sensitive(oldpath) || path_is_sensitive(newpath);
 
   /* Pseudo-filesystem/device paths never count toward the volume-based
-   * heuristic - same reasoning as av_behavior_check_openat. Checked on
-   * BOTH ends: a rename touching /proc, /sys, or /dev on either side
+   * heuristic - same reasoning as av_behavior_check_openat_preclassified.
+   * Checked on BOTH ends: a rename touching /proc, /sys, or /dev on either side
    * isn't a meaningful signal for that heuristic. This only gates the
    * rapid-rename counter below, never the sensitive-path check above. */
   if (is_extension_append_rename(oldpath, newpath)) {
@@ -2285,8 +2274,8 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
         !path_is_pseudo_fs(newpath) && !path_is_rapid_write_noise(oldpath) &&
         !path_is_rapid_write_noise(newpath)) {
       /* Same true-sliding-window + distinct-source-file dedup pattern
-       * as av_behavior_check_openat's write-open counter, just with
-       * its own independent ring-buffer fields - see the struct
+       * as av_behavior_check_openat_preclassified's write-open counter,
+       * just with its own independent ring-buffer fields - see the struct
        * comment. Trust and cache/journal-shaped-path exemptions are
        * identical too: they skip ONLY this volume-based signal, the
        * sensitive-path check above still applies regardless. */

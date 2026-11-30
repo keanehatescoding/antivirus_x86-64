@@ -174,13 +174,14 @@ heuristics; if the hook never fires, neither heuristic runs, while the
 rest of avd keeps working and nothing in the logs says why. This is not
 hypothetical. On the host's Clang/thin-LTO 7.3.6-3-cachyos build,
 `security_file_open()` has **zero call sites** — `do_dentry_open()` calls
-the `__SCT__lsm_static_call_file_open_*` trampolines directly — and the
-legacy `__x64_sys_openat()` symbol also has zero call sites because
-syscalls dispatch through `x64_sys_call()`. Live tracefs probes on both
-recorded zero hits while `security_bprm_check` recorded six, so kprobes
-in general still work. GCC-built kernels are fine: Fedora 6.17.1 and
-Ubuntu 7.0.0 both fired the old hook (11/11 in `test_bulk_write.sh`;
-an earlier Ubuntu SKIP was a wrapped-`dmesg` harness bug, now fixed).
+the `__SCT__lsm_static_call_file_open_*` trampolines directly. The former
+`__x64_sys_openat()` escape hatch had zero call sites there too (syscalls
+dispatch through `x64_sys_call()`), which is why it was removed. Live
+tracefs probes recorded zero hits while `security_bprm_check` recorded
+six, so kprobes in general still work. GCC-built kernels are fine:
+Fedora 6.17.1 and Ubuntu 7.0.0 both fire the write-intent kretprobe
+(16/16 in `test_bulk_write.sh`; an earlier Ubuntu SKIP was a wrapped-
+`dmesg` harness bug, now fixed).
 This is a property of the **build**, not the version number — and Clang
 LTO is the normal configuration for Android GKI kernels, which is
 relevant to the arm64 direction in #261.
@@ -197,16 +198,16 @@ thin-LTO 7.3 host `vfs_open()` has live call sites while
 open is never counted twice and no dedup ring is needed. `av_open_hook`
 forces either probe (`1` = security_file_open, `2` = vfs_open) for
 debugging (values outside 0..2 are rejected), and the read-only
-`av_active_open_hook` reports which one won; `av_legacy_openat_hook=1`
-remains the last-resort escape hatch.
+`av_active_open_hook` reports which one won. There is no last-resort
+escape hatch: if neither probe can be used the module still loads (the
+exec, unlink and rename probes stay live), but write-intent heuristics
+are off and `avctl hook` reports `COVERAGE: NONE`.
 
 `security_file_open()` sees both normal opens (`vfs_open()` →
 `do_dentry_open()`) and atomic opens (`->atomic_open()` → `finish_open()`
-→ `do_dentry_open()`). The work item freezes `f_flags` and the
-entry-rendered verdicts. It does carry `FMODE_CREATED` from `av_fileopen_obs`
-into the work item, but **#265 has no consumer for it**: the field exists
-only so #263's created-vs-existing split survives the rebase. #263 is the
-consumer and applies the split from #256. Either hook can still be denied
+→ `do_dentry_open()`). The work item freezes `f_flags`, `FMODE_CREATED`
+and the entry-rendered verdicts, so behavior.c can apply the
+created-vs-existing split from #256. Either hook can still be denied
 later by `security_file_post_open()`, so a zero return is not a final
 guarantee. `av_file_open_nmissed` cannot detect a never-entered probe;
 it counts only missed return instances.
@@ -255,17 +256,15 @@ Enough of them would starve later regular-file opens of instances
 entirely and make unlink/rename work fail admission. FIFOs are IPC, not
 file modifications, so `entry_file_open()` drops them before counting,
 admission and allocation; regular-file write tracking is unchanged. This
-exclusion applies to the `security_file_open` and `vfs_open` kretprobes
-only: if the legacy `__x64_sys_openat` hook is selected, its
-`handler_pre_openat()` has no VFS inode to inspect and still counts and
-queues write-intent FIFO opens. (The preferred `security_file_open()`
-probe returns before the blocking `->open()` callback, so it never held
-the instance across that wait anyway.)
+exclusion applies to both write-intent kretprobes, `security_file_open`
+and `vfs_open`. (The preferred `security_file_open()` probe returns before
+the blocking `->open()` callback, so it never held the instance across
+that wait anyway.)
 
 Three observability signals exist:
 
 - `av_active_open_hook` (read-only) reports the winner:
-  `security_file_open`, `vfs_open`, `__x64_sys_openat`, or `none`.
+  `security_file_open`, `vfs_open`, or `none`.
   Check this before attributing any result to a particular probe.
 - `av_open_hook_hits` (read-only) counts write-intent opens seen by the
   **currently active** hook's entry handler, before work admission. Hits
@@ -281,23 +280,15 @@ Three observability signals exist:
   resolves to a character device, and opens with `O_NONBLOCK`, so a
   stray FIFO at `/dev/null` in the loader's root cannot hang module
   load. `security_file_open` is tried first; if it registers but never
-  fires, it is unregistered and `vfs_open` is tried; if neither works,
-  the module falls back to the legacy `__x64_sys_openat` kprobe. If the
-  test target itself is unavailable, **that is not a probe failure**:
-  the candidate stays registered, coverage is reported as **UNCONFIRMED**
-  (not INACTIVE) via `av_open_hook_selftest` and `avctl hook`, and no
-  probe miss is counted. The legacy hook's coverage is likewise
-  **UNCONFIRMED**: no `filp_open()` is attempted for it at all, because
-  that call never enters the openat syscall wrapper and can confirm
-  neither coverage nor failure. Confirm it instead with real write
-  activity and `av_open_hook_hits`. The legacy hook is a
-  syscall-entry hook
-  with no access to the VFS-layer `FMODE_CREATED` bit, so newly created
-  files cannot be distinguished from modifications of existing ones
-  there. That fallback reintroduces the bulk-extraction false positive
-  described in #256 — operators should check `av_active_open_hook` and
-  `dmesg` for the fallback warning before attributing a false positive
-  to the creation/modification split.
+  fires, it is unregistered and `vfs_open` is tried. If neither works,
+  the module loads with `av_active_open_hook=none`, logs an error, and
+  leaves write-intent heuristics off. If the test target itself is
+  unavailable, **that is not a probe failure**: the candidate stays
+  registered, coverage is reported as **UNCONFIRMED** (not INACTIVE)
+  via `av_open_hook_selftest` and `avctl hook`, and no probe miss is
+  counted. Only a firing probe can be confirmed, with real write
+  activity and `av_open_hook_hits`; unregistering a candidate discards
+  its hits so they cannot be attributed to the active hook.
 
 The probe instance pool is sized by the load-time-only
 `av_open_probe_maxactive` parameter (default `8192`, clamped to
@@ -309,12 +300,13 @@ host, allocated even with no opens in flight. Raise it only when
 the pool; the counter is the signal, and raising the cap costs memory
 on every CPU.
 
-The legacy workaround is not guaranteed either: on the same 7.3 host,
-loading with `av_legacy_openat_hook=1` registered the `__x64_sys_openat`
-kprobe (visible in `/sys/kernel/debug/kprobes/list`) but still saw zero
-hits after 80 write-intent `open()` calls. The fallback is therefore
-best-effort coverage, not a promise; the observable signal is the hit
-counter plus the CI assertion, not the module's load success.
+The removed syscall-entry fallback was not guaranteed either: on the same
+7.3 host it registered the `__x64_sys_openat` kprobe (visible in
+`/sys/kernel/debug/kprobes/list`) but still saw zero hits after 80
+write-intent `open()` calls. That is why there is no fallback now: the
+observable signal is the hit counter plus the CI assertion, never the
+module's load success. A kernel with no usable write-intent probe leaves
+`av_active_open_hook=none` and the heuristics off, loudly.
 
 A test that SKIPs because the hook does not fire is only safe if something
 else is loud. The nightly systemd job asserts a nonzero hit count on its
@@ -358,16 +350,14 @@ extraction and is not covered by this claim.
 trip the in-place counter; that is deliberate, since it is the same
 shape as an in-place encryption pass.
 
-**The legacy openat fallback does not get the #256 split.** When the
-module falls back to `av_legacy_openat_hook=1`,
-`av_behavior_check_openat()` has no `struct file *` and therefore no
-`FMODE_CREATED`; it passes `created=false`, so every write-intent open,
-including one that just created its file, is counted in the existing-file
-kill ring and a bulk extraction can still be killed. The creation-only
-ring and `event=bulk-create` belong to the `security_file_open`/
-`vfs_open` path only. This preserves the fallback's pre-#263 behavior
-rather than introducing a new regression, and is another reason the
-fallback is not a remedy for a dead write-intent probe.
+**Write-intent coverage can be absent.** If neither kretprobe can be
+used, the module still loads but `av_active_open_hook=none` and
+`avctl hook` reports `COVERAGE: NONE`: no open-driven rapid-write or
+sensitive-path-write heuristic runs, so neither the creation-only ring
+nor `event=bulk-create` exists on that load. The exec, unlink and rename
+probes remain active. Load-time dmesg says so explicitly; CI must assert
+a nonzero hit count rather than inferring coverage from a successful
+`insmod`.
 
 **Probe dependency on thin-LTO kernels.** `event=bulk-replace` logging
 and the rename-based self-delete correlation (#233) both depend on the
