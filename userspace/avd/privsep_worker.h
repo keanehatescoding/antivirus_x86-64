@@ -723,7 +723,9 @@ static inline int ps_worker_run(int sock, ps_scan_fn scan, void *ctx) {
     rep.magic = PS_MAGIC;
     rep.version = PS_VERSION;
     rep.request_id = id;
-    rep.reserved = 0;
+    /* The callback's over-limit decision is data, not a header field:
+     * keep it, but clamp it so a garbage value cannot pass validation. */
+    rep.over_limit = rep.over_limit ? 1u : 0u;
     rep.rule_name[PS_RULE_NAME_SIZE - 1] = '\0';
 
     if (ps_worker_send(sock, &rep) < 0)

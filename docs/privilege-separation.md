@@ -107,10 +107,15 @@ tests below check them.
    when the event arrives, before `queue_push()`, so queue wait and scan time
    both count against it. When it expires the listener answers by the
    daemon policy and the scan result, if it ever arrives, is only logged.
-5. **Fail open is `CLEAN` plus `inconclusive`.** `fan_run_task()` answers
-   from `res.verdict` alone and never reads `res.inconclusive`;
-   `fan_cache_store()` is what refuses to cache an inconclusive result. So
-   every failure path must return a CLEAN verdict with `inconclusive = true`.
+5. **Transient failures fail open as `CLEAN` plus `inconclusive`.**
+   `fan_run_task()` answers from `res.verdict` plus `res.deny_exec` and never
+   reads `res.inconclusive`; `fan_cache_store()` is what refuses to cache an
+   inconclusive result. Every transient failure path must return a CLEAN
+   verdict with `inconclusive = true` and `deny_exec = false`. A deterministic
+   over-limit failure is the exception: the scan reports it (in the worker
+   reply under privsep) and the policy can set `deny_exec`, so the same CLEAN
+   plus inconclusive result is answered with `FAN_DENY` (see "Over-limit
+   policy" below).
 6. **Signatures can change at runtime, rules cannot.** Rules and both
    corpora are loaded once at startup (`main()`, before any thread starts)
    and never reloaded. The exact-signature snapshot is different:
@@ -594,9 +599,10 @@ whole-file mapping; a finite value below the scan cap makes every large scan
 fail open the same way the old limit did. `privsep_start()` now checks it and
 refuses to start workers with an actionable message (`ulimit -v unlimited` or
 `LimitAS=infinity`), and the inconclusive log names the address-space limit
-so it cannot be misattributed to `AVD_PRIVSEP_DATA_HEADROOM_MB`. An
-inconclusive verdict is not harmless: it sends `FAN_ALLOW`, skips quarantine
-and is not cached. This regression is tracked in #257.
+so it cannot be misattributed to `AVD_PRIVSEP_DATA_HEADROOM_MB`. A
+*transient* inconclusive verdict is not harmless: it sends `FAN_ALLOW`, skips
+quarantine and is not cached. The deterministic over-limit case described
+below is the one exception. This regression is tracked in #257.
 
 ### Over-limit policy
 
@@ -605,7 +611,10 @@ treated the same. A worker death, spawn failure or timeout is transient:
 it still fails open with a loud log. A file that is at or past the scan cap
 (256 MiB) and could not be mapped or scanned is deterministic and
 attacker-controlled — padding a malicious sample is enough to trigger it —
-so it is a policy decision instead of a silent allow:
+so it is a policy decision instead of a silent allow. Under privsep the
+worker sends this decision in its reply's `over_limit` flag; a native YARA
+timeout, a dead worker or transient out-of-memory on a small file leaves it
+unset and still fails open.
 
 - `AVD_SCAN_LIMIT_POLICY=deny` (default): log loudly and send `FAN_DENY`,
   without quarantining a file for which there is no malware verdict.
@@ -641,9 +650,10 @@ about 0.8 KiB per symbol: an ELF of 24 MB with a million symbol-table entries
 needs about 833 MiB, and one of 96 MB with four million about 3.3 GiB. A scan
 that runs out of memory fails open (`CLEAN` plus `inconclusive`), exactly as one
 that reaches YARA's timeout does, and the parent logs the file size and the
-limit when a worker returns an inconclusive result. The reply carries no
-reason, so the log cannot say that memory was the cause; giving the reply one
-(there is a `reserved` word) is a protocol change and not done here. The
+limit when a worker returns an inconclusive result. The reply now carries an
+`over_limit` flag for the one deterministic case (a file at or past the scan
+cap that could not be mapped); other transient causes still share one log
+line. The
 default of 1024 MiB covers every real binary measured with more than ten times
 the margin and bounds each worker's memory, which is the point of containing
 the parser. An operator who prefers parity with the in-process scan up to the

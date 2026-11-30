@@ -2377,16 +2377,22 @@ static void analyze_content(int fd, const char *path, const char *hash,
   ret = yr_rules_scan_fd(compiled_rules, fd, 0, yara_callback, &ctx,
                          SCAN_TIMEOUT_SECS);
   if (ret != ERROR_SUCCESS) {
+    struct stat st;
     /* File vanished, permission denied, scan timeout, etc. - fail
      * open here too, matching the kernel side's own fail-open
      * stance on inconclusive information (see docs/netlink-protocol.md). */
     fprintf(stderr, "avd: yr_rules_scan_fd(\"%s\") failed: error %d\n", path,
             ret);
     out->inconclusive = true;
-    /* A timeout is transient and stays fail-open. A deterministic
-     * mapping/memory failure on a file the sender sized past the cap is
-     * not: it is an attacker-controlled way to skip content scanning. */
-    if (ret != ERROR_SCAN_TIMEOUT)
+    /* Only an insufficient-memory failure on a file the sender sized past
+     * the scan cap establishes the deterministic condition this policy
+     * exists for: libyara maps the whole file, so a padded sample can
+     * make that mapping fail every time. ERROR_INSUFFICIENT_MEMORY also
+     * covers transient system-wide OOM on a small file, and the other
+     * YARA errors (timeout, IO, malformed input) are transient or
+     * content-dependent - all of those stay inconclusive and fail open. */
+    if (ret == ERROR_INSUFFICIENT_MEMORY && fstat(fd, &st) == 0 &&
+        st.st_size >= (off_t)MAX_FUZZY_TLSH_FILE_SIZE)
       out->over_limit = true;
     return;
   }
@@ -2622,6 +2628,7 @@ static void privsep_worker_scan(int fd, void *ctx, struct ps_reply *rep) {
   rep->verdict = r.verdict == AV_VERDICT_MALICIOUS ? PS_VERDICT_MALICIOUS
                                                    : PS_VERDICT_CLEAN;
   rep->inconclusive = r.inconclusive ? 1u : 0u;
+  rep->over_limit = r.over_limit ? 1u : 0u;
   rep->score = r.score;
   snprintf(rep->rule_name, sizeof(rep->rule_name), "%s", r.rule_name);
 }
@@ -2660,6 +2667,25 @@ static unsigned long long privsep_vmdata_bytes(void) {
   return kb * 1024ULL;
 }
 
+/* Total virtual address space of this process (VmSize), in bytes, 0 if it
+ * cannot be read. RLIMIT_AS is checked against this, not VmData: libyara's
+ * whole-file mapping is read-only and so is invisible to RLIMIT_DATA. */
+static unsigned long long privsep_vmsize_bytes(void) {
+  FILE *f = fopen("/proc/self/status", "re");
+  char line[256];
+  unsigned long long kb = 0;
+
+  if (!f)
+    return 0;
+  while (fgets(line, sizeof(line), f)) {
+    if (sscanf(line, "VmSize: %llu kB", &kb) == 1)
+      break;
+    kb = 0;
+  }
+  fclose(f);
+  return kb * 1024ULL;
+}
+
 /* Fork the spawner and attach the client. Must be called while the process is
  * still single-threaded, after the rules and corpora are loaded (the spawner
  * and so every worker inherits them copy-on-write) and before any socket is
@@ -2667,6 +2693,7 @@ static unsigned long long privsep_vmdata_bytes(void) {
 static int privsep_start(uid_t uid, gid_t gid) {
   struct ps_spawner_cfg cfg;
   unsigned long long vm = privsep_vmdata_bytes();
+  unsigned long long vm_size = privsep_vmsize_bytes();
   unsigned long long headroom = (unsigned long long)privsep_data_headroom_mb
                                 << 20;
   pid_t spawner_pid;
@@ -2684,14 +2711,22 @@ static int privsep_start(uid_t uid, gid_t gid) {
   if (getrlimit(RLIMIT_AS, &as_limit) == 0) {
     privsep_as_unlimited = as_limit.rlim_cur == RLIM_INFINITY;
     privsep_as_limit_mb = privsep_as_unlimited ? 0 : as_limit.rlim_cur >> 20;
-    if (!privsep_as_unlimited && as_limit.rlim_cur <
-                                     vm + MAX_FUZZY_TLSH_FILE_SIZE) {
+    /* The kernel checks RLIMIT_AS against total virtual memory, which
+     * includes mappings (the read-only file mapping among them) that
+     * VmData excludes. Budget the inherited address space, one whole-file
+     * mapping and the same allocation headroom the worker gets under
+     * RLIMIT_DATA; otherwise a file below the scan cap can still be
+     * unmappable and the worker would answer CLEAN + inconclusive. */
+    if (!privsep_as_unlimited &&
+        as_limit.rlim_cur < vm_size + MAX_FUZZY_TLSH_FILE_SIZE + headroom) {
       fprintf(stderr,
-              "avd: privsep: RLIMIT_AS is %llu MiB but scanning needs "
-              "to map up to %u MiB per file; raise it (ulimit -v unlimited "
-              "or systemd LimitAS=infinity) - refusing to fail open on "
-              "large files\n",
-              privsep_as_limit_mb, MAX_FUZZY_TLSH_FILE_SIZE >> 20);
+              "avd: privsep: RLIMIT_AS is %llu MiB but scanning needs the "
+              "inherited %llu MiB of address space plus up to %u MiB of file "
+              "mapping and %llu MiB of allocation headroom; raise it "
+              "(ulimit -v unlimited or systemd LimitAS=infinity) - refusing "
+              "to fail open on large files\n",
+              privsep_as_limit_mb, vm_size >> 20,
+              MAX_FUZZY_TLSH_FILE_SIZE >> 20, headroom >> 20);
       return -1;
     }
   }
@@ -2903,18 +2938,18 @@ static void analyze_in_worker(int fd, const char *path, const char *hash,
     struct stat st;
 
     out->inconclusive = true;
-    /* The worker's own log output is discarded (it cannot write), and the
-     * reply carries no reason, so the cause is not known here. Name the
-     * likeliest one's inputs, so that an operator who finds a large file
-     * fail open can tell a memory limit from a timeout. */
+    /* Only the worker knows why the scan was inconclusive. Its reply now
+     * carries the deterministic over-limit decision; a native YARA
+     * timeout or an IPC failure stays fail-open even on a large file, so
+     * the parent must never infer this from file size alone. */
+    if (v.over_limit)
+      out->over_limit = true;
+    /* The worker's own log output is discarded (it cannot write), so name
+     * the likeliest cause's inputs here: an operator who finds a large
+     * file failing open can tell a memory limit from a timeout. */
     if (fstat(fd, &st) == 0) {
       char as_buf[32];
 
-      /* A worker death/timeout is transient and stays fail-open. A file
-       * at or past the scan cap that the worker could not scan is a
-       * deterministic, attacker-sized condition. */
-      if (st.st_size >= (off_t)MAX_FUZZY_TLSH_FILE_SIZE)
-        out->over_limit = true;
       if (privsep_as_unlimited)
         snprintf(as_buf, sizeof(as_buf), "unlimited");
       else
@@ -3049,26 +3084,27 @@ static void perform_scan(int fd, const char *path, const char *sha256_hex,
    * file we have no malware verdict for). A worker death or timeout only
    * sets `inconclusive` and still fails open. */
   if (out->over_limit) {
-    const char *pol = scan_limit_policy == AVD_SCAN_LIMIT_ALLOW
-                          ? "allow"
-                          : (scan_limit_policy == AVD_SCAN_LIMIT_ALERT
-                                 ? "alert"
-                                 : "deny");
-
-    fprintf(stderr,
-            "avd: scan limit: \"%s\" (%llu MiB) exceeded the %u MiB scan "
-            "cap or could not be mapped; policy=%s - %s\n",
-            path,
-            owner_uid == (uid_t)-1 ? 0ULL
-                                   : (unsigned long long)owner_st.st_size >> 20,
-            MAX_FUZZY_TLSH_FILE_SIZE >> 20, pol,
-            scan_limit_policy == AVD_SCAN_LIMIT_DENY
-                ? "denying execution"
-                : (scan_limit_policy == AVD_SCAN_LIMIT_ALERT
-                       ? "allowing with an alert"
-                       : "allowing"));
     if (scan_limit_policy == AVD_SCAN_LIMIT_DENY)
       out->deny_exec = true;
+    /* `allow` is documented as the old silent behaviour, so it emits no
+     * new policy message. The per-detector failure diagnostics above are
+     * unchanged for every policy. */
+    if (scan_limit_policy != AVD_SCAN_LIMIT_ALLOW) {
+      const char *pol = scan_limit_policy == AVD_SCAN_LIMIT_ALERT
+                            ? "alert"
+                            : "deny";
+
+      fprintf(stderr,
+              "avd: scan limit: \"%s\" (%llu MiB) exceeded the %u MiB scan "
+              "cap or could not be mapped; policy=%s - %s\n",
+              path,
+              owner_uid == (uid_t)-1 ? 0ULL
+                                     : (unsigned long long)owner_st.st_size >> 20,
+              MAX_FUZZY_TLSH_FILE_SIZE >> 20, pol,
+              scan_limit_policy == AVD_SCAN_LIMIT_DENY
+                  ? "denying execution"
+                  : "allowing with an alert");
+    }
   }
 
   /* The one place a scan acts on its verdict. Every MALICIOUS result

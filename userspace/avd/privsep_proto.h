@@ -27,7 +27,7 @@
 #include <string.h>
 
 #define PS_MAGIC 0x41565053u /* "AVPS" */
-#define PS_VERSION 1u
+#define PS_VERSION 2u
 
 /* Same numeric values as AV_VERDICT_CLEAN / AV_VERDICT_MALICIOUS in
  * av/netlink_proto.h; avd.c asserts the equality at compile time. Kept
@@ -70,7 +70,7 @@ struct ps_reply {
   int32_t yara_override; /* an override rule fired (0/1), display only */
   int32_t fuzzy_score;   /* ssdeep similarity 0-100, display only */
   int32_t tlsh_diff;     /* TLSH distance, display only */
-  uint32_t reserved;     /* must be zero */
+  uint32_t over_limit;   /* deterministic scan-limit failure: 0 or 1 */
   char rule_name[PS_RULE_NAME_SIZE];
 };
 
@@ -84,6 +84,7 @@ _Static_assert(sizeof(struct ps_reply) == 16 + 8 * 4 + PS_RULE_NAME_SIZE,
 struct ps_verdict {
   uint8_t verdict;
   bool inconclusive;
+  bool over_limit; /* worker hit a deterministic scan limit, not a timeout */
   int score;
   int yara_matches;
   int yara_override;
@@ -164,7 +165,7 @@ static inline bool ps_request_parse(const void *buf, size_t len,
  * matched to a later scan).
  *
  * Checked: exact length, magic, version, request id, verdict in {CLEAN,
- * MALICIOUS}, inconclusive in {0,1}, reserved zero. Clamped: score and the
+ * MALICIOUS}, inconclusive and over_limit in {0,1}. Clamped: score and the
  * advisory fields. Sanitized: rule_name. */
 static inline bool ps_reply_validate(const void *buf, size_t len,
                                      uint64_t expect_id,
@@ -185,11 +186,12 @@ static inline bool ps_reply_validate(const void *buf, size_t len,
     return false;
   if (r.inconclusive > 1u)
     return false;
-  if (r.reserved != 0)
+  if (r.over_limit > 1u)
     return false;
 
   out->verdict = (uint8_t)r.verdict;
   out->inconclusive = r.inconclusive != 0;
+  out->over_limit = r.over_limit != 0;
   out->score = ps_clamp32(r.score, PS_SCORE_MAX);
   out->yara_matches = ps_clamp32(r.yara_matches, PS_COUNT_MAX);
   out->yara_override = r.yara_override != 0;
