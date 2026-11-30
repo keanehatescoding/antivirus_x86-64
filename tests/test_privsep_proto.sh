@@ -9,7 +9,7 @@
 # The worker parses attacker-influenced file content, so everything it sends
 # back is hostile as far as the parent is concerned. This test drives the
 # validation function with well-formed replies, each way a reply can be
-# malformed (length, magic, version, request id, verdict, flags, reserved),
+# malformed (length, magic, version, request id, verdict, flags, over_limit),
 # hostile rule names, out-of-range numbers, and a few hundred thousand
 # deterministic pseudo-random buffers, and checks the parent-visible result
 # every time: a validated verdict is always in range with a NUL-terminated,
@@ -80,6 +80,7 @@ static bool is_sane(const struct ps_verdict *v) {
     if (v->yara_override != 0 && v->yara_override != 1) return false;
     if (v->fuzzy_score < 0 || v->fuzzy_score > PS_FUZZY_MAX) return false;
     if (v->tlsh_diff < 0 || v->tlsh_diff > PS_TLSH_MAX) return false;
+    if (v->over_limit != 0 && v->over_limit != 1) return false;
     for (i = 0; i < PS_RULE_NAME_SIZE && v->rule_name[i]; i++)
         if (!ps_rule_char_ok((unsigned char)v->rule_name[i])) return false;
     return i < PS_RULE_NAME_SIZE; /* found the NUL */
@@ -174,9 +175,13 @@ int main(void) {
     good_reply(&r); r.inconclusive = 2;
     CHECK(!ps_reply_validate(&r, sizeof(r), ID, &v) && is_failure(&v),
           "inconclusive flag other than 0/1");
-    good_reply(&r); r.reserved = 1;
+    good_reply(&r); r.over_limit = 2;
     CHECK(!ps_reply_validate(&r, sizeof(r), ID, &v) && is_failure(&v),
-          "non-zero reserved field");
+          "over-limit flag other than 0/1");
+    good_reply(&r); r.over_limit = 1;
+    CHECK(ps_reply_validate(&r, sizeof(r), ID, &v) && is_sane(&v) &&
+          v.over_limit && !v.inconclusive,
+          "a valid over-limit flag reaches the parent");
     good_reply(&r); r.score = 9999;
     r.verdict = 7;
     CHECK(!ps_reply_validate(&r, sizeof(r), ID, &v) && v.score == 0 &&
@@ -243,7 +248,7 @@ int main(void) {
                 p->request_id = ID;
                 p->verdict = rnd() % 3;
                 p->inconclusive = rnd() % 3;
-                p->reserved = (rnd() % 16) == 0 ? rnd() : 0;
+                p->over_limit = (rnd() % 16) == 0 ? rnd() : 0;
             }
             if (rnd() % 64 == 0) len = rnd() % (sizeof(raw) + 1);
             accepted = ps_reply_validate(raw, len, ID, &pv);

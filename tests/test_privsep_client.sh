@@ -231,9 +231,9 @@ static void scan_cb(int fd, void *ctx, struct ps_reply *rep) {
         r.inconclusive = 0;
         send_raw(&r, sizeof(r));
     }
-    if (!strncmp(b, "MODE:RESERVED", 13)) {
+    if (!strncmp(b, "MODE:BADOVER", 12)) {
         struct ps_reply r = *rep;
-        r.reserved = 1;
+        r.over_limit = 2;
         r.inconclusive = 0;
         send_raw(&r, sizeof(r));
     }
@@ -479,7 +479,7 @@ static void test_hostile_workers(void) {
         {"MODE:BADVERDICT", "a verdict outside CLEAN/MALICIOUS", 3000},
         {"MODE:WRONGID", "a reply to the wrong request", 3000},
         {"MODE:BADMAGIC", "a reply with the wrong magic", 3000},
-        {"MODE:RESERVED", "a reply with a non-zero reserved word", 3000},
+        {"MODE:BADOVER", "a reply with an out-of-range over-limit flag", 3000},
         {"MODE:EXTRAFD", "a valid reply with a descriptor attached", 3000},
     };
     struct ps_worker w;

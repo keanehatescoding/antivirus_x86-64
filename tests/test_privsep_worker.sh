@@ -539,10 +539,18 @@ static void scan_nothing(int fd, void *ctx, struct ps_reply *rep) {
 static void scan_scribble(int fd, void *ctx, struct ps_reply *rep) {
     (void)fd; (void)ctx;
     rep->magic = 0; rep->version = 99; rep->request_id = 0xbad;
-    rep->reserved = 0xffffffffu;
+    rep->over_limit = 0xffffffffu;
     rep->verdict = PS_VERDICT_MALICIOUS;
     rep->inconclusive = 0;
     memset(rep->rule_name, 'A', sizeof(rep->rule_name)); /* no NUL */
+}
+
+/* The worker's deterministic over-limit decision must survive the reply
+ * unchanged: the parent, not the worker, decides whether to deny exec. */
+static void scan_over_limit(int fd, void *ctx, struct ps_reply *rep) {
+    (void)fd; (void)ctx;
+    rep->inconclusive = 1;
+    rep->over_limit = 1;
 }
 
 static pid_t start_worker(int *parent_end, ps_scan_fn fn, rlim_t nofile) {
@@ -622,6 +630,13 @@ static void test_run(void) {
     CHECK(read_reply(s, 22, &v) && v.verdict == PS_VERDICT_MALICIOUS &&
           strlen(v.rule_name) == PS_RULE_NAME_SIZE - 1,
           "scribbled header fields are restored, the name is terminated");
+    close(s);
+    reap(pid);
+
+    pid = start_worker(&s, scan_over_limit, 0);
+    send_req(s, 23, &fine, 1);
+    CHECK(read_reply(s, 23, &v) && v.inconclusive && v.over_limit,
+          "a worker's over-limit decision reaches the parent");
     close(s);
     reap(pid);
 

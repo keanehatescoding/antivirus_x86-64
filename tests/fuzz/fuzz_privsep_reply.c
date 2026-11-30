@@ -100,6 +100,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   REQUIRE(v.yara_override == 0 || v.yara_override == 1);
   REQUIRE(v.fuzzy_score >= 0 && v.fuzzy_score <= PS_FUZZY_MAX);
   REQUIRE(v.tlsh_diff >= 0 && v.tlsh_diff <= PS_TLSH_MAX);
+  REQUIRE(v.over_limit == 0 || v.over_limit == 1);
   for (i = 0; i < PS_RULE_NAME_SIZE && v.rule_name[i]; i++)
     REQUIRE(ps_rule_char_ok((unsigned char)v.rule_name[i]));
   REQUIRE(i < PS_RULE_NAME_SIZE);

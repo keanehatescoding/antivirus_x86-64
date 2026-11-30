@@ -94,9 +94,14 @@ static void run_case(const char *label, const char *path, bool with_hash) {
                !with_hash, &r);
   close(fd);
   printf("CASE %s verdict=%u rule=\"%s\" score=%d sha=%s inconclusive=%d "
-         "still_at_path=%d\n",
+         "still_at_path=%d",
          label, r.verdict, r.rule_name, r.score, r.sha256_hex,
          (int)r.inconclusive, access(path, F_OK) == 0);
+  /* Only print when set, so the existing exact-match assertions for
+   * ordinary cases stay unchanged. */
+  if (r.deny_exec)
+    printf(" deny=1");
+  printf("\n");
   fflush(stdout);
 }
 
@@ -802,6 +807,19 @@ fi
 # inherited data plus 64 MiB.
 echo
 echo "== a file bigger than the worker's data limit =="
+# Finite RLIMIT_AS makes libyara's 256 MiB whole-file mapping fail in the
+# worker, which answers CLEAN + inconclusive (FAN_ALLOW, no quarantine).
+# Refuse to run with a clear message instead of reporting a misleading
+# verdict mismatch; the shell and systemd unit both default to unlimited.
+if [ "$(id -u)" -eq 0 ]; then
+    as_kib=$(ulimit -v)
+    # big-inproc only needs libyara to map the 256 MiB file; it does not
+    # use the worker's address-space budget.
+    if [ "$as_kib" != "unlimited" ] && [ "$as_kib" -lt 262144 ]; then
+        fail "ulimit -v is ${as_kib} KiB (RLIMIT_AS); libyara must map up to 256 MiB - raise it (or set LimitAS=infinity) before running this case"
+        exit 1
+    fi
+fi
 BIG_WANT='verdict=1 rule="T_Override" score=10 inconclusive=0 still_at_path=0'
 run_mode big-inproc HARNESS_BIG=1
 got="$(grep -F 'CASE big_over_data_limit ' "$OUT" | sed -E 's/ sha=[0-9a-f]*//')"
@@ -813,6 +831,11 @@ fi
 if [ "$(id -u)" -ne 0 ]; then
     echo "  SKIP: the worker half needs root"
 else
+    # The privsep run's own RLIMIT_AS check lives in the harness
+    # (privsep_start), which measures the harness's own VmSize and gives
+    # an actionable message; a failure surfaces as a non-zero harness exit
+    # with that message on stderr. Do not preflight it from the shell, where
+    # /proc/self/status would describe the wrong process.
     run_mode big-privsep HARNESS_BIG=1 HARNESS_PRIVSEP=1
     lim="$(sed -n 's/^WORKER_DATA_LIMIT_MB //p' "$OUT")"
     if [ -n "$lim" ] && [ "$lim" -lt 200 ]; then
@@ -821,13 +844,39 @@ else
         fail "the test file is not over the worker's data limit (limit: ${lim:-unknown} MiB)"
     fi
     got="$(grep -F 'CASE big_over_data_limit ' "$OUT" | sed -E 's/ sha=[0-9a-f]*//')"
-    if [ "$got" = "CASE big_over_data_limit $BIG_WANT" ]; then
-        pass "in a worker: the same file gets the same verdict, rule and score"
+    # Select the quarantine expectation from the outcome: a conviction
+    # must quarantine, while a deny-only result (no malware verdict) must
+    # leave the file in place and the quarantine directory empty.
+    convicted=0
+    denied=0
+    printf '%s' "$got" | grep -q 'verdict=1' && convicted=1
+    printf '%s' "$got" | grep -q 'deny=1' && denied=1
+    if [ "$convicted" -eq 1 ]; then
+        if [ "$got" = "CASE big_over_data_limit $BIG_WANT" ]; then
+            pass "in a worker: the same file gets the same verdict, rule and score"
+        else
+            fail "in a worker: the file over the data limit differs from in process ($got)"
+        fi
+    elif [ "$denied" -eq 1 ]; then
+        pass "in a worker: the over-limit sample was denied, not silently allowed"
     else
         fail "in a worker: the file over the data limit differs from in process ($got)"
     fi
-    if grep -qx 'QDIR files=1 metas=1' "$OUT"; then
-        pass "in a worker: it was quarantined"
+    if [ "$convicted" -eq 1 ]; then
+        if grep -qx 'QDIR files=1 metas=1' "$OUT"; then
+            pass "in a worker: it was quarantined"
+        else
+            fail "in a worker: quarantine ($(grep '^QDIR' "$OUT"))"
+        fi
+    elif [ "$denied" -eq 1 ]; then
+        if printf '%s' "$got" | grep -q 'verdict=0' &&
+           printf '%s' "$got" | grep -q 'inconclusive=1' &&
+           grep -qx 'QDIR files=0 metas=0' "$OUT" &&
+           printf '%s' "$got" | grep -q 'still_at_path=1'; then
+            pass "in a worker: no quarantine for an over-limit file with no verdict"
+        else
+            fail "in a worker: an over-limit file must stay in place with no quarantine ($got, $(grep '^QDIR' "$OUT"))"
+        fi
     else
         fail "in a worker: quarantine ($(grep '^QDIR' "$OUT"))"
     fi
