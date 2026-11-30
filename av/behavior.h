@@ -80,30 +80,23 @@ void av_behavior_record_exec(pid_t pid, const char *path,
                               const struct dentry *dentry,
                               const char *sha256_hex, u64 start_time);
 
-/* Called from the openat work handler. If the open is write-intent
- * (flags indicate O_WRONLY/O_RDWR/O_CREAT/O_TRUNC) this updates the
- * sliding-window counter and checks the sensitive-path list, killing
- * target_pid and logging if either heuristic trips - UNLESS this
- * process's binary hash is on the trusted list, in which case the
- * rapid-write counter is skipped entirely (the sensitive-path check
- * still applies regardless of trust). Safe to call for every openat
- * regardless of flags - it's a no-op for read-only opens. `pid` is
- * the tgid - see the note above. */
-void av_behavior_check_openat(pid_t pid, const char *path, int flags,
-                               struct pid *target_pid);
-
-/* Same classifications as the wrapper above, exposed for the
- * security_file_open hook. That hook renders the kernel's pathname in its
- * kretprobe entry handler and freezes all three verdicts there: deferring
- * the decision lets another thread rename an ancestor (e.g. .ssh -> stash)
- * before the worker runs, which would hide the write that was observed. */
+/* Classifications exposed for the write-intent open kretprobe. It renders
+ * the kernel's pathname in its kretprobe entry handler and freezes all
+ * three verdicts there: deferring the decision lets another thread rename
+ * an ancestor (e.g. .ssh -> stash) before the worker runs, which would
+ * hide the write that was observed. */
 bool av_behavior_path_is_sensitive(const char *path);
 bool av_behavior_path_is_pseudo_fs(const char *path);
 bool av_behavior_path_is_rapid_write_noise(const char *path);
 u32 av_behavior_path_hash(const char *path);
 
-/* av_behavior_check_openat() with all verdicts and the sliding-window key
- * already captured at observation time. 'path' is used only for the log
+/* If the open is write-intent (flags indicate O_WRONLY/O_RDWR/O_CREAT/
+ * O_TRUNC), update the sliding-window counter and check the sensitive-path
+ * list, killing target_pid and logging if either heuristic trips - UNLESS
+ * this process's binary hash is on the trusted list, in which case the
+ * rapid-write counter is skipped entirely (the sensitive-path check still
+ * applies regardless of trust). All verdicts and the sliding-window key
+ * are captured at observation time by the caller. 'path' is used only for the log
  * line; the rapid-write counter must NOT hash a worker-rendered string,
  * which can collapse distinct opens onto a later-renamed name. If entry
  * rendering failed, the caller supplies a per-(tgid, dentry) key so
@@ -112,9 +105,9 @@ u32 av_behavior_path_hash(const char *path);
  * chrooted /documents/f under /.cache/). `created` is the hook-time
  * FMODE_CREATED bit: opens that created a new file go into a separate
  * window that logs bulk creation instead of killing (#256), since
- * tar/unzip/rpm/git extraction creates hundreds of new files. Only the
- * security_file_open work handler uses this; every other caller should
- * use the wrapper above. */
+ * tar/unzip/rpm/git extraction creates hundreds of new files. This is the
+ * only open-driven entry point: the write-intent kretprobe supplies every
+ * classification, including the FMODE_CREATED bit. `pid` is the tgid. */
 void av_behavior_check_openat_preclassified(pid_t pid, const char *path,
                                             int flags, struct pid *target_pid,
                                             bool sensitive, bool pseudo,

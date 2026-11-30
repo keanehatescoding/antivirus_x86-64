@@ -2120,10 +2120,9 @@ static int do_quarantine(int argc, char **argv)
  * with field-count assertions, and this state must be visible even when
  * avd is not running.
  *
- * The legacy __x64_sys_openat kprobe cannot be self-tested - filp_open()
- * never enters the syscall wrapper - so its load-time check says nothing
- * either way. Make that explicit here: an operator must not read the
- * legacy hook as either proven working or proven dead from dmesg alone. */
+ * An inconclusive self-test is not proof the probe is dead: it means the
+ * test target was unusable. Make that explicit here so an operator never
+ * reads it as either proven working or proven dead from dmesg alone. */
 static int do_hook(void)
 {
     char hook_buf[128] = "";
@@ -2180,11 +2179,7 @@ static int do_hook(void)
         printf("COVERAGE: UNAVAILABLE\n");
     } else {
         printf("ACTIVE OPEN HOOK: %s\n", hook_buf);
-        if (!strcmp(hook_buf, "__x64_sys_openat"))
-            printf("COVERAGE: UNCONFIRMED - the /dev/null self-test cannot "
-                   "reach the openat syscall wrapper; check the hit count "
-                   "under real write activity\n");
-        else if (!strcmp(hook_buf, "vfs_open"))
+        if (!strcmp(hook_buf, "vfs_open"))
             printf("COVERAGE: PARTIAL - atomic opens completed by "
                    "->atomic_open()/finish_open() skip vfs_open() and are "
                    "NOT observed; see docs/evasion-findings.md\n");
@@ -2198,9 +2193,7 @@ static int do_hook(void)
             printf("SELF-TEST: %s%s\n", test_buf,
                    !strcmp(test_buf, "inconclusive")
                        ? " (hook kept registered; coverage is UNCONFIRMED, not INACTIVE)"
-                       : (!strcmp(test_buf, "legacy-unconfirmed")
-                              ? " (filp_open cannot reach the syscall path; coverage UNCONFIRMED)"
-                              : ""));
+                       : "");
     }
     if (hits >= 0)
         printf("WRITE-INTENT HITS: %lld\n", hits);
