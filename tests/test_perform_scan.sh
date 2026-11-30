@@ -831,18 +831,11 @@ fi
 if [ "$(id -u)" -ne 0 ]; then
     echo "  SKIP: the worker half needs root"
 else
-    # The privsep run uses 64 MiB of allocation headroom (HARNESS_BIG).
-    if [ "$(id -u)" -eq 0 ]; then
-        as_kib=$(ulimit -v)
-        if [ "$as_kib" != "unlimited" ]; then
-            vm_kib=$(awk '/^VmSize:/ {print $2; exit}' /proc/self/status)
-            need_kib=$(( ${vm_kib:-0} + 262144 + 64 * 1024 ))
-            if [ "$as_kib" -lt "$need_kib" ]; then
-                fail "ulimit -v is ${as_kib} KiB (RLIMIT_AS); the privsep worker needs at least ${need_kib} KiB (VmSize + 256 MiB mapping + 64 MiB headroom) - raise it (or set LimitAS=infinity) before running this case"
-                exit 1
-            fi
-        fi
-    fi
+    # The privsep run's own RLIMIT_AS check lives in the harness
+    # (privsep_start), which measures the harness's own VmSize and gives
+    # an actionable message; a failure surfaces as a non-zero harness exit
+    # with that message on stderr. Do not preflight it from the shell, where
+    # /proc/self/status would describe the wrong process.
     run_mode big-privsep HARNESS_BIG=1 HARNESS_PRIVSEP=1
     lim="$(sed -n 's/^WORKER_DATA_LIMIT_MB //p' "$OUT")"
     if [ -n "$lim" ] && [ "$lim" -lt 200 ]; then
