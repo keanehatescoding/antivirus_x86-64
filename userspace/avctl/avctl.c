@@ -2127,8 +2127,10 @@ static int do_hook(void)
 {
     char hook_buf[128] = "";
     char test_buf[128] = "";
+    char finish_buf[128] = "";
     bool hook_read = false;
     bool test_read = false;
+    bool finish_read = false;
     FILE *f;
     long long hits = -1;
     long missed = -1;
@@ -2141,6 +2143,17 @@ static int do_hook(void)
             while (n && (hook_buf[n - 1] == '\n' || hook_buf[n - 1] == '\r'))
                 hook_buf[--n] = '\0';
             hook_read = true;
+        }
+        fclose(f);
+    }
+    f = fopen(MOD_PARAM_DIR "/av_open_hook_finish", "r");
+    if (f) {
+        if (fgets(finish_buf, sizeof(finish_buf), f)) {
+            size_t n = strlen(finish_buf);
+
+            while (n && (finish_buf[n - 1] == '\n' || finish_buf[n - 1] == '\r'))
+                finish_buf[--n] = '\0';
+            finish_read = true;
         }
         fclose(f);
     }
@@ -2180,9 +2193,15 @@ static int do_hook(void)
     } else {
         printf("ACTIVE OPEN HOOK: %s\n", hook_buf);
         if (!strcmp(hook_buf, "vfs_open"))
-            printf("COVERAGE: PARTIAL - atomic opens completed by "
-                   "->atomic_open()/finish_open() skip vfs_open() and are "
-                   "NOT observed; see docs/evasion-findings.md\n");
+            if (finish_read && !strcmp(finish_buf, "yes"))
+                printf("COVERAGE: COMPLETE - vfs_open() handles regular "
+                       "path opens and the finish_open() kretprobe covers "
+                       "atomic opens (->atomic_open()/finish_open()) that "
+                       "skip vfs_open(); the two probes are disjoint\n");
+            else
+                printf("COVERAGE: PARTIAL - atomic opens completed by "
+                       "->atomic_open()/finish_open() skip vfs_open() and are "
+                       "NOT observed; see docs/evasion-findings.md\n");
         else if (!strcmp(hook_buf, "none"))
             printf("COVERAGE: NONE - write-intent heuristics are OFF\n");
         else if (test_read && !strcmp(test_buf, "inconclusive"))

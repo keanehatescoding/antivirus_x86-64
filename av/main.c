@@ -176,21 +176,25 @@ static struct kprobe kp_inode_unlink = {
 static struct kprobe kp_inode_rename = {
     .symbol_name = "security_inode_rename",
 };
-/* Write-intent open tracking (#105, #94). Exactly ONE kretprobe is active:
- * security_file_open() is preferred because it is called from
- * do_dentry_open() on BOTH the normal path (vfs_open() -> do_dentry_open())
- * and the atomic-open path (fs -> finish_open() -> do_dentry_open()). It
- * therefore preserves the coverage the old probe had, including NFSv4/FUSE
- * atomic opens that set FMODE_OPENED and skip vfs_open() entirely.
+/* Write-intent open tracking (#105, #94). security_file_open() is the
+ * preferred probe: it is called from do_dentry_open() on BOTH the normal
+ * path (vfs_open() -> do_dentry_open()) and the atomic-open path
+ * (fs -> finish_open() -> do_dentry_open()), so it preserves the
+ * coverage the old probe had, including NFSv4/FUSE atomic opens that
+ * set FMODE_OPENED and skip vfs_open() entirely.
  *
  * On Clang thin-LTO kernels security_file_open() is inlined into the LSM
  * static-call trampolines and the out-of-line symbol has no callers. The
  * load-time /dev/null self-test detects that and falls back to vfs_open(),
- * which still has live call sites there. Never register both: an open that
- * reaches both hooks would be counted twice toward the rapid-write
- * threshold. A kretprobe gives us the open's return value so failed opens
- * can be dropped. If neither probe can be used, write-intent tracking stays
- * off and avctl hook reports NONE - see av_register_open_probe(). */
+ * which still has live call sites there. On the fallback, atomic opens
+ * (->atomic_open() -> finish_open() -> do_dentry_open()) set FMODE_OPENED,
+ * so do_open() skips vfs_open() and they are invisible to it; register a
+ * finish_open() kretprobe alongside vfs_open() in that case. finish_open()
+ * is reached exactly when the filesystem finishes the open itself, so the
+ * two probes are disjoint by construction and need no dedup, and both feed
+ * the same av_fileopen_work path. If neither probe can be used,
+ * write-intent tracking stays off and avctl hook reports NONE - see
+ * av_register_open_probe(). */
 struct av_fileopen_work; /* defined with the deferred work item below */
 static struct kretprobe kr_file_open = {
     .kp.symbol_name = "security_file_open",
@@ -203,11 +207,28 @@ static struct kretprobe kr_file_open_vfs = {
     .kp.symbol_name = "vfs_open",
     .data_size = sizeof(struct av_fileopen_work *),
 };
-static struct kretprobe *kr_active; /* whichever is currently registered */
+/* Complement to the vfs_open() fallback: finish_open() is reached exactly
+ * when a filesystem finishes the open itself, which is precisely when
+ * do_open() skips vfs_open(). Registered alongside vfs_open() only when
+ * the fallback won at load (never with security_file_open()). Disjoint by
+ * construction from vfs_open() - an open reaching finish_open() sets
+ * FMODE_OPENED, so vfs_open() is never called for it - and needs no dedup.
+ * finish_open() is EXPORT_SYMBOL'd on v6.18+/v7.3; on kernels where it is
+ * not exported registration simply fails and we keep vfs_open() alone. */
+static struct kretprobe kr_file_open_finish = {
+    .kp.symbol_name = "finish_open",
+    .data_size = sizeof(struct av_fileopen_work *),
+};
+static struct kretprobe *kr_active; /* whichever probe won at load */
 /* Set when the security_file_open probe is registered: its arguments are
  * (file, cred) and file->f_path is already initialised, unlike vfs_open()
  * where the path is argument 0 and file->f_path is not yet set. */
 static bool av_open_hook_is_security;
+/* Set when the finish_open() complement above is registered alongside
+ * vfs_open(). Written once at load, before either probe can fire, so the
+ * entry handler reads it without locking. Mutually exclusive with
+ * av_open_hook_is_security. */
+static bool av_open_hook_is_finish_open;
 static struct kprobe kp_unlink = {
     .symbol_name = "__x64_sys_unlink",
 };
@@ -380,6 +401,20 @@ static const struct kernel_param_ops av_active_open_hook_ops = {
 module_param_cb(av_active_open_hook, &av_active_open_hook_ops, NULL, 0444);
 MODULE_PARM_DESC(av_active_open_hook,
                  "active write-intent open hook (read-only: security_file_open, vfs_open, or none)");
+/* Read-only: "yes" when the finish_open() kretprobe complements the
+ * vfs_open() fallback (registered at load), "no" otherwise. avctl hook
+ * uses it to report whether atomic opens are observed too. */
+static int av_open_hook_finish_get(char *buffer,
+                                   const struct kernel_param *kp) {
+  return sprintf(buffer, "%s\n",
+                 READ_ONCE(av_open_hook_is_finish_open) ? "yes" : "no");
+}
+static const struct kernel_param_ops av_open_hook_finish_ops = {
+    .get = av_open_hook_finish_get,
+};
+module_param_cb(av_open_hook_finish, &av_open_hook_finish_ops, NULL, 0444);
+MODULE_PARM_DESC(av_open_hook_finish,
+                 "finish_open() kretprobe complement to the vfs_open() fallback (read-only: yes/no)");
 
 /* Read-only observability for the active open kretprobe. nmissed
  * counts probe hits for which no return-probe instance was available: in
@@ -395,27 +430,56 @@ static bool av_open_nmissed_warned;
 /* A sysfs getter can run while av_exit() is tearing down, so read kr_active
  * once and use that snapshot for both the check and the dereference; a
  * compiler reload between the two could otherwise observe NULL. */
-static void av_open_nmissed_check(void) {
-  struct kretprobe *rp = READ_ONCE(kr_active);
-  int nmissed;
+/* Fill `rps` (caller's stack array, at least two entries) with every
+ * registered open probe so nmissed reporting covers the finish_open()
+ * complement as well as the probe that won at load. Returns the count. */
+static int av_open_probe_snapshot(struct kretprobe *rps[2]) {
+  int nr = 0;
 
-  if (av_open_nmissed_warned || !rp)
+  rps[nr++] = READ_ONCE(kr_active);
+  if (READ_ONCE(av_open_hook_is_finish_open))
+    rps[nr++] = &kr_file_open_finish;
+  return nr;
+}
+
+static void av_open_nmissed_check(void) {
+  struct kretprobe *rps[2];
+  int nr, i;
+
+  if (av_open_nmissed_warned)
     return;
-  nmissed = READ_ONCE(rp->nmissed);
-  if (nmissed > 0) {
-    av_open_nmissed_warned = true;
-    pr_warn("kernel-av: open probe missed %d invocation(s) since load - "
-            "write-intent coverage may be incomplete; check 'avctl hook' "
-            "and av_file_open_nmissed\n", nmissed);
+  nr = av_open_probe_snapshot(rps);
+  for (i = 0; i < nr; i++) {
+    struct kretprobe *rp = rps[i];
+    int nmissed;
+
+    if (!rp)
+      continue;
+    nmissed = READ_ONCE(rp->nmissed);
+    if (nmissed > 0) {
+      av_open_nmissed_warned = true;
+      pr_warn("kernel-av: open probe %s missed %d invocation(s) since load - "
+              "write-intent coverage may be incomplete; check 'avctl hook' "
+              "and av_file_open_nmissed\n",
+              rp->kp.symbol_name, nmissed);
+      return;
+    }
   }
 }
 static int av_file_open_nmissed_get(char *buffer,
                                     const struct kernel_param *kp) {
-  struct kretprobe *rp;
+  struct kretprobe *rps[2];
+  int nr, i, total = 0;
 
   av_open_nmissed_check();
-  rp = READ_ONCE(kr_active);
-  return sprintf(buffer, "%d\n", rp ? READ_ONCE(rp->nmissed) : 0);
+  nr = av_open_probe_snapshot(rps);
+  for (i = 0; i < nr; i++) {
+    struct kretprobe *rp = rps[i];
+
+    if (rp)
+      total += READ_ONCE(rp->nmissed);
+  }
+  return sprintf(buffer, "%d\n", total);
 }
 static const struct kernel_param_ops av_file_open_nmissed_ops = {
     .get = av_file_open_nmissed_get,
@@ -1897,10 +1961,19 @@ static int entry_file_open(struct kretprobe_instance *ri,
 
   obs->has_file = false;
   av_open_nmissed_check();
-  if (av_open_hook_is_security) {
+  if (av_open_hook_is_security || av_open_hook_is_finish_open) {
+    /* security_file_open(struct file *file) / finish_open(struct file *file,
+     * struct dentry *dentry, ...): argument 0 is the file and file->f_path
+     * is the path. For finish_open() the path is populated by the probed
+     * function's body before do_dentry_open(); on kernels where it is not
+     * yet populated at entry, the entry-time render below simply fails and
+     * the worker degrades gracefully (<unresolved> placeholder, fail-closed
+     * sensitive check). */
     file = (const struct file *)regs_get_kernel_argument(regs, 0);
     path = file ? &file->f_path : NULL;
   } else {
+    /* vfs_open(const struct path *path, struct file *file, ...): argument 0
+     * is the path; file->f_path is not yet initialised. */
     path = (const struct path *)regs_get_kernel_argument(regs, 0);
     file = (const struct file *)regs_get_kernel_argument(regs, 1);
   }
@@ -2015,7 +2088,13 @@ static int exit_file_open(struct kretprobe_instance *ri,
   if (!obs->has_file)
     return 0;
   obs->has_file = false; /* this handler is the only consumer */
-  if (regs_return_value(regs) != 0)
+  /* vfs_open()/security_file_open() return int (0 = success).
+   * finish_open() returns int on newer kernels (0 = success) but
+   * struct file * on older ones (a valid file pointer = success,
+   * ERR_PTR() = failure). IS_ERR_VALUE() classifies every variant:
+   * 0 and valid pointers are not error values; negative errnos and
+   * ERR_PTRs are - so one check covers all three probes. */
+  if (IS_ERR_VALUE(regs_return_value(regs)))
     return 0; /* a rejected write did no harm; never kill for it */
   if (!av_work_admit_nonexec())
     return 0;
@@ -2037,7 +2116,15 @@ static int exit_file_open(struct kretprobe_instance *ri,
   fw->sensitive_known = obs->sensitive_known;
   fw->pseudo = obs->pseudo;
   fw->noise = obs->noise;
-  fw->created = obs->created;
+  /* FMODE_CREATED is visible at entry for security_file_open()/vfs_open(),
+   * but for finish_open() it is set by the probed function's own body
+   * (or by the filesystem calling it) before do_dentry_open() runs, so
+   * capture it here at exit, once the probed function has finished. An
+   * atomically-created file must land in the creation window (#256's
+   * log-only split), not the in-place-modification kill counter. */
+  fw->created = av_open_hook_is_finish_open
+		    ? !!(obs->file->f_mode & FMODE_CREATED)
+		    : obs->created;
   fw->path_hash = obs->path_hash;
   INIT_WORK(&fw->work, av_fileopen_work_fn);
   queue_work(av_wq, &fw->work);
@@ -2164,6 +2251,10 @@ static void av_register_open_probe(void) {
   kr_file_open_vfs.data_size = sizeof(struct av_fileopen_obs);
   kr_file_open_vfs.entry_handler = entry_file_open;
   kr_file_open_vfs.handler = exit_file_open;
+  kr_file_open_finish.maxactive = maxactive;
+  kr_file_open_finish.data_size = sizeof(struct av_fileopen_obs);
+  kr_file_open_finish.entry_handler = entry_file_open;
+  kr_file_open_finish.handler = exit_file_open;
 
   /* At most one kretprobe is ever registered. security_file_open() covers
    * both normal and atomic opens, so prefer it; vfs_open() is only used
@@ -2213,7 +2304,33 @@ static void av_register_open_probe(void) {
         pr_warn("kernel-av: %s registered but self-test was inconclusive "
                 "(test target unavailable); coverage UNCONFIRMED - check "
                 "av_open_hook_hits under real write activity\n", sym);
-      if (!av_open_hook_is_security)
+      /* With the vfs_open() fallback, add a finish_open() kretprobe:
+       * do_open() calls vfs_open() only when FMODE_OPENED is not set, and
+       * ->atomic_open() -> finish_open() -> do_dentry_open() sets
+       * FMODE_OPENED, so atomic opens skip vfs_open() - finish_open() is
+       * reached exactly then. The two probes are disjoint by construction
+       * and need no dedup; both feed av_fileopen_work. Registration
+       * failure is non-fatal: vfs_open() alone still covers non-atomic
+       * opens, same as before this complement existed. */
+      if (!av_open_hook_is_security) {
+        /* Flag first: the entry handler keys its argument mapping on it,
+         * and a probe can fire the instant register_kretprobe() returns.
+         * Reset on failure so an unregistered probe never looks live. */
+        av_open_hook_is_finish_open = true;
+        int ret2 = register_kretprobe(&kr_file_open_finish);
+
+        if (ret2 < 0) {
+          av_open_hook_is_finish_open = false;
+          pr_warn("kernel-av: register_kretprobe(finish_open) failed: %d; "
+                  "atomic opens that skip vfs_open() remain unobserved\n",
+                  ret2);
+        } else {
+          pr_info("kernel-av: finish_open kretprobe registered alongside "
+                  "vfs_open(): atomic opens completing via "
+                  "->atomic_open()/finish_open() are observed too\n");
+        }
+      }
+      if (!av_open_hook_is_security && !av_open_hook_is_finish_open)
         pr_warn("kernel-av: vfs_open fallback active: atomic opens that "
                 "set FMODE_OPENED via ->atomic_open()/finish_open() skip "
                 "vfs_open() and are NOT observed; see "
@@ -2251,6 +2368,10 @@ static void av_unregister_open_probe(void) {
 
     if (rp)
       unregister_kretprobe(rp);
+  }
+  if (READ_ONCE(av_open_hook_is_finish_open)) {
+    unregister_kretprobe(&kr_file_open_finish);
+    av_open_hook_is_finish_open = false;
   }
   WRITE_ONCE(kr_active, NULL);
   WRITE_ONCE(av_open_probe_test_result, "none");
