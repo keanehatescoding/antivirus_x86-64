@@ -74,6 +74,7 @@
 #include <linux/kdev_t.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
+#include <linux/magic.h>
 #include <linux/module.h>
 #include <linux/mount.h>
 #include <linux/mutex.h>
@@ -1842,8 +1843,10 @@ static int handler_pre_inode_rename(struct kprobe *p, struct pt_regs *regs) {
  * a container toward the rapid-write threshold).
  *
  * entry_file_open() freezes f_flags (O_CREAT/O_EXCL/O_TRUNC), FMODE_CREATED
- * and the entry-rendered path verdicts into the work item, so behavior.c
- * can apply the created-vs-existing split from #256. A successful open can
+ * (as seen at entry) and the entry-rendered path verdicts; the exit handler
+ * widens `created` with FMODE_CREATED at probed-fn exit and, for finish_open(),
+ * a late-set atomic-open creation (see av_finish_open_creates_late()), so
+ * behavior.c can apply the created-vs-existing split from #256. A successful open can
  * still be denied later by security_file_post_open(), so the exit handler's
  * zero return is not a final guarantee - the same residual false-positive
  * risk the old hook had. */
@@ -1883,8 +1886,9 @@ struct av_fileopen_work {
   bool sensitive_known;
   bool pseudo;
   bool noise;
-  /* FMODE_CREATED at entry, consumed by the #256 created-vs-existing
-   * split in behavior.c. */
+  /* Created-vs-existing input for the #256 split in behavior.c:
+   * obs->created at entry || FMODE_CREATED at probed-fn exit ||
+   * late-set atomic-open creation (see av_finish_open_creates_late()). */
   bool created;
   u32 path_hash; /* rapid-write sliding-window key from the entry path */
   struct path path; /* pinned with path_get() in the entry handler, released
@@ -2091,6 +2095,28 @@ static int entry_file_open(struct kretprobe_instance *ri,
   return 0;
 }
 
+/* Filesystems whose ->atomic_open() sets FMODE_CREATED only AFTER
+ * finish_open() returns (v9fs dotl + legacy, vboxsf as of Linux 6.17), so
+ * the flag is not yet visible in our finish_open() exit handler. All of
+ * them reach finish_open() solely on the create path ("Only creates":
+ * O_CREAT set and the dentry negative; otherwise finish_no_open()), hence
+ * a successful finish_open() with O_CREAT there IS a creation. Other
+ * atomic_open users (NFS, ceph, gfs2, cifs, fuse) set FMODE_CREATED
+ * before finish_open() and can reach it for existing files, so they must
+ * keep relying on the flag. */
+#ifndef VBOXSF_SUPER_MAGIC
+#define VBOXSF_SUPER_MAGIC 0x786f4256
+#endif
+static bool av_finish_open_creates_late(const struct file *file, int flags) {
+  const struct dentry *d = file->f_path.dentry;
+  unsigned long magic;
+
+  if (!(flags & O_CREAT) || !d || !d->d_sb)
+    return false;
+  magic = d->d_sb->s_magic;
+  return magic == V9FS_MAGIC || magic == VBOXSF_SUPER_MAGIC;
+}
+
 /* Exit half: only an open vfs_open() reported as successful becomes a
  * behavioral event; counting a rejected attempt would risk killing a
  * process for a write the kernel never permitted. Admission and the fw
@@ -2148,10 +2174,17 @@ static int exit_file_open(struct kretprobe_instance *ri,
    * (or by the filesystem calling it) before do_dentry_open() runs, so
    * capture it here at exit, once the probed function has finished. An
    * atomically-created file must land in the creation window (#256's
-   * log-only split), not the in-place-modification kill counter. */
-  fw->created = (get_kretprobe(ri) == &kr_file_open_finish)
-		    ? !!(obs->file->f_mode & FMODE_CREATED)
-		    : obs->created;
+   * log-only split), not the in-place-modification kill counter. Some
+   * filesystems set the flag only after finish_open() returns, so the
+   * flag alone would misclassify their creations as existing-file writes
+   * (a new kill path): see av_finish_open_creates_late(). Preserve
+   * entry-time classification too (e.g. NFS). */
+  if (get_kretprobe(ri) == &kr_file_open_finish)
+    fw->created = obs->created ||
+                  !!(obs->file->f_mode & FMODE_CREATED) ||
+                  av_finish_open_creates_late(obs->file, obs->flags);
+  else
+    fw->created = obs->created;
   fw->path_hash = obs->path_hash;
   INIT_WORK(&fw->work, av_fileopen_work_fn);
   queue_work(av_wq, &fw->work);

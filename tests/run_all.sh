@@ -130,6 +130,13 @@ echo "### test_bulk_write.sh (creation vs in-place write, #256) ###"
 "$REPO_ROOT/tests/test_bulk_write.sh" || FAIL=1
 
 echo
+echo "### test_atomic_open_create.sh (atomic-open creation classification, #270/#275) ###"
+# SKIPs unless AV_9P_DIR / AV_NFS_DIR point at a writable dir on a real
+# 9p/NFS mount; verifies FMODE_CREATED-set-late atomic creations are not
+# counted as in-place (no kill) while O_CREAT/O_TRUNC overwrites still are.
+"$REPO_ROOT/tests/test_atomic_open_create.sh" || FAIL=1
+
+echo
 echo "### test_sigtable.sh (avctl/proc protocol) ###"
 # test_detection.sh unloads the module as part of its own cleanup, so
 # reload it here for the sigtable protocol tests.
