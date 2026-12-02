@@ -71,23 +71,44 @@ cat > "$WORK/writer.c" <<'CEOF'
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 /* mode 0: O_CREAT|O_TRUNC existing fN in place (O_CREAT on an existing
  * file must NOT be classed as a creation); mode 1: create nN;
  * mode 2: plain O_WRONLY|O_TRUNC existing fN (no O_CREAT at all).
- * 120 opens at 10 ms spacing: well past the 50-in-2s rapid-write limit. */
+ * 120 opens at 10 ms spacing: well past the 50-in-2s rapid-write limit
+ * -- but only if the mount keeps up. The 10 ms usleep is a floor, not a
+ * bound: each iteration also waits for open()/write()/close(), so a slow
+ * mount can fall below the threshold. Report how many opens actually
+ * completed within the first 2 s (OPENS_2S=) so the caller can SKIP the
+ * classification assertions instead of blaming the module when the
+ * workload never reached 50-in-2s. */
+static long long now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 int main(int argc, char **argv) {
   int i, mode = (argc > 2) ? atoi(argv[2]) : 0, create = (mode == 1);
+  long long start;
+  int opens_2s = 0;
   if (argc < 2) return 2;
+  start = now_ms();
   for (i = 0; i < 120; i++) {
     char p[4096];
     int fd;
     snprintf(p, sizeof(p), "%s/%s%d", argv[1], create ? "n" : "f", i);
     fd = open(p, mode == 2 ? (O_WRONLY | O_TRUNC)
                            : (O_WRONLY | O_CREAT | O_TRUNC), 0644);
-    if (fd >= 0) { (void)!write(fd, "x", 1); close(fd); }
+    if (fd >= 0) {
+      (void)!write(fd, "x", 1);
+      close(fd);
+      if (now_ms() - start <= 2000)
+        opens_2s++;
+    }
     usleep(10000);
   }
+  printf("OPENS_2S=%d\n", opens_2s);
   return 0;
 }
 CEOF
@@ -109,10 +130,15 @@ for c in "${CASES[@]}"; do
     # finish_open(), which only NFSv4 provides. NFSv3 creates go through
     # vfs_create + a separate open (no finish_open kretprobe), so require
     # vers=4* on the mount; SKIP this case otherwise rather than testing a
-    # different path. fstype alone says 'nfs', so check /proc/mounts.
+    # different path. fstype alone says 'nfs', so read the mount options.
+    # Use findmnt --target (the containing mount), not an exact /proc/mounts
+    # match: for AV_NFS_DIR=/mnt/nfs/work the mount is /mnt/nfs, and an
+    # exact match would leave nfs_vers empty and silently skip a valid
+    # NFSv4 case. --target also handles a directory that is itself a
+    # mountpoint.
     if [ "$name" = "nfs" ]; then
-        nfs_vers="$(awk -v d="$dir" '$2==d{print $4; exit}' /proc/mounts 2>/dev/null \
-            | tr ',' '\n' | sed -n 's/^vers=//p' | head -1)"
+        nfs_opts="$(findmnt -n -o OPTIONS --target "$dir" 2>/dev/null || true)"
+        nfs_vers="$(tr ',' '\n' <<<"$nfs_opts" | sed -n 's/^vers=//p' | head -1)"
         case "${nfs_vers:-}" in
             4|4.*)
                 ;;
@@ -162,14 +188,25 @@ for c in "${DIRS[@]}"; do
     section "$name: ~120 atomic creations in ~1.2s are created, not killed"
     dmesg -c >/dev/null
     before="$(cat "$HITS" 2>/dev/null || echo 0)"
-    "$WORK/writer" "$sub/create" 1 >/dev/null 2>&1
+    out="$("$WORK/writer" "$sub/create" 1 2>/dev/null)"
     rc=$?
+    # The writer reports how many opens actually completed within 2 s; the
+    # 10 ms usleep is only a floor, so a high-latency mount can fall below
+    # the 50-in-2s rapid-write threshold. In that case the classification
+    # assertions below cannot hold for a correct module, so SKIP them
+    # explicitly rather than reporting a false failure.
+    opens_2s="$(sed -n 's/^OPENS_2S=//p' <<<"$out")"
+    opens_2s="${opens_2s:-0}"
     after="$(cat "$HITS" 2>/dev/null || echo 0)"
     log="$(dmesg)"
     if [ "$after" -gt "$before" ]; then
         pass "open hook saw the opens ($before -> $after)"
     else
         fail "open hook recorded no hits; cannot assert anything"
+    fi
+    if [ "$opens_2s" -lt 50 ]; then
+        echo "  SKIP: $name: writer completed only ${opens_2s} opens in 2s (<50 needed for the rapid-write threshold); mount too slow to exercise classification on $sub"
+        continue
     fi
     if [ "$rc" -eq 0 ]; then
         pass "creating writer survived"

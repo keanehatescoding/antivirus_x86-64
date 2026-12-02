@@ -240,19 +240,35 @@ finishes the open itself, so the two probes are disjoint by construction
 and need no dedup, and both feed the same `av_fileopen_work` path.
 `finish_open()` sets `file->__f_path.dentry` before `do_dentry_open()`,
 so the path is available. `FMODE_CREATED` is **not** reliably visible
-when the `finish_open()` kretprobe returns: NFS, ceph, gfs2 and cifs set
+when the `finish_open()` kretprobe returns: NFS, ceph and gfs2 set
 it before calling `finish_open()` (so `tar` onto an NFS mount is
 classified as creation), but 9p (dotl and legacy) and vboxsf set it only
 after `finish_open()` returns (verified in the v6.17 sources), and the
 work item copies the bit by value, so a later update cannot correct it.
-Those filesystems reach `finish_open()` solely on their create path
-(`O_CREAT` and a negative dentry; otherwise `finish_no_open()`), so the
+cifs is a special case: since v6.17 `cifs_atomic_open()` sets
+`FMODE_CREATED` only for `O_CREAT|O_EXCL`, so a nonexclusive
+`O_CREAT|O_TRUNC` create reaches `finish_open()` without the bit, yet
+cifs also reaches `finish_open()` for an existing file. O_CREAT alone
+cannot tell those apart, so for cifs the exit handler also requires the
+dentry to have been negative at entry (not found by lookup).
+The 9p and vboxsf filesystems reach `finish_open()` solely on their create
+path (`O_CREAT` and a negative dentry; otherwise `finish_no_open()`), so the
 exit handler treats a successful `finish_open()` with `O_CREAT` on a
 9p/vboxsf superblock as a creation (`av_finish_open_creates_late()`).
 Without this, a bulk extraction into such a mount would feed the
 existing-file rapid-write counter and could be SIGKILLed. The superblock
 list is explicit: a new filesystem with the same late-set ordering must be
 added to it.
+
+A negative dentry does **not** guarantee that this open creates the file:
+another client can create it after the lookup, and QEMU's 9p dotl server
+will then open that now-existing file without `O_EXCL`. The same lookup
+race applies to the cifs entry-negative check. In that case the heuristic
+misclassifies an existing-file write as a creation, so it does not enter
+the rapid-write kill counter (a log-only `bulk-create` instead of a
+SIGKILL). This is a deliberate, narrow detection gap taken to avoid the
+worse failure of SIGKILLing a legitimate creation burst; it is not the
+case that every such `O_CREAT` open creates a file.
 
 If `finish_open()` cannot be registered on a given kernel (not exported,
 or `register_kretprobe()` fails), the limit stands: atomic opens are NOT

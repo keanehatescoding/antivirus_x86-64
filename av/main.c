@@ -1868,6 +1868,11 @@ struct av_fileopen_obs {
   bool pseudo;
   bool noise;
   bool created; /* FMODE_CREATED at entry; consumed by #263's split */
+  /* finish_open() only: the dentry argument was negative at entry (not
+   * found by lookup). Distinguishes a create attempt from opening an
+   * existing file for filesystems that reach finish_open() for both and
+   * do not set FMODE_CREATED for nonexclusive creates (cifs on 6.17+). */
+  bool entry_negative;
   u32 path_hash;
   bool has_file;
 };
@@ -1974,6 +1979,7 @@ static int entry_file_open(struct kretprobe_instance *ri,
   struct path finish_path; /* finish_open(): local path from mnt + arg 1 */
 
   obs->has_file = false;
+  obs->entry_negative = false;
   av_open_nmissed_check();
   /* Key the argument layout on the probe that actually fired
    * (get_kretprobe(ri)), not on a load-time flag: security_file_open(),
@@ -1985,6 +1991,10 @@ static int entry_file_open(struct kretprobe_instance *ri,
     file = (const struct file *)regs_get_kernel_argument(regs, 0);
     finish_path.mnt = file ? file->f_path.mnt : NULL;
     finish_path.dentry = (struct dentry *)regs_get_kernel_argument(regs, 1);
+    /* Negative dentry at entry = the file was not found by lookup, i.e.
+     * this open is a create attempt (see av_finish_open_creates_late()). */
+    obs->entry_negative =
+        finish_path.dentry && d_is_negative(finish_path.dentry);
     path = &finish_path;
   } else if (get_kretprobe(ri) == &kr_file_open) {
     /* security_file_open(struct file *file, struct cred *cred):
@@ -2100,21 +2110,52 @@ static int entry_file_open(struct kretprobe_instance *ri,
  * the flag is not yet visible in our finish_open() exit handler. All of
  * them reach finish_open() solely on the create path ("Only creates":
  * O_CREAT set and the dentry negative; otherwise finish_no_open()), hence
- * a successful finish_open() with O_CREAT there IS a creation. Other
- * atomic_open users (NFS, ceph, gfs2, cifs, fuse) set FMODE_CREATED
- * before finish_open() and can reach it for existing files, so they must
- * keep relying on the flag. */
+ * a successful finish_open() with O_CREAT there IS a creation.
+ *
+ * cifs is different: since Linux 6.17 cifs_atomic_open() sets FMODE_CREATED
+ * only for O_CREAT|O_EXCL, so a nonexclusive O_CREAT create reaches
+ * finish_open() without the flag, yet cifs also reaches finish_open() for
+ * an EXISTING file (O_CREAT on a file another client already created). O_CREAT
+ * alone therefore cannot tell the two apart; the dentry is negative at entry
+ * only when lookup did not find the file, i.e. a create attempt. Rely on that
+ * for cifs. Other atomic_open users (NFS, ceph, gfs2, fuse) set FMODE_CREATED
+ * before finish_open() and can reach it for existing files, so they keep
+ * relying on the flag. */
 #ifndef VBOXSF_SUPER_MAGIC
 #define VBOXSF_SUPER_MAGIC 0x786f4256
 #endif
-static bool av_finish_open_creates_late(const struct file *file, int flags) {
+#ifndef CIFS_SUPER_MAGIC
+#define CIFS_SUPER_MAGIC 0xFF534D42
+#endif
+static bool av_finish_open_creates_late(const struct file *file, int flags,
+                                        bool entry_negative) {
   const struct dentry *d = file->f_path.dentry;
   unsigned long magic;
 
   if (!(flags & O_CREAT) || !d || !d->d_sb)
     return false;
   magic = d->d_sb->s_magic;
-  return magic == V9FS_MAGIC || magic == VBOXSF_SUPER_MAGIC;
+  if (magic == V9FS_MAGIC || magic == VBOXSF_SUPER_MAGIC)
+    return true; /* reach finish_open() only on the create path */
+  /* cifs reaches finish_open() for existing files too and (6.17+) leaves
+   * FMODE_CREATED clear for nonexclusive creates, so require the dentry to
+   * have been negative at entry. This shares the lookup race documented for
+   * 9p in docs/evasion-findings.md: another client may create the file
+   * between lookup and finish_open(), misclassifying that write as creation
+   * (log-only) rather than an in-place modification. */
+  if (magic == CIFS_SUPER_MAGIC)
+    return entry_negative;
+  return false;
+}
+
+/* finish_open() returns int on v6.17+ (0 = success) but struct file * on
+ * older kernels (a valid pointer = success, ERR_PTR() = failure). Decode
+ * its result by that DECLARED return type, fixed at compile time from the
+ * probed kernel's own prototype - never by inspecting the value, which
+ * cannot tell a zero-extended int errno from a real pointer. */
+static inline bool av_finish_open_returns_int(void) {
+  return __builtin_types_compatible_p(
+      __typeof__(finish_open(0, 0, 0)), int);
 }
 
 /* Exit half: only an open vfs_open() reported as successful becomes a
@@ -2138,15 +2179,15 @@ static int exit_file_open(struct kretprobe_instance *ri,
    * upper 32 bits undefined, so a negative errno such as -EACCES arrives
    * zero-extended (0x00000000FFFFFFF3), which IS_ERR_VALUE() does not
    * recognise as an error - sign-truncate to int for those probes.
-   * finish_open() returns int on newer kernels (0 = success) but
-   * struct file * on older ones (a valid file pointer = success,
-   * ERR_PTR() = failure): a valid kernel pointer never has its top 32
-   * bits clear while a zero-extended int does, so combine both
-   * conventions for that probe. */
-  if (get_kretprobe(ri) == &kr_file_open_finish)
-    failed = IS_ERR_VALUE(ret) || ((ret >> 32) == 0 && (int)ret != 0);
-  else
+   * finish_open() is decoded by its declared return type (see
+   * av_finish_open_returns_int()): an int return is an error when any of
+   * the low 32 bits is set, a struct file * return when IS_ERR_VALUE(). */
+  if (get_kretprobe(ri) == &kr_file_open_finish) {
+    failed = av_finish_open_returns_int() ? (int)ret != 0
+                                          : IS_ERR_VALUE(ret);
+  } else {
     failed = (int)ret != 0;
+  }
   if (failed)
     return 0; /* a rejected write did no harm; never kill for it */
   if (!av_work_admit_nonexec())
@@ -2182,7 +2223,8 @@ static int exit_file_open(struct kretprobe_instance *ri,
   if (get_kretprobe(ri) == &kr_file_open_finish)
     fw->created = obs->created ||
                   !!(obs->file->f_mode & FMODE_CREATED) ||
-                  av_finish_open_creates_late(obs->file, obs->flags);
+                  av_finish_open_creates_late(obs->file, obs->flags,
+                                              obs->entry_negative);
   else
     fw->created = obs->created;
   fw->path_hash = obs->path_hash;
