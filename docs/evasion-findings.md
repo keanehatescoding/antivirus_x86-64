@@ -231,21 +231,62 @@ uncached NFSv4 `O_WRONLY|O_TRUNC` open on v6.17 is the documented case,
 and FUSE can behave the same way. The preferred `security_file_open()`
 probe sees both paths. On thin-LTO hosts, where that probe is dead, this
 is a fallback-only limit: the old probe had no coverage there either, so
-no capability is lost. A follow-up issue tracks a complementary
-`finish_open()` kprobe: `finish_open()` is exported and is reached
-exactly when the filesystem finishes the open itself, so the two probes
-are disjoint by construction and need no dedup. On the atomic-open path
-`FMODE_CREATED` is set by the VFS/`->atomic_open()` before
-`security_file_open()`, so `tar` onto an NFS mount is still classified as
-creation once #263 consumes that bit. The split was verified on the
-fallback as well: running the full `tests/test_bulk_write.sh` with
-`AV_INSMOD_ARGS="av_open_hook=2"` on Ubuntu 7.0, Fedora 6.17 and the
-Clang thin-LTO 7.3.6 host (where the fallback is the auto-selected
-production path), with `av_active_open_hook=vfs_open`, passed 16/16 on
-all three — tar extraction survived, in-place overwrites were still
-killed, and bulk-create was logged. The host run used `pkexec` because
-the local sudoers file does not allow that script directly; the
-production module and `avd.service` were restored afterwards.
+no capability is lost.
+
+The limit is closed by #270: when `av_active_open_hook == vfs_open`, the
+module now also registers a `finish_open()` kretprobe.
+`finish_open()` is exported and is reached exactly when the filesystem
+finishes the open itself, so the two probes are disjoint by construction
+and need no dedup, and both feed the same `av_fileopen_work` path.
+`finish_open()` sets `file->__f_path.dentry` before `do_dentry_open()`,
+so the path is available. `FMODE_CREATED` is **not** reliably visible
+when the `finish_open()` kretprobe returns: NFS, ceph and gfs2 set
+it before calling `finish_open()` (so `tar` onto an NFS mount is
+classified as creation), but 9p (dotl and legacy) and vboxsf set it only
+after `finish_open()` returns (verified in the v6.17 sources), and the
+work item copies the bit by value, so a later update cannot correct it.
+cifs is a special case: since v6.17 `cifs_atomic_open()` sets
+`FMODE_CREATED` only for `O_CREAT|O_EXCL`, so a nonexclusive
+`O_CREAT|O_TRUNC` create reaches `finish_open()` without the bit, yet
+cifs also reaches `finish_open()` for an existing file. O_CREAT alone
+cannot tell those apart, so for cifs the exit handler also requires the
+dentry to have been negative at entry (not found by lookup).
+The 9p and vboxsf filesystems reach `finish_open()` solely on their create
+path (`O_CREAT` and a negative dentry; otherwise `finish_no_open()`), so the
+exit handler treats a successful `finish_open()` with `O_CREAT` on a
+9p/vboxsf superblock as a creation (`av_finish_open_creates_late()`).
+Without this, a bulk extraction into such a mount would feed the
+existing-file rapid-write counter and could be SIGKILLed. The superblock
+list is explicit: a new filesystem with the same late-set ordering must be
+added to it.
+
+A negative dentry does **not** guarantee that this open creates the file:
+another client can create it after the lookup, and QEMU's 9p dotl server
+will then open that now-existing file without `O_EXCL`. The same lookup
+race applies to the cifs entry-negative check. In that case the heuristic
+misclassifies an existing-file write as a creation, so it does not enter
+the rapid-write kill counter (a log-only `bulk-create` instead of a
+SIGKILL). This is a deliberate, narrow detection gap taken to avoid the
+worse failure of SIGKILLing a legitimate creation burst; it is not the
+case that every such `O_CREAT` open creates a file.
+
+If `finish_open()` cannot be registered on a given kernel (not exported,
+or `register_kretprobe()` fails), the limit stands: atomic opens are NOT
+observed, `av_active_open_hook=vfs_open` with `av_open_hook_finish=no`,
+and `avctl hook` reports PARTIAL coverage for the fallback. The
+complement's registration is logged at load (and is visible via
+`/sys/module/av/parameters/av_open_hook_finish`).
+
+The split was verified on the fallback as well: running the full
+`tests/test_bulk_write.sh` with `AV_INSMOD_ARGS="av_open_hook=2"` on
+Ubuntu 7.0, Fedora 6.17 and the Clang thin-LTO 7.3.6 host (where the
+fallback is the auto-selected production path), with
+`av_active_open_hook=vfs_open` (and `av_open_hook_finish=yes` there),
+passed 16/16 on all three — tar extraction survived, in-place
+overwrites were still killed, and bulk-create was logged. The host run
+used `pkexec` because the local sudoers file does not allow that script
+directly; the production module and `avd.service` were restored
+afterwards.
 
 **FIFO opens are excluded before admission.** A FIFO opened for writing
 with no reader blocks in `fifo_open()` until one appears. From the
