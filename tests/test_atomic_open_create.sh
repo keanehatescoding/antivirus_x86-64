@@ -190,11 +190,18 @@ for c in "${DIRS[@]}"; do
     before="$(cat "$HITS" 2>/dev/null || echo 0)"
     out="$("$WORK/writer" "$sub/create" 1 2>/dev/null)"
     rc=$?
+    if [ "$rc" -eq 0 ]; then
+        pass "creating writer survived"
+    else
+        fail "creating writer exited $rc (137 = SIGKILL: creations counted as in-place)"
+    fi
     # The writer reports how many opens actually completed within 2 s; the
     # 10 ms usleep is only a floor, so a high-latency mount can fall below
     # the 50-in-2s rapid-write threshold. In that case the classification
     # assertions below cannot hold for a correct module, so SKIP them
-    # explicitly rather than reporting a false failure.
+    # explicitly rather than reporting a false failure. Only skip a writer
+    # that completed: a killed writer prints no OPENS_2S, and the zero
+    # substituted below must not hide its failure.
     opens_2s="$(sed -n 's/^OPENS_2S=//p' <<<"$out")"
     opens_2s="${opens_2s:-0}"
     after="$(cat "$HITS" 2>/dev/null || echo 0)"
@@ -204,14 +211,9 @@ for c in "${DIRS[@]}"; do
     else
         fail "open hook recorded no hits; cannot assert anything"
     fi
-    if [ "$opens_2s" -lt 50 ]; then
+    if [ "$rc" -eq 0 ] && [ "$opens_2s" -lt 50 ]; then
         echo "  SKIP: $name: writer completed only ${opens_2s} opens in 2s (<50 needed for the rapid-write threshold); mount too slow to exercise classification on $sub"
         continue
-    fi
-    if [ "$rc" -eq 0 ]; then
-        pass "creating writer survived"
-    else
-        fail "creating writer exited $rc (137 = SIGKILL: creations counted as in-place)"
     fi
     if grep -q 'reason="rapid file modification' <<<"$log"; then
         fail "creations hit the in-place rapid-write counter"
