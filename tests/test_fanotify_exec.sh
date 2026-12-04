@@ -12,7 +12,8 @@
 #   - enforcement comes up, STATUS reports fanotify_active
 #   - a filesystem mounted after startup gets marked (mountinfo POLLPRI)
 #   - a clean exec runs; repeat execs are answered from the verdict
-#     cache (fan_cache_hits moves)
+#     cache (fan_cache_hits moves, fan_cache_misses stays put), while
+#     freshly written binaries raise fan_cache_misses (#260)
 #   - EICAR (kernel-seeded sha256 signature, snapshotted by avd) and a
 #     YARA-matching script are refused with EPERM before they run
 #   - a sha256 signature added via avctl after a binary was cached
@@ -486,12 +487,19 @@ else
     fail "clean binary: $R"
 fi
 HITS0="$(status_field 14)"
+MISSES0="$(status_field 20)"
 for _ in 1 2 3 4 5; do "$CLEAN"; done
 HITS1="$(status_field 14)"
+MISSES1="$(status_field 20)"
 if [ -n "$HITS0" ] && [ -n "$HITS1" ] && [ "$HITS1" -ge $((HITS0 + 5)) ]; then
     pass "repeat execs answered from the cache (fan_cache_hits $HITS0 -> $HITS1)"
 else
     fail "fan_cache_hits did not move by 5: '$HITS0' -> '$HITS1'"
+fi
+if [ -n "$MISSES0" ] && [ -n "$MISSES1" ] && [ "$MISSES1" -eq "$MISSES0" ]; then
+    pass "cache hits do not raise fan_cache_misses ($MISSES0)"
+else
+    fail "fan_cache_misses moved on cached execs: '$MISSES0' -> '$MISSES1'"
 fi
 # A binary whose ctime is under FAN_CACHE_SETTLE_SECS old is never
 # cached, so every exec of it is a miss (fan_events - fan_cache_hits).
@@ -500,13 +508,21 @@ fi
 FRESH="$FIX/fresh_true"
 fresh_true "$FRESH"
 EV0="$(status_field 13)"; HITS0="$(status_field 14)"
+MISSES0="$(status_field 20)"
 for _ in $(seq 1 20); do "$FRESH"; done
 EV1="$(status_field 13)"; HITS1="$(status_field 14)"
+MISSES1="$(status_field 20)"
 if [ -n "$EV0" ] && [ -n "$HITS1" ] &&
    [ $(( (EV1 - HITS1) - (EV0 - HITS0) )) -ge 20 ]; then
     pass "freshly written binary rescanned on every exec ($(( (EV1 - HITS1) - (EV0 - HITS0) )) misses for 20 execs)"
 else
     fail "freshly written binary answered from the cache: misses $((EV0 - HITS0)) -> $((EV1 - HITS1)) for 20 execs"
+fi
+if [ -n "$MISSES0" ] && [ -n "$MISSES1" ] &&
+   [ "$((MISSES1 - MISSES0))" -ge 20 ]; then
+    pass "STATUS fan_cache_misses counts the rescans ($MISSES0 -> $MISSES1)"
+else
+    fail "STATUS fan_cache_misses = '$MISSES0' -> '$MISSES1', expected +20 for fresh execs"
 fi
 
 section "malicious execs refused before they run"

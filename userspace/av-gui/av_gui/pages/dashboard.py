@@ -77,6 +77,7 @@ class Page:
                     "pre-exec enforcement",
                     f"on - {st['fan_events']} execs, "
                     f"{st['fan_cache_hits']} cached, "
+                    f"{st.get('fan_cache_misses', '-')} missed, "
                     f"{st['fan_denied']} denied, "
                     f"{st['fan_fallbacks']} fallbacks",
                 )
