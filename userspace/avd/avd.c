@@ -2154,6 +2154,7 @@ static int avd_fan_timeout_ms;
 /* Counters for STATUS, under metrics_lock like the scan metrics. */
 static uint64_t fan_events_total;
 static uint64_t fan_cache_hits;
+static uint64_t fan_cache_misses; /* pre-exec lookups that needed a scan */
 static uint64_t fan_denied;
 static uint64_t fan_fallbacks; /* answered by policy, not by a verdict */
 
@@ -3741,6 +3742,12 @@ static void fan_handle_event(const struct fanotify_event_metadata *m) {
     close(m->fd);
     return;
   }
+  /* A verdict has to be computed for this exec. Count the lookup miss
+   * here (where the pre-exec cache is consulted) rather than in
+   * fan_cache_lookup(), which is also used by the post-exec netlink
+   * fallback path. Own-pid and non-regular execs allow without a
+   * lookup and are therefore neither hits nor misses. */
+  fan_count(&fan_cache_misses);
 
   p = calloc(1, sizeof(*p));
   task = p ? calloc(1, sizeof(*task)) : NULL;
@@ -4609,7 +4616,7 @@ static void cmd_status(int fd) {
    * parsers (notably tests/test_avd_socket.sh's $5 queueing poll). */
   uint64_t total, malicious, time_total, time_max, last_ms, avg_ms;
   uint64_t pending_total, pending_max, pending_avg_ms, pending_count_snap;
-  uint64_t f_events, f_hits, f_denied, f_fallbacks;
+  uint64_t f_events, f_hits, f_misses, f_denied, f_fallbacks;
 
   pthread_mutex_lock(&queue_lock);
   qlen = queue_len + scan_in_flight;
@@ -4626,6 +4633,7 @@ static void cmd_status(int fd) {
   pending_count_snap = pending_count;
   f_events = fan_events_total;
   f_hits = fan_cache_hits;
+  f_misses = fan_cache_misses;
   f_denied = fan_denied;
   f_fallbacks = fan_fallbacks;
   pthread_mutex_unlock(&metrics_lock);
@@ -4636,10 +4644,12 @@ static void cmd_status(int fd) {
   write_all(fd, "COUNT 1\n", 8);
   /* fanotify fields (#176) appended after last_scan_ms for the same
    * byte-stability reason as the scan metrics above. Pending latency
-   * metrics (issue #105) appended after fan_fallbacks for the same reason. */
+   * metrics (issue #105) appended after fan_fallbacks for the same reason,
+   * and the cache miss counter (#260) after pending_avg_ms. Existing
+   * field positions never move - new counters always go on the end. */
   snprintf(row, sizeof(row),
            "%ld\t%d\t%zu\t%zu\t%zu\t%d\t%llu\t%llu\t%llu\t%llu\t%llu"
-           "\t%d\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\n",
+           "\t%d\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\n",
            (long)(time(NULL) - start_time), compiled_rules ? 1 : 0,
            fuzzy_corpus_count, tlsh_corpus_count, qlen, avd_scan_threads,
            (unsigned long long)total, (unsigned long long)malicious,
@@ -4648,7 +4658,8 @@ static void cmd_status(int fd) {
            (unsigned long long)f_events, (unsigned long long)f_hits,
            (unsigned long long)f_denied, (unsigned long long)f_fallbacks,
            (unsigned long long)pending_total, (unsigned long long)pending_max,
-           (unsigned long long)pending_avg_ms);
+           (unsigned long long)pending_avg_ms,
+            (unsigned long long)f_misses);
   write_all(fd, row, strlen(row));
   write_all(fd, "END\n", 4);
 }

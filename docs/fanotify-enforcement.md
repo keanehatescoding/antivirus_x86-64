@@ -116,10 +116,13 @@ cause.
 
 ## Observability
 
-`STATUS` on the control socket (see `avd-socket-protocol.md`) has five
+`STATUS` on the control socket (see `avd-socket-protocol.md`) has six
 extra fields: `fanotify_active`, `fan_events`, `fan_cache_hits`,
-`fan_denied` and `fan_fallbacks`. `fan_fallbacks` counts the execs
-answered by policy rather than by a verdict. The GUI dashboard shows
+`fan_denied`, `fan_fallbacks` and `fan_cache_misses`. `fan_cache_hits`
+counts execs answered from the verdict cache and `fan_cache_misses`
+counts pre-exec lookups that needed a scan; both are monotonic since
+daemon start, so their ratio gives the cache hit rate. `fan_fallbacks`
+counts the execs answered by policy rather than by a verdict. The GUI dashboard shows
 them in its "pre-exec enforcement" row. Denials are logged as
 `avd: BLOCKED exec of "<path>" (pid N): <rule>`.
 
