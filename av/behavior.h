@@ -5,7 +5,8 @@
  * path - see main.c's architecture note, this is the same lesson from
  * v0.1.0 applied again):
  *   1. Rapid write-intent file opens in a short window (ransomware-like:
- *      touching many files fast)
+ *      touching many files fast), including a burst of unlink-then-
+ *      recreate at the same paths (#266)
  *   2. Write-intent opens or deletions targeting sensitive paths
  *      (/etc/passwd, /etc/shadow, ~/.ssh, /boot)
  *   3. A process deleting the very executable it was started from
@@ -105,7 +106,9 @@ u32 av_behavior_path_hash(const char *path);
  * chrooted /documents/f under /.cache/). `created` is the hook-time
  * FMODE_CREATED bit: opens that created a new file go into a separate
  * window that logs bulk creation instead of killing (#256), since
- * tar/unzip/rpm/git extraction creates hundreds of new files. This is the
+ * tar/unzip/rpm/git extraction creates hundreds of new files - UNLESS
+ * the same path was unlinked within the window, in which case the open
+ * is counted as an unlink-then-recreate and a burst kills (#266). This is the
  * only open-driven entry point: the write-intent kretprobe supplies every
  * classification, including the FMODE_CREATED bit. `pid` is the tgid. */
 void av_behavior_check_openat_preclassified(pid_t pid, const char *path,
@@ -116,10 +119,15 @@ void av_behavior_check_openat_preclassified(pid_t pid, const char *path,
 
 /* Called from the unlink/unlinkat work handler. Kills target_pid if
  * `path` (the normalized absolute target) is on the sensitive-path
- * list. Trust status does NOT exempt this check. The self-delete
- * heuristic is not here: it is decided on the resolved dentry, see
- * av_behavior_exec_ident_match(). */
-void av_behavior_check_unlink(const char *path, struct pid *target_pid);
+ * list. Trust status does NOT exempt this check. Also records the
+ * unlink in the per-process sliding window so a later created open at
+ * the same path is classified as an unlink-then-recreate (#266) rather
+ * than a fresh file - see av_behavior_check_openat_preclassified().
+ * `pid` is the tgid; path-shaped cache/journal noise is skipped for the
+ * volume signal only. The self-delete heuristic is not here: it is
+ * decided on the resolved dentry, see av_behavior_exec_ident_match(). */
+void av_behavior_check_unlink(pid_t pid, const char *path,
+                              struct pid *target_pid);
 
 /* Self-delete detection on exec identity (see the comment above
  * struct av_exec_ident in behavior.c). The first three run in kprobe

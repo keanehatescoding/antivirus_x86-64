@@ -2488,6 +2488,9 @@ static void av_unregister_open_probe(void) {
 struct av_unlink_work {
   struct work_struct work;
   struct pid *target_pid;
+  pid_t tgid; /* thread group, captured in the calling process - the work
+               * item runs on a kworker, where current is not the caller.
+               * behavior.c keys every per-process heuristic by tgid. */
   struct path base; /* dfd resolved at kprobe time - see
                      * resolve_dfd_path(). For plain unlink() (no
                      * dfd arg) this is always the cwd capture, same
@@ -2509,7 +2512,7 @@ static void av_unlink_work_fn(struct work_struct *w) {
   }
 
   resolve_absolute_path(uw->path, &uw->base, abs_path, PATH_MAX);
-  av_behavior_check_unlink(abs_path, uw->target_pid);
+  av_behavior_check_unlink(uw->tgid, abs_path, uw->target_pid);
 
   kfree(abs_path);
   path_put(&uw->base);
@@ -2558,6 +2561,7 @@ static int schedule_unlink_work(const char __user *user_path, int dfd) {
   }
 
   uw->target_pid = get_task_pid(current, PIDTYPE_PID);
+  uw->tgid = task_tgid_nr(current);
   INIT_WORK(&uw->work, av_unlink_work_fn);
   queue_work(av_wq, &uw->work);
 

@@ -65,12 +65,13 @@
 
 #define BEHAVIOR_BITS 10          /* 1024 buckets */
 /* Hard cap on live behavior_table entries. Each entry is a
- * kzalloc(sizeof(struct av_behavior_entry)) slab (~5-8KB, dominated by
- * the PATH_MAX exec_path buffer) reachable by any unprivileged process
+ * kzalloc(sizeof(struct av_behavior_entry)) slab (~6-9KB, dominated by
+ * the PATH_MAX exec_path buffer plus the fixed sliding-window rings)
+ * reachable by any unprivileged process
  * that can execve() - see get_or_create_entry() below. Without a cap,
  * `while true; do /bin/true; done` from any local shell allocates
  * unreclaimable kernel memory as fast as GC_INTERVAL_MS lets exited
- * entries fall behind. 8192 entries is ~48MB worst case, comfortably
+ * entries fall behind. 8192 entries is ~58MB worst case, comfortably
  * above any realistic concurrent-process count while still bounding
  * the DoS. */
 #define MAX_BEHAVIOR_ENTRIES 8192
@@ -140,6 +141,28 @@
 #define REPLACE_WINDOW_MS WRITE_OPEN_WINDOW_MS
 #define REPLACE_THRESHOLD WRITE_OPEN_THRESHOLD
 #define MAX_TRACKED_REPLACES REPLACE_THRESHOLD
+
+/* #266: unlink-then-recreate correlation. #263's creation/modification
+ * split lets a process evade the rapid-write kill by unlinking existing
+ * files and recreating them at the same paths: the recreating opens carry
+ * FMODE_CREATED and go to the log-only creation ring, while the unlink
+ * side had no volume signal at all. Keep a ring of recently unlinked path
+ * hashes per process; a created open whose path is still in that ring is
+ * counted in a second ring, and a burst of those kills. Plain creation
+ * bursts (extraction, checkout, package install) never match the unlink
+ * ring, so #256's log-only treatment is unchanged. Same-path correlation
+ * (rather than "creation-heavy AND unlink-heavy") is deliberate: rsync
+ * --delete, git checkout and similar tools legitimately unlink and create
+ * many DIFFERENT paths in one process, which must not kill.
+ *
+ * The unlink ring is MAX_TRACKED_PATHS entries, so with the kill at
+ * RECREATE_THRESHOLD (>=, not >) even an all-unlinks-first burst can still
+ * reach the threshold from the most recent MAX_TRACKED_PATHS unlinks. */
+#define UNLINK_WINDOW_MS WRITE_OPEN_WINDOW_MS
+#define MAX_TRACKED_UNLINKS MAX_TRACKED_PATHS
+#define RECREATE_WINDOW_MS WRITE_OPEN_WINDOW_MS
+#define RECREATE_THRESHOLD WRITE_OPEN_THRESHOLD
+#define MAX_TRACKED_RECREATES RECREATE_THRESHOLD
 
 /* Paths under these prefixes are excluded from BOTH the rapid-write
  * counter and the sensitive-path check entirely - not just given a
@@ -352,6 +375,35 @@ struct av_behavior_entry {
    * emit several lines after an unlink/recreate of a counted path. */
   bool bulk_create_logged;
 
+  /* #266: distinct paths unlinked within the trailing window. A created
+   * open whose hash is still here is an unlink-then-recreate, counted in
+   * recent_recreate_* below instead of the log-only creation ring. Fed
+   * from av_behavior_check_unlink() with the worker-resolved absolute
+   * path; the open side hashes the hook-time d_path() rendering. Both are
+   * canonical absolute paths for the ordinary case, but a target reached
+   * through a symlink (or any spelling the unlink side normalizes
+   * lexically while d_path() resolves physically) fails to correlate -
+   * a false negative, never a false positive. The unlink hook is at
+   * syscall entry, so an unlink that later FAILS is recorded too; a
+   * later create at that path can then correlate. That needs a sustained
+   * burst to matter, but it is why a correlate is evidence, not proof,
+   * of a real unlink. */
+  u32 recent_unlink_hashes[MAX_TRACKED_UNLINKS];
+  unsigned long recent_unlink_jiffies[MAX_TRACKED_UNLINKS];
+  unsigned int recent_unlink_next;
+  unsigned int recent_unlink_filled;
+
+  /* #266: unlink-then-recreate ring - DISTINCT paths recreated after a
+   * recent unlink of the same path. Ring capacity == RECREATE_THRESHOLD
+   * and the kill fires at >=, because the unlink ring above can hold at
+   * most MAX_TRACKED_PATHS correlatable unlinks: requiring one more than
+   * the capacity (the ">" convention of the other rings) would be
+   * unreachable for an all-unlinks-first burst. */
+  u32 recent_recreate_hashes[MAX_TRACKED_RECREATES];
+  unsigned long recent_recreate_jiffies[MAX_TRACKED_RECREATES];
+  unsigned int recent_recreate_next;
+  unsigned int recent_recreate_filled;
+
   /* Rename-over-existing-target ring (#263). Own ring and one-shot flag,
    * fed only by av_behavior_note_replace() from the inode-level rename
    * probe - never from the syscall rename hook, so each replacement is
@@ -445,6 +497,26 @@ static unsigned int sliding_window_note(u32 hash, unsigned long now,
     (*filled)++;
 
   return in_window + 1;
+}
+
+/* Read-only half of the same sliding-window dedup set: is `hash` already
+ * present within the trailing `window_ms`? Used by #266 to ask whether a
+ * created path was unlinked recently without inserting into the unlink
+ * ring (inserting there would let a recreate refresh its own evidence). */
+static bool sliding_window_contains(u32 hash, unsigned long now,
+                                    unsigned int window_ms,
+                                    const u32 *hashes,
+                                    const unsigned long *jiffies_arr,
+                                    unsigned int filled) {
+  unsigned int i;
+
+  for (i = 0; i < filled; i++) {
+    if (jiffies_to_msecs(now - jiffies_arr[i]) <= window_ms &&
+        hashes[i] == hash)
+      return true;
+  }
+
+  return false;
 }
 
 static DEFINE_HASHTABLE(behavior_table, BEHAVIOR_BITS);
@@ -1237,8 +1309,7 @@ static u32 pid_key(pid_t pid) { return (u32)pid; }
  * the table can never stay permanently full of untouchable entries,
  * because SOME entry is always the least-recently-touched one and
  * becomes evictable. A process actively triggering the checks that
- * record activity for it (openat/rename/exec - unlink is a read-only
- * find_entry() lookup and deliberately does not touch LRU order)
+ * record activity for it (openat/rename/exec/unlink)
  * keeps refreshing its own last_touched and is never the eviction
  * target; only idle entries - the ones least likely to be mid-attack
  * right now - get reclaimed under pressure. */
@@ -1281,7 +1352,7 @@ static bool evict_lru_entry(void) {
 /* Read-only lookup for `pid`: returns the existing entry or NULL,
  * never allocating, evicting, or writing to the entry it finds - not
  * even last_touched, so a caller that only consults the table (see
- * av_behavior_check_unlink()) leaves LRU order exactly as it was.
+ * av_behavior_report_self_delete()) leaves LRU order exactly as it was.
  * Refreshing last_touched is get_or_create_entry()'s job, on its hit
  * path. Always called under behavior_lock. */
 static struct av_behavior_entry *find_entry(pid_t pid) {
@@ -1639,6 +1710,12 @@ void av_behavior_record_exec(pid_t pid, const char *path,
       e->recent_created_next = 0;
       e->recent_created_filled = 0;
       e->bulk_create_logged = false;
+      /* #266: the unlink and unlink-then-recreate rings are per-task
+       * incarnation as well - a recycled pid must not inherit them. */
+      e->recent_unlink_next = 0;
+      e->recent_unlink_filled = 0;
+      e->recent_recreate_next = 0;
+      e->recent_recreate_filled = 0;
       /* #263: the replacement ring and its log flag belong to this task
        * incarnation too, for the same reason as the creation ring. */
       e->recent_replace_next = 0;
@@ -1672,6 +1749,7 @@ static void av_behavior_check_openat_common(pid_t pid, const char *path,
                                             bool created) {
   struct av_behavior_entry *e;
   bool rapid = false;
+  bool recreate = false;
 
   /* Read-only opens aren't interesting for either heuristic here. */
   if (!(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)))
@@ -1695,28 +1773,49 @@ static void av_behavior_check_openat_common(pid_t pid, const char *path,
      * above still applies regardless; only the volume-based signal
      * is exempted. */
     if (created) {
-      /* The file did not exist before this open: tar/unzip/rpm/git
-       * extraction creates hundreds of distinct files and is not
-       * ransomware. Count these in their own ring and only log a burst,
-       * preserving the standalone kill for writes to existing files. */
-      unsigned int created_n = sliding_window_note(
-          path_hash, jiffies, WRITE_OPEN_WINDOW_MS,
-          e->recent_created_hashes, e->recent_created_jiffies,
-          MAX_TRACKED_PATHS, &e->recent_created_next,
-          &e->recent_created_filled);
-      if (created_n > WRITE_OPEN_THRESHOLD && !e->bulk_create_logged) {
-        char *esc = av_log_escape(path, GFP_KERNEL);
+      /* #266: a created open whose path was unlinked within the window
+       * is not a fresh extraction file - it is an unlink-then-recreate,
+       * the shape #263's creation split left uncounted. Correlate it and
+       * kill on a burst; a creation that matches no recent unlink keeps
+       * the #256 log-only treatment below. */
+      if (sliding_window_contains(path_hash, jiffies, UNLINK_WINDOW_MS,
+                                  e->recent_unlink_hashes,
+                                  e->recent_unlink_jiffies,
+                                  e->recent_unlink_filled)) {
+        unsigned int recreate_n = sliding_window_note(
+            path_hash, jiffies, RECREATE_WINDOW_MS,
+            e->recent_recreate_hashes, e->recent_recreate_jiffies,
+            MAX_TRACKED_RECREATES, &e->recent_recreate_next,
+            &e->recent_recreate_filled);
 
-        /* One line per process incarnation. Do not reset this on the
-         * count falling back below the threshold: unlink-and-recreate
-         * of a recently counted path makes sliding_window_note() return
-         * zero, which would otherwise let one burst log twice. */
-        e->bulk_create_logged = true;
-        pr_info(
-            "kernel-av: event=bulk-create type=behavioral path=\"%s\" "
-            "count=%u (new files; not killed)\n",
-            av_log_str(esc), created_n);
-        kfree(esc);
+        if (recreate_n >= RECREATE_THRESHOLD)
+          recreate = true;
+      } else {
+        /* The file did not exist before this open: tar/unzip/rpm/git
+         * extraction creates hundreds of distinct files and is not
+         * ransomware. Count these in their own ring and only log a
+         * burst, preserving the standalone kill for writes to existing
+         * files. */
+        unsigned int created_n = sliding_window_note(
+            path_hash, jiffies, WRITE_OPEN_WINDOW_MS,
+            e->recent_created_hashes, e->recent_created_jiffies,
+            MAX_TRACKED_PATHS, &e->recent_created_next,
+            &e->recent_created_filled);
+        if (created_n > WRITE_OPEN_THRESHOLD && !e->bulk_create_logged) {
+          char *esc = av_log_escape(path, GFP_KERNEL);
+
+          /* One line per process incarnation. Do not reset this on the
+           * count falling back below the threshold: unlink-and-recreate
+           * of a recently counted path makes sliding_window_note()
+           * return zero, which would otherwise let one burst log
+           * twice. */
+          e->bulk_create_logged = true;
+          pr_info(
+              "kernel-av: event=bulk-create type=behavioral path=\"%s\" "
+              "count=%u (new files; not killed)\n",
+              av_log_str(esc), created_n);
+          kfree(esc);
+        }
       }
     } else {
       unsigned int in_window = sliding_window_note(
@@ -1732,6 +1831,10 @@ static void av_behavior_check_openat_common(pid_t pid, const char *path,
 
   if (sensitive)
     kill_with_reason(target_pid, path, "write-intent open of sensitive path");
+  else if (recreate)
+    kill_with_reason(
+        target_pid, path,
+        "rapid unlink-and-recreate (possible ransomware pattern)");
   else if (rapid)
     kill_with_reason(target_pid, path,
                      "rapid file modification (possible ransomware pattern)");
@@ -1746,11 +1849,32 @@ void av_behavior_check_openat_preclassified(pid_t pid, const char *path,
                                   pseudo, noise, path_hash, created);
 }
 
-void av_behavior_check_unlink(const char *path, struct pid *target_pid) {
+void av_behavior_check_unlink(pid_t pid, const char *path,
+                              struct pid *target_pid) {
+  struct av_behavior_entry *e;
+  u32 path_hash;
+
   if (path_is_pseudo_fs(path))
     return;
   if (path_is_sensitive(path))
     kill_with_reason(target_pid, path, "deletion of sensitive path");
+
+  /* #266: remember the unlink so a later created open at the same path
+   * can be classified as a recreate instead of a fresh file. Trust and
+   * cache/journal-shaped-path exemptions match every other volume-based
+   * signal - the sensitive-path kill above is unaffected. */
+  if (path_is_rapid_write_noise(path))
+    return;
+
+  path_hash = full_name_hash(NULL, path, strlen(path));
+  mutex_lock(&behavior_lock);
+  e = get_or_create_entry(pid);
+  if (e && !e->trusted)
+    sliding_window_note(path_hash, jiffies, UNLINK_WINDOW_MS,
+                        e->recent_unlink_hashes, e->recent_unlink_jiffies,
+                        MAX_TRACKED_UNLINKS, &e->recent_unlink_next,
+                        &e->recent_unlink_filled);
+  mutex_unlock(&behavior_lock);
 }
 
 /* ---- exec identity: the self-delete heuristic (#230) ----

@@ -8,6 +8,9 @@
 #   - a creation-heavy burst must log (event=bulk-create), not kill
 #   - temp-file replacements must log (event=bulk-replace), never kill;
 #     plain moves that replace nothing must not log it
+#   - #266: unlink-then-recreate at the SAME path must be killed, while
+#     unlinking many files and creating many DIFFERENT ones (rsync
+#     --delete shape) must survive
 #
 # All fixtures are built BEFORE loading av.ko: generating hundreds of
 # files with the module loaded would itself trip the heuristic and kill
@@ -50,6 +53,10 @@ if ! dmesg -c >/dev/null 2>&1; then
 fi
 
 WORK="$(mktemp -d /tmp/av_bulk_write.XXXXXX)" || exit 1
+# Physical path: #266 correlates the unlink-side path with the open-side
+# d_path(), which resolves symlinks. A symlinked /tmp would make the two
+# spellings differ and silently defeat the correlation assertions.
+WORK="$(cd "$WORK" && pwd -P)" || exit 1
 AVD_PID=""
 AV_LOADED=0
 cleanup() {
@@ -83,11 +90,20 @@ SRC="$WORK/src"
 OVERWRITE="$WORK/overwrite"
 REPLACE="$WORK/replace"
 MOVE="$WORK/move"
-mkdir -p "$SRC" "$OVERWRITE" "$REPLACE" "$MOVE"
+# #266 fixtures: same-path unlink/recreate, unlink many + create different,
+# and a handful of same-path recreates below the threshold.
+RECREATE="$WORK/recreate"
+RECREATE_MIX="$WORK/recreate_mix"
+RECREATE_FEW="$WORK/recreate_few"
+mkdir -p "$SRC" "$OVERWRITE" "$REPLACE" "$MOVE" \
+         "$RECREATE" "$RECREATE_MIX" "$RECREATE_FEW"
 for i in $(seq 1 240); do printf 'file %s\n' "$i" > "$SRC/file_$i.txt"; done
 for i in $(seq 1 120); do printf 'old\n' > "$OVERWRITE/f$i"; done
 # Targets for the bulk-replace (write temp, rename over existing) case.
 for i in $(seq 0 119); do printf 'old\n' > "$REPLACE/f$i"; done
+for i in $(seq 0 119); do printf 'old\n' > "$RECREATE/f$i"; done
+for i in $(seq 0 119); do printf 'old\n' > "$RECREATE_MIX/f$i"; done
+for i in $(seq 0 19); do printf 'old\n' > "$RECREATE_FEW/f$i"; done
 tar -czf "$WORK/archive.tgz" -C "$SRC" . || { fail "tar archive"; exit 1; }
 cat > "$WORK/writer.c" <<'CEOF'
 #include <fcntl.h>
@@ -98,11 +114,44 @@ cat > "$WORK/writer.c" <<'CEOF'
  * shell sleep/read timeouts perturb the probe budget in this test.
  * mode 0: overwrite fN in place; 1: create nN;
  * mode 2: write fN.tmp and rename it OVER existing fN (replacement);
- * mode 3: write fN.tmp and rename it to a fresh mN (plain move). */
+ * mode 3: write fN.tmp and rename it to a fresh mN (plain move);
+ * mode 4: unlink fN then recreate fN (same path, 120x, #266);
+ * mode 5: unlink fN then create unrelated xN (different paths, #266);
+ * mode 6: unlink/recreate fN only 20x (below threshold, #266). */
 int main(int argc, char **argv) {
   int i, mode = (argc > 2) ? atoi(argv[2]) : 0;
   int create = (mode == 1);
   if (argc < 2) return 2;
+  if (mode == 4 || mode == 6) {
+    int n = (mode == 6) ? 20 : 120;
+    for (i = 0; i < n; i++) {
+      char p[4096];
+      int fd;
+      snprintf(p, sizeof(p), "%s/f%d", argv[1], i);
+      if (unlink(p) != 0) return 4;
+      fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd >= 0) { (void)!write(fd, "x", 1); close(fd); }
+      usleep(10000);
+    }
+    return 0;
+  }
+  if (mode == 5) {
+    for (i = 0; i < 120; i++) {
+      char p[4096];
+      snprintf(p, sizeof(p), "%s/f%d", argv[1], i);
+      if (unlink(p) != 0) return 5;
+    }
+    usleep(200000); /* let the unlink work items drain */
+    for (i = 0; i < 120; i++) {
+      char p[4096];
+      int fd;
+      snprintf(p, sizeof(p), "%s/x%d", argv[1], i);
+      fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd >= 0) { (void)!write(fd, "x", 1); close(fd); }
+      usleep(10000);
+    }
+    return 0;
+  }
   if (mode == 2 || mode == 3) {
     for (i = 0; i < 120; i++) {
       char tmp[4096], dest[4096];
@@ -320,6 +369,53 @@ if dmesg_since "$MARK" | grep -q 'event=bulk-create'; then
     pass "bulk-create was logged"
 else
     fail "no event=bulk-create log line"
+fi
+
+section "6: unlink-then-recreate at the same path is killed (#266)"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$RECREATE" 4 >/dev/null 2>&1 &
+writer=$!
+wait "$writer" 2>/dev/null
+rc=$?
+if [ "$rc" -eq 137 ]; then
+    pass "same-path unlink/recreate writer was SIGKILLed"
+else
+    fail "same-path unlink/recreate writer exited $rc, expected 137"
+fi
+if dmesg_since "$MARK" | grep -q 'reason="rapid unlink-and-recreate'; then
+    pass "unlink-and-recreate kill reason present"
+else
+    fail "no unlink-and-recreate kill logged"
+fi
+
+section "7: unlink many and create DIFFERENT paths is not killed (#266)"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$RECREATE_MIX" 5 >/dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    pass "unlink-many/create-different writer survived"
+else
+    fail "unlink-many/create-different writer exited $rc (expected 0)"
+fi
+if dmesg_since "$MARK" | grep -q 'reason="rapid unlink-and-recreate'; then
+    fail "same-path correlation fired for different paths"
+else
+    pass "no unlink-and-recreate kill for different paths"
+fi
+
+section "8: a few same-path recreates stay below the threshold (#266)"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$RECREATE_FEW" 6 >/dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    pass "20 same-path recreates survived"
+else
+    fail "20 same-path recreates writer exited $rc (expected 0)"
+fi
+if dmesg_since "$MARK" | grep -q 'reason="rapid unlink-and-recreate'; then
+    fail "unlink-and-recreate kill fired below the threshold"
+else
+    pass "no unlink-and-recreate kill below the threshold"
 fi
 
 echo

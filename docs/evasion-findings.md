@@ -374,9 +374,25 @@ Two evasion shapes follow from that split:
    only log, and `is_extension_append_rename()` deliberately rejects
    `.tmp -> fN` because the new basename is shorter. No unlink is needed.
 
-Both gaps are accepted for the kill path. Closing either needs a signal
-beyond simple event counting — for example correlating creation with a
-later unlink or replacement — and neither is claimed to be solved here.
+The reversed order of shape 1 - **unlink then recreate at the same
+path** - is detected since #266. `behavior.c` keeps a per-process ring of
+recently unlinked path hashes; a created open whose path is still in that
+ring is counted as a recreate instead of a fresh file, and
+`RECREATE_THRESHOLD` distinct same-path recreates inside the window kill
+with `reason="rapid unlink-and-recreate (possible ransomware pattern)"`.
+Plain creation bursts never match the unlink ring, so extraction keeps
+the #256 log-only treatment, and unlinking many files while creating many
+**different** ones (rsync --delete, git checkout) does not kill because
+the correlation is per path. Correlation hashes two renderings of the
+name - the unlink worker's lexically normalized absolute path and the
+open hook's `d_path()` - so a spelling that differs between them (a
+target reached through a symlink, a path truncated at `PATH_MAX`) fails
+to correlate: a false negative, never a false positive. The unlink ring
+holds `MAX_TRACKED_PATHS` entries, so an all-unlinks-first burst can
+still correlate only its most recent enqueues.
+
+Create-then-unlink remains an accepted gap for the kill path: it still
+needs a signal beyond simple event counting.
 The second shape now has **visibility instead of detection**: the
 `security_inode_rename` kprobe counts renames that replace an existing
 regular file and emits one `event=bulk-replace` line per process
