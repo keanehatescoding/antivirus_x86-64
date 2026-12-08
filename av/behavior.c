@@ -518,6 +518,20 @@ static unsigned int sliding_window_note(u64 hash, unsigned long now,
   if (anchor - now > window_jiffies)
     return 0;
 
+  /* Recreate ring: refreshed repeats leave the cursor behind, so the
+   * cursor slot can hold live evidence while expired slots exist. Prefer
+   * an expired slot over overwriting a live one. */
+  if (refresh_on_repeat && *filled == cap) {
+    for (i = 0; i < cap; i++) {
+      unsigned int s = (*next + i) % cap;
+
+      if (anchor - jiffies_arr[s] > window_jiffies) {
+        *next = s;
+        break;
+      }
+    }
+  }
+
   hashes[*next] = hash;
   jiffies_arr[*next] = now;
   *next = (*next + 1) % cap;
@@ -1956,6 +1970,15 @@ static void av_behavior_check_openat_common(
 
   mutex_lock(&behavior_lock);
   e = get_or_create_entry(pid);
+  /* A task that reused this pid before an exec or GC pass must not
+   * inherit the previous task's recreate ring (same non-zero guard as
+   * behavior_gc_fn). */
+  if (e && process_cookie && e->start_time &&
+      e->start_time != process_cookie) {
+    e->start_time = process_cookie;
+    e->recent_recreate_next = 0;
+    e->recent_recreate_filled = 0;
+  }
   if (e && !e->trusted && !noise) {
     /* Rapid-write counting is skipped ENTIRELY for a trusted
      * process (see behavior.h) or a cache/journal-shaped path -
