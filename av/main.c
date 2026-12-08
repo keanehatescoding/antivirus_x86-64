@@ -1894,6 +1894,7 @@ struct av_fileopen_obs {
    * recreate ring). The worker must correlate against what was
    * observed, not against when it happened to run. */
   u64 unlink_identity;
+  u64 unlink_observed_ns; /* matching unlink frozen at entry, 0 = none */
   u64 process_cookie;
   u64 observed_ns;
   unsigned long observed;
@@ -1920,6 +1921,7 @@ struct av_fileopen_work {
   bool created;
   u32 path_hash; /* rapid-write sliding-window key from the entry path */
   u64 unlink_identity; /* #266: resolved dentry identity at entry */
+  u64 unlink_observed_ns; /* #266: matching unlink frozen at entry */
   u64 process_cookie;  /* #266: thread group leader start_time */
   u64 observed_ns;     /* #266: probe-time monotonic timestamp */
   unsigned long observed; /* #266: probe-time jiffies for the recreate ring */
@@ -1974,8 +1976,10 @@ static void av_fileopen_work_fn(struct work_struct *w) {
                                          fw->target_pid, sensitive,
                                          fw->pseudo, fw->noise,
                                          fw->path_hash, fw->created,
-                                         fw->unlink_identity, fw->process_cookie,
-                                         fw->observed_ns, fw->observed);
+                                         fw->unlink_identity,
+                                         fw->unlink_observed_ns,
+                                         fw->process_cookie, fw->observed_ns,
+                                         fw->observed);
   kfree(buf);
   path_put(&fw->path);
   put_pid(fw->target_pid);
@@ -2128,6 +2132,17 @@ static int entry_file_open(struct kretprobe_instance *ri,
   obs->process_cookie = current->group_leader->start_time;
   obs->observed_ns = ktime_get_ns();
   obs->observed = jiffies;
+  /* Freeze the unlink match HERE, for created opens only: the table
+   * refreshes one timestamp per entry, so a later unlink of the same
+   * entry would otherwise erase the evidence this open needs by the
+   * time its worker runs. Doing the scan only for a possible creation
+   * keeps it off the common write-intent path. The worker still does a
+   * fallback lookup for creates only learned at return time. */
+  obs->unlink_observed_ns = 0;
+  if ((file->f_mode & FMODE_CREATED) || obs->entry_negative)
+    obs->unlink_observed_ns = av_behavior_unlink_observation_lookup(
+        task_tgid_nr(current), obs->process_cookie, obs->unlink_identity,
+        obs->observed_ns);
 
   /* Borrow the file pointer only. The open itself holds the file (and
    * therefore its path/vfsmount) until the probed function returns, so no
@@ -2269,6 +2284,7 @@ static int exit_file_open(struct kretprobe_instance *ri,
     fw->created = obs->created;
   fw->path_hash = obs->path_hash;
   fw->unlink_identity = obs->unlink_identity;
+  fw->unlink_observed_ns = obs->unlink_observed_ns;
   fw->process_cookie = obs->process_cookie;
   fw->observed_ns = obs->observed_ns;
   fw->observed = obs->observed;

@@ -11,6 +11,8 @@
 #   - #266: unlink-then-recreate at the SAME path must be killed, while
 #     unlinking many files and creating many DIFFERENT ones (rsync
 #     --delete shape) must survive
+#   - #266: unlink-then-recreate with O_EXCL (the git checkout shape,
+#     one process replacing 50+ tracked files) must survive
 #
 # All fixtures are built BEFORE loading av.ko: generating hundreds of
 # files with the module loaded would itself trip the heuristic and kill
@@ -60,6 +62,7 @@ WORK="$(mktemp -d /tmp/av_bulk_write.XXXXXX)" || exit 1
 WORK="$(cd "$WORK" && pwd -P)" || exit 1
 AVD_PID=""
 AV_LOADED=0
+BIND_MOUNTS=()
 cleanup() {
     [ -n "$AVD_PID" ] && kill "$AVD_PID" 2>/dev/null || true
     wait "$AVD_PID" 2>/dev/null || true
@@ -68,6 +71,11 @@ cleanup() {
     # loaded av.ko must not silently remove someone else's protection.
     if [ "$AV_LOADED" -eq 1 ]; then
         rmmod av 2>/dev/null || true
+    fi
+    if [ "${#BIND_MOUNTS[@]}" -gt 0 ]; then
+        for m in "${BIND_MOUNTS[@]}"; do
+            umount "$m" 2>/dev/null || true
+        done
     fi
     rm -rf "$WORK"
 }
@@ -96,8 +104,9 @@ MOVE="$WORK/move"
 RECREATE="$WORK/recreate"
 RECREATE_MIX="$WORK/recreate_mix"
 RECREATE_FEW="$WORK/recreate_few"
+CHECKOUT="$WORK/checkout"
 mkdir -p "$SRC" "$OVERWRITE" "$REPLACE" "$MOVE" \
-         "$RECREATE" "$RECREATE_MIX" "$RECREATE_FEW"
+         "$RECREATE" "$RECREATE_MIX" "$RECREATE_FEW" "$CHECKOUT"
 for i in $(seq 1 240); do printf 'file %s\n' "$i" > "$SRC/file_$i.txt"; done
 for i in $(seq 1 120); do printf 'old\n' > "$OVERWRITE/f$i"; done
 # Targets for the bulk-replace (write temp, rename over existing) case.
@@ -105,6 +114,23 @@ for i in $(seq 0 119); do printf 'old\n' > "$REPLACE/f$i"; done
 for i in $(seq 0 119); do printf 'old\n' > "$RECREATE/f$i"; done
 for i in $(seq 0 119); do printf 'old\n' > "$RECREATE_MIX/f$i"; done
 for i in $(seq 0 19); do printf 'old\n' > "$RECREATE_FEW/f$i"; done
+for i in $(seq 0 119); do printf 'old\n' > "$CHECKOUT/f$i"; done
+# 50 bind-mount aliases of ONE directory: the same entry spelled 50 ways.
+# A recreate through a different alias each time must count once, because
+# the ring is keyed by resolved entry identity, not by rendered pathname.
+BIND="$WORK/bind"
+BIND_OK=1
+mkdir -p "$BIND/real"
+printf 'old\n' > "$BIND/real/f"
+for i in $(seq 0 49); do
+    mkdir -p "$BIND/alias/$i"
+    if mount --bind "$BIND/real" "$BIND/alias/$i" 2>/dev/null; then
+        BIND_MOUNTS+=("$BIND/alias/$i")
+    else
+        BIND_OK=0
+        break
+    fi
+done
 tar -czf "$WORK/archive.tgz" -C "$SRC" . || { fail "tar archive"; exit 1; }
 cat > "$WORK/writer.c" <<'CEOF'
 #include <fcntl.h>
@@ -118,7 +144,9 @@ cat > "$WORK/writer.c" <<'CEOF'
  * mode 3: write fN.tmp and rename it to a fresh mN (plain move);
  * mode 4: unlink fN then recreate fN (same path, 120x, #266);
  * mode 5: unlink fN then create unrelated xN (different paths, #266);
- * mode 6: unlink/recreate fN only 20x (below threshold, #266). */
+ * mode 6: unlink/recreate fN only 20x (below threshold, #266);
+ * mode 7: unlink fN then recreate it with O_EXCL (git checkout shape);
+ * mode 8: unlink/recreate ONE entry through 50 bind-mount aliases. */
 int main(int argc, char **argv) {
   int i, mode = (argc > 2) ? atoi(argv[2]) : 0;
   int create = (mode == 1);
@@ -129,6 +157,41 @@ int main(int argc, char **argv) {
       char p[4096];
       int fd;
       snprintf(p, sizeof(p), "%s/f%d", argv[1], i);
+      if (unlink(p) != 0) return 4;
+      fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd < 0) return 6; /* required creation failed: not a completed workload */
+      (void)!write(fd, "x", 1);
+      close(fd);
+      usleep(10000);
+    }
+    return 0;
+  }
+  if (mode == 7) {
+    /* git's checkout_entry_ca(): unlink a tracked path, then
+     * write_entry() reopens it with O_CREAT|O_EXCL. One process doing
+     * this to 50+ files in a window is a legitimate checkout. */
+    for (i = 0; i < 120; i++) {
+      char p[4096];
+      int fd;
+      snprintf(p, sizeof(p), "%s/f%d", argv[1], i);
+      if (unlink(p) != 0) return 4;
+      fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0644);
+      if (fd < 0) return 6; /* required creation failed: not a completed workload */
+      (void)!write(fd, "x", 1);
+      close(fd);
+      usleep(10000);
+    }
+    return 0;
+  }
+  if (mode == 8) {
+    /* One directory entry, 50 different mount-point spellings. Each
+     * unlink/open pair goes through alias i, so a pathname-keyed ring
+     * sees 50 distinct paths while the resolved entry is always the
+     * same one. */
+    for (i = 0; i < 50; i++) {
+      char p[4096];
+      int fd;
+      snprintf(p, sizeof(p), "%s/alias/%d/f", argv[1], i);
       if (unlink(p) != 0) return 4;
       fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
       if (fd < 0) return 6; /* required creation failed: not a completed workload */
@@ -421,6 +484,40 @@ if dmesg_since "$MARK" | grep -q 'reason="rapid unlink-and-recreate'; then
     fail "unlink-and-recreate kill fired below the threshold"
 else
     pass "no unlink-and-recreate kill below the threshold"
+fi
+
+section "9: O_EXCL unlink/recreate (git checkout shape) is not killed (#266)"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$CHECKOUT" 7 >/dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    pass "O_EXCL unlink/recreate writer survived (checkout shape)"
+else
+    fail "O_EXCL unlink/recreate writer exited $rc (expected 0)"
+fi
+if dmesg_since "$MARK" | grep -q 'reason="rapid unlink-and-recreate'; then
+    fail "unlink-and-recreate kill fired for the O_EXCL checkout shape"
+else
+    pass "no unlink-and-recreate kill for the O_EXCL checkout shape"
+fi
+
+section "10: bind-mount aliases of one entry count once (#266)"
+if [ "$BIND_OK" -eq 1 ]; then
+    MARK="$(dmesg_mark)"
+    "$WORK/writer" "$BIND" 8 >/dev/null 2>&1
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        pass "alias writer survived (one entry, 50 spellings)"
+    else
+        fail "alias writer exited $rc (expected 0)"
+    fi
+    if dmesg_since "$MARK" | grep -q 'reason="rapid unlink-and-recreate'; then
+        fail "unlink-and-recreate kill fired for aliases of one entry"
+    else
+        pass "no unlink-and-recreate kill for aliases of one entry"
+    fi
+else
+    echo "  SKIP: reason=cannot-bind-mount-aliases (needs mount privileges)"
 fi
 
 echo

@@ -101,8 +101,9 @@ u32 av_behavior_path_hash(const char *path);
  * two different entries that only LOOK the same lexically (unlink of
  * /a/link/../f0 removing /b/f0, followed by creation of /a/f0) do not.
  * Callable from the atomic inode-level unlink probe and from the open
- * kretprobe entry handler; returns 0 when no identity can be formed. */
-u64 av_behavior_dentry_identity(const struct dentry *dentry);
+ * kretprobe entry handler; returns 0 when no identity can be formed (or
+ * when a stable ancestry snapshot cannot be validated). */
+u64 av_behavior_dentry_identity(struct dentry *dentry);
 
 /* Record an unlink observation from security_inode_unlink(), in ATOMIC
  * context, at the moment the kernel resolved the entry. Doing this here
@@ -115,6 +116,16 @@ u64 av_behavior_dentry_identity(const struct dentry *dentry);
  * timestamp. */
 void av_behavior_note_unlink_observed(pid_t pid, u64 process_cookie,
                                       u64 identity, u64 observed_ns);
+
+/* Latest unlink observation of `identity` by this process incarnation
+ * that is not after `observed_ns` and still within the unlink window;
+ * 0 when there is none. Called at open observation time (the answer is
+ * frozen into the work item) and as a worker fallback. Capturing at open
+ * time matters: the table refreshes one timestamp per entry, so a later
+ * unlink of the same entry would otherwise erase the evidence a pending
+ * open still needs. */
+u64 av_behavior_unlink_observation_lookup(pid_t pid, u64 process_cookie,
+                                          u64 identity, u64 observed_ns);
 
 /* If the open is write-intent (flags indicate O_WRONLY/O_RDWR/O_CREAT/
  * O_TRUNC), update the sliding-window counter and check the sensitive-path
@@ -134,8 +145,11 @@ void av_behavior_note_unlink_observed(pid_t pid, u64 process_cookie,
  * tar/unzip/rpm/git extraction creates hundreds of new files - UNLESS
  * the same directory entry was unlinked within the window, in which case
  * the open is counted as an unlink-then-recreate and a burst kills
- * (#266). `unlink_identity` is av_behavior_dentry_identity() of the
- * opened entry, `process_cookie` the opening thread group's start_time,
+ * (#266) - except an O_EXCL recreate, the git-checkout/replace shape,
+ * which stays in the log-only creation ring. `unlink_identity` is
+ * av_behavior_dentry_identity() of the opened entry,
+ * `unlink_observed_ns` the unlink match frozen at open observation time
+ * (0 when none), `process_cookie` the opening thread group's start_time,
  * `observed_ns` the probe-time monotonic timestamp used to order the
  * unlink against this open, and `observed` probe-time jiffies for the
  * recreate window - all captured at kretprobe entry so a late worker
@@ -143,13 +157,11 @@ void av_behavior_note_unlink_observed(pid_t pid, u64 process_cookie,
  * happened to run. This is the only open-driven entry point:
  * the write-intent kretprobe supplies every classification, including
  * the FMODE_CREATED bit. `pid` is the tgid. */
-void av_behavior_check_openat_preclassified(pid_t pid, const char *path,
-                                            int flags, struct pid *target_pid,
-                                            bool sensitive, bool pseudo,
-                                            bool noise, u32 path_hash,
-                                            bool created, u64 unlink_identity,
-                                            u64 process_cookie, u64 observed_ns,
-                                            unsigned long observed);
+void av_behavior_check_openat_preclassified(
+    pid_t pid, const char *path, int flags, struct pid *target_pid,
+    bool sensitive, bool pseudo, bool noise, u32 path_hash, bool created,
+    u64 unlink_identity, u64 unlink_observed_ns, u64 process_cookie,
+    u64 observed_ns, unsigned long observed);
 
 /* Called from the unlink/unlinkat work handler. Kills target_pid if
  * `path` (the normalized absolute target) is on the sensitive-path

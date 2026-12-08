@@ -401,6 +401,24 @@ too. The table holds `MAX_UNLINK_OBSERVATIONS` entries; a flood of
 unrelated unlinks can evict evidence before its recreate is seen, which
 is a false negative.
 
+Two policy details keep that signal from turning into false positives:
+
+- **O_EXCL recreates are log-only.** Git's checkout unlinks a tracked
+  file and immediately recreates it with `O_CREAT|O_EXCL`
+  (`write_entry()`), one process changing any number of files when
+  switching commits. Those opens stay in the creation ring (still
+  reported by `event=bulk-create`) instead of feeding the kill ring.
+  In-place replacement by ransomware does not need exclusivity, so it
+  keeps feeding the kill ring; an attacker who deliberately adds
+  `O_EXCL` trades the kill-worthy shape for the log-only one.
+- **The recreate ring is keyed by resolved entry identity**, not by a
+  rendered pathname, so bind-mount aliases of one entry count as one
+  recreate rather than as many. Counting anchors on event time, not
+  worker completion order: a work item may run before an earlier one,
+  and a trailing window anchored only at `now` would treat the later
+  event as infinitely old and never reach the threshold. Events older
+  than the window around the newest observation are still rejected.
+
 Create-then-unlink remains an accepted gap for the kill path: it still
 needs a signal beyond simple event counting.
 The second shape now has **visibility instead of detection**: the
