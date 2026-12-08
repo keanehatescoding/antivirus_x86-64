@@ -443,10 +443,10 @@ struct av_behavior_entry {
  * once the ring has wrapped) and `*next` is the write cursor.
  *
  * Scans every currently-valid slot, counting how many fall within the
- * trailing `window_ms` (jiffies_to_msecs(anchor - timestamp) <=
- * window_ms, where `anchor` is the newest event time in the ring or
- * `now` - see the out-of-order comment in the body; entries older than
- * that have "aged out" of the window without needing to be physically
+ * trailing `window_ms` ((anchor - timestamp) <= msecs_to_jiffies(window_ms),
+ * where `anchor` is the newest event time in the ring or `now` - see the
+ * out-of-order comment in the body; entries older than that have "aged
+ * out" of the window without needing to be physically
  * removed; they simply stop counting until the ring cursor eventually
  * overwrites them) and whether `hash` is already among them. If `hash`
  * is already present within the window, this is a repeat of something
@@ -468,6 +468,7 @@ static unsigned int sliding_window_note(u64 hash, unsigned long now,
   unsigned int in_window = 0;
   unsigned int i;
   unsigned long anchor = now;
+  unsigned long window_jiffies = msecs_to_jiffies(window_ms);
   bool seen = false;
 
   /* Work items complete out of order (WQ_UNBOUND, and behavior_lock
@@ -483,7 +484,7 @@ static unsigned int sliding_window_note(u64 hash, unsigned long now,
   }
 
   for (i = 0; i < *filled; i++) {
-    if (jiffies_to_msecs(anchor - jiffies_arr[i]) <= window_ms) {
+    if (anchor - jiffies_arr[i] <= window_jiffies) {
       in_window++;
       if (hashes[i] == hash)
         seen = true;
@@ -496,7 +497,7 @@ static unsigned int sliding_window_note(u64 hash, unsigned long now,
   /* Stale event: older than the window around the newest observation.
    * Counting or storing it would either credit a burst that is already
    * over or evict live evidence, so report nothing new. */
-  if (jiffies_to_msecs(anchor - now) > window_ms)
+  if (anchor - now > window_jiffies)
     return 0;
 
   hashes[*next] = hash;

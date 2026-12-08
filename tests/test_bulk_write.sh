@@ -73,9 +73,19 @@ cleanup() {
         rmmod av 2>/dev/null || true
     fi
     if [ "${#BIND_MOUNTS[@]}" -gt 0 ]; then
+        UNMOUNT_FAILED=0
         for m in "${BIND_MOUNTS[@]}"; do
-            umount "$m" 2>/dev/null || true
+            if ! umount "$m" 2>/dev/null; then
+                echo "cleanup: failed to unmount $m" >&2
+                UNMOUNT_FAILED=1
+            fi
         done
+        # Keep the workspace while an alias is still mounted: removing it
+        # would leave the mount behind and hide which one failed.
+        if [ "$UNMOUNT_FAILED" -ne 0 ]; then
+            echo "cleanup: keeping $WORK (bind mount still active)" >&2
+            return
+        fi
     fi
     rm -rf "$WORK"
 }
