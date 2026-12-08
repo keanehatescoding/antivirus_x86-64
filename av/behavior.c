@@ -459,12 +459,23 @@ struct av_behavior_entry {
  * caller to compare against its own threshold. Keys are 64-bit so the
  * recreate ring can use the resolved entry identity directly.
  * A genuinely stale event (older than the window around `anchor`)
- * returns 0 without touching the ring. */
+ * returns 0 without touching the ring.
+ *
+ * `refresh_on_repeat` is for the recreate ring only: a repeated
+ * unlink-then-recreate of an entry still in the window must move that
+ * slot's timestamp forward, otherwise a paced attacker can repeat the
+ * same files after their original observations expire and stay below
+ * the distinct-entry kill threshold. The stored timestamp is only ever
+ * moved forward (work items can complete out of order). The repeat
+ * still returns 0 so it is not counted twice. Other rings deliberately
+ * keep the no-refresh behaviour - refreshing their repeats would keep
+ * repeated writes/renames counted longer and change their kill rules. */
 static unsigned int sliding_window_note(u64 hash, unsigned long now,
                                         unsigned int window_ms, u64 *hashes,
                                         unsigned long *jiffies_arr,
                                         unsigned int cap, unsigned int *next,
-                                        unsigned int *filled) {
+                                        unsigned int *filled,
+                                        bool refresh_on_repeat) {
   unsigned int in_window = 0;
   unsigned int i;
   unsigned long anchor = now;
@@ -486,8 +497,15 @@ static unsigned int sliding_window_note(u64 hash, unsigned long now,
   for (i = 0; i < *filled; i++) {
     if (anchor - jiffies_arr[i] <= window_jiffies) {
       in_window++;
-      if (hashes[i] == hash)
+      if (hashes[i] == hash) {
         seen = true;
+        /* A repeated recreate in the window keeps the entry alive;
+         * work items can complete out of order, so never move its
+         * timestamp backward. Reporting 0 still avoids double
+         * counting the same entry. */
+        if (refresh_on_repeat && time_before(jiffies_arr[i], now))
+          jiffies_arr[i] = now;
+      }
     }
   }
 
@@ -1975,7 +1993,7 @@ static void av_behavior_check_openat_common(
             unlink_identity, observed, RECREATE_WINDOW_MS,
             e->recent_recreate_hashes, e->recent_recreate_jiffies,
             MAX_TRACKED_RECREATES, &e->recent_recreate_next,
-            &e->recent_recreate_filled);
+            &e->recent_recreate_filled, true);
 
         if (recreate_n >= RECREATE_THRESHOLD)
           recreate = true;
@@ -1989,7 +2007,7 @@ static void av_behavior_check_openat_common(
             path_hash, observed, WRITE_OPEN_WINDOW_MS,
             e->recent_created_hashes, e->recent_created_jiffies,
             MAX_TRACKED_PATHS, &e->recent_created_next,
-            &e->recent_created_filled);
+            &e->recent_created_filled, false);
         if (created_n > WRITE_OPEN_THRESHOLD && !e->bulk_create_logged) {
           char *esc = av_log_escape(path, GFP_KERNEL);
 
@@ -2010,7 +2028,7 @@ static void av_behavior_check_openat_common(
       unsigned int in_window = sliding_window_note(
           path_hash, jiffies, WRITE_OPEN_WINDOW_MS, e->recent_path_hashes,
           e->recent_path_jiffies, MAX_TRACKED_PATHS, &e->recent_path_next,
-          &e->recent_path_filled);
+          &e->recent_path_filled, false);
 
       if (in_window > WRITE_OPEN_THRESHOLD)
         rapid = true;
@@ -2577,7 +2595,7 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
       unsigned int in_window = sliding_window_note(
           path_hash, jiffies, RENAME_WINDOW_MS, e->recent_rename_hashes,
           e->recent_rename_jiffies, MAX_TRACKED_RENAMES,
-          &e->recent_rename_next, &e->recent_rename_filled);
+          &e->recent_rename_next, &e->recent_rename_filled, false);
 
       if (in_window > RENAME_THRESHOLD)
         rapid = true;
@@ -2619,7 +2637,7 @@ void av_behavior_note_replace(pid_t pid, const char *path) {
     unsigned int in_window = sliding_window_note(
         path_hash, jiffies, REPLACE_WINDOW_MS, e->recent_replace_hashes,
         e->recent_replace_jiffies, MAX_TRACKED_REPLACES,
-        &e->recent_replace_next, &e->recent_replace_filled);
+        &e->recent_replace_next, &e->recent_replace_filled, false);
 
     if (in_window > REPLACE_THRESHOLD && !e->bulk_replace_logged) {
       char *esc = av_log_escape(path, GFP_KERNEL);
