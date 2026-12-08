@@ -137,6 +137,14 @@ jobs:
           ./scripts/config --enable CONFIG_CRYPTO_SHA256
           ./scripts/config --enable CONFIG_PROC_FS
           ./scripts/config --enable CONFIG_NET
+          # CONFIG_NET=y with CONFIG_INET=n no longer links on 6.12.121 /
+          # 6.18.67: stable backported "tcp: move __reqsk_free() out of
+          # line" without that series' prep patches, so
+          # net/core/request_sock.c (built with NET) calls __reqsk_free(),
+          # which now lives in net/ipv4/inet_connection_sock.c (built only
+          # with INET) -> "ld.lld: undefined symbol: __reqsk_free". No real
+          # distro kernel ships INET=n anyway, so enable it.
+          ./scripts/config --enable CONFIG_INET
           # av.ko probes security_bprm_check() for exec (#87/#102),
           # which is only a real, probe-able symbol with
           # CONFIG_SECURITY=y (main.c #errors without it).
