@@ -146,20 +146,24 @@
  * split lets a process evade the rapid-write kill by unlinking existing
  * files and recreating them at the same paths: the recreating opens carry
  * FMODE_CREATED and go to the log-only creation ring, while the unlink
- * side had no volume signal at all. Keep a ring of recently unlinked path
- * hashes per process; a created open whose path is still in that ring is
- * counted in a second ring, and a burst of those kills. Plain creation
- * bursts (extraction, checkout, package install) never match the unlink
- * ring, so #256's log-only treatment is unchanged. Same-path correlation
- * (rather than "creation-heavy AND unlink-heavy") is deliberate: rsync
- * --delete, git checkout and similar tools legitimately unlink and create
- * many DIFFERENT paths in one process, which must not kill.
+ * side had no volume signal at all. A created open whose directory entry
+ * was recently unlinked by the same process is counted in a second ring,
+ * and a burst of those kills. Plain creation bursts (extraction,
+ * checkout, package install) never match the unlink evidence, so #256's
+ * log-only treatment is unchanged. Same-entry correlation (rather than
+ * "creation-heavy AND unlink-heavy") is deliberate: rsync --delete, git
+ * checkout and similar tools legitimately unlink and create many
+ * DIFFERENT entries in one process, which must not kill.
  *
- * The unlink ring is MAX_TRACKED_PATHS entries, so with the kill at
- * RECREATE_THRESHOLD (>=, not >) even an all-unlinks-first burst can still
- * reach the threshold from the most recent MAX_TRACKED_PATHS unlinks. */
+ * The unlink side is recorded synchronously in the inode-level unlink
+ * probe, keyed by the resolved dentry identity and stamped with
+ * probe-time jiffies (see av_behavior_note_unlink_observed()). That is
+ * what makes the correlation independent of av_wq scheduling, of which
+ * spelling reached the entry, and of how long the workers took to run.
+ * MAX_UNLINK_OBSERVATIONS bounds the global table; exceeding it evicts
+ * the oldest observation (a false negative, never a false positive). */
 #define UNLINK_WINDOW_MS WRITE_OPEN_WINDOW_MS
-#define MAX_TRACKED_UNLINKS MAX_TRACKED_PATHS
+#define MAX_UNLINK_OBSERVATIONS 1024
 #define RECREATE_WINDOW_MS WRITE_OPEN_WINDOW_MS
 #define RECREATE_THRESHOLD WRITE_OPEN_THRESHOLD
 #define MAX_TRACKED_RECREATES RECREATE_THRESHOLD
@@ -375,30 +379,12 @@ struct av_behavior_entry {
    * emit several lines after an unlink/recreate of a counted path. */
   bool bulk_create_logged;
 
-  /* #266: distinct paths unlinked within the trailing window. A created
-   * open whose hash is still here is an unlink-then-recreate, counted in
-   * recent_recreate_* below instead of the log-only creation ring. Fed
-   * from av_behavior_check_unlink() with the worker-resolved absolute
-   * path; the open side hashes the hook-time d_path() rendering. Both are
-   * canonical absolute paths for the ordinary case, but a target reached
-   * through a symlink (or any spelling the unlink side normalizes
-   * lexically while d_path() resolves physically) fails to correlate -
-   * a false negative, never a false positive. The unlink hook is at
-   * syscall entry, so an unlink that later FAILS is recorded too; a
-   * later create at that path can then correlate. That needs a sustained
-   * burst to matter, but it is why a correlate is evidence, not proof,
-   * of a real unlink. */
-  u32 recent_unlink_hashes[MAX_TRACKED_UNLINKS];
-  unsigned long recent_unlink_jiffies[MAX_TRACKED_UNLINKS];
-  unsigned int recent_unlink_next;
-  unsigned int recent_unlink_filled;
-
-  /* #266: unlink-then-recreate ring - DISTINCT paths recreated after a
-   * recent unlink of the same path. Ring capacity == RECREATE_THRESHOLD
-   * and the kill fires at >=, because the unlink ring above can hold at
-   * most MAX_TRACKED_PATHS correlatable unlinks: requiring one more than
-   * the capacity (the ">" convention of the other rings) would be
-   * unreachable for an all-unlinks-first burst. */
+  /* #266: unlink-then-recreate ring - DISTINCT entries recreated after a
+   * recent unlink of the same directory entry. Ring capacity ==
+   * RECREATE_THRESHOLD and the kill fires at >=, because the unlink
+   * evidence table can hold many correlatable observations: requiring
+   * one more than the capacity (the ">" convention of the other rings)
+   * would be unreachable for an all-unlinks-first burst. */
   u32 recent_recreate_hashes[MAX_TRACKED_RECREATES];
   unsigned long recent_recreate_jiffies[MAX_TRACKED_RECREATES];
   unsigned int recent_recreate_next;
@@ -499,24 +485,123 @@ static unsigned int sliding_window_note(u32 hash, unsigned long now,
   return in_window + 1;
 }
 
-/* Read-only half of the same sliding-window dedup set: is `hash` already
- * present within the trailing `window_ms`? Used by #266 to ask whether a
- * created path was unlinked recently without inserting into the unlink
- * ring (inserting there would let a recreate refresh its own evidence). */
-static bool sliding_window_contains(u32 hash, unsigned long now,
-                                    unsigned int window_ms,
-                                    const u32 *hashes,
-                                    const unsigned long *jiffies_arr,
-                                    unsigned int filled) {
+/* #266 unlink observations: written synchronously by the inode-level
+ * unlink probe (atomic context, so a raw spinlock, not behavior_lock),
+ * read by the open work item. Each entry is one resolved directory entry
+ * unlinked by one process incarnation; a repeat unlink of the same entry
+ * refreshes its timestamp instead of occupying another slot (the review
+ * case: unlink/recreate 49 paths at t=0 and t=0.1, unlink them again at
+ * t=1.9 - the old timestamps must not expire while newer unlinks exist).
+ * `process_cookie` is the thread group leader's start_time, shared by
+ * every thread of the process and changed by pid reuse, so a recycled
+ * pid cannot inherit another process's evidence. */
+struct av_unlink_observation {
+  u64 identity;
+  u64 process_cookie;
+  u64 observed_ns;
+  pid_t tgid;
+};
+
+static struct av_unlink_observation unlink_observations
+    [MAX_UNLINK_OBSERVATIONS];
+static unsigned int unlink_observation_next;
+static unsigned int unlink_observation_filled;
+static DEFINE_RAW_SPINLOCK(unlink_observation_lock);
+
+#define UNLINK_WINDOW_NS ((u64)UNLINK_WINDOW_MS * NSEC_PER_MSEC)
+
+/* Hash of the resolved directory entry: superblock plus every component
+ * name from the dentry up to its filesystem root. RCU-safe (kprobe
+ * context); `dentry` itself is pinned by the caller for the duration.
+ * Returns 0 when no identity can be formed - 0 is the "unknown"
+ * sentinel, so a real hash of 0 is remapped to 1. */
+u64 av_behavior_dentry_identity(const struct dentry *dentry) {
+  const struct dentry *d = dentry;
+  u64 h;
+
+  if (!d || !d->d_sb)
+    return 0;
+
+  h = (u64)(uintptr_t)d->d_sb;
+  rcu_read_lock();
+  while (d && !IS_ROOT(d)) {
+    h = h * 0x9E3779B97F4A7C15ULL +
+        full_name_hash(NULL, d->d_name.name, d->d_name.len);
+    d = d->d_parent;
+  }
+  rcu_read_unlock();
+
+  return h ? h : 1;
+}
+
+void av_behavior_note_unlink_observed(pid_t pid, u64 process_cookie,
+                                      u64 identity, u64 observed_ns) {
+  unsigned long flags;
   unsigned int i;
 
-  for (i = 0; i < filled; i++) {
-    if (jiffies_to_msecs(now - jiffies_arr[i]) <= window_ms &&
-        hashes[i] == hash)
-      return true;
+  if (!identity)
+    return;
+
+  raw_spin_lock_irqsave(&unlink_observation_lock, flags);
+  for (i = 0; i < unlink_observation_filled; i++) {
+    struct av_unlink_observation *o = &unlink_observations[i];
+
+    if (o->identity == identity && o->tgid == pid &&
+        o->process_cookie == process_cookie) {
+      /* Refresh, never move backwards (duplicate unlink of the same
+       * entry is newer evidence for the same slot). */
+      if (o->observed_ns <= observed_ns)
+        o->observed_ns = observed_ns;
+      goto out;
+    }
   }
 
-  return false;
+  i = unlink_observation_next;
+  unlink_observation_next = (unlink_observation_next + 1) %
+                            MAX_UNLINK_OBSERVATIONS;
+  unlink_observations[i].identity = identity;
+  unlink_observations[i].process_cookie = process_cookie;
+  unlink_observations[i].observed_ns = observed_ns;
+  unlink_observations[i].tgid = pid;
+  if (unlink_observation_filled < MAX_UNLINK_OBSERVATIONS)
+    unlink_observation_filled++;
+out:
+  raw_spin_unlock_irqrestore(&unlink_observation_lock, flags);
+}
+
+/* Latest unlink observation of `identity` by this process incarnation
+ * that is not after `observed_ns` and still within the unlink window.
+ * Returns 0 when there is none. Read-only: an open must never extend
+ * unlink evidence. */
+static u64 unlink_observation_lookup(pid_t pid, u64 process_cookie,
+                                     u64 identity, u64 observed_ns) {
+  unsigned long flags;
+  u64 best = 0;
+  unsigned int i;
+
+  if (!identity)
+    return 0;
+
+  raw_spin_lock_irqsave(&unlink_observation_lock, flags);
+  for (i = 0; i < unlink_observation_filled; i++) {
+    const struct av_unlink_observation *o = &unlink_observations[i];
+
+    if (o->identity != identity || o->tgid != pid ||
+        o->process_cookie != process_cookie)
+      continue;
+    /* Require unlink observation <= open observation and a true
+     * trailing window. A stale pair whose workers happened to drain
+     * together is rejected here. */
+    if (o->observed_ns > observed_ns)
+      continue;
+    if (observed_ns - o->observed_ns > UNLINK_WINDOW_NS)
+      continue;
+    if (o->observed_ns > best)
+      best = o->observed_ns;
+  }
+  raw_spin_unlock_irqrestore(&unlink_observation_lock, flags);
+
+  return best;
 }
 
 static DEFINE_HASHTABLE(behavior_table, BEHAVIOR_BITS);
@@ -1710,10 +1795,10 @@ void av_behavior_record_exec(pid_t pid, const char *path,
       e->recent_created_next = 0;
       e->recent_created_filled = 0;
       e->bulk_create_logged = false;
-      /* #266: the unlink and unlink-then-recreate rings are per-task
-       * incarnation as well - a recycled pid must not inherit them. */
-      e->recent_unlink_next = 0;
-      e->recent_unlink_filled = 0;
+      /* #266: the unlink-then-recreate ring is per-task incarnation as
+       * well - a recycled pid must not inherit it. The global unlink
+       * observation table is keyed by process_cookie, so it needs no
+       * per-entry reset. */
       e->recent_recreate_next = 0;
       e->recent_recreate_filled = 0;
       /* #263: the replacement ring and its log flag belong to this task
@@ -1742,11 +1827,11 @@ u32 av_behavior_path_hash(const char *path) {
   return full_name_hash(NULL, path, strlen(path));
 }
 
-static void av_behavior_check_openat_common(pid_t pid, const char *path,
-                                            int flags, struct pid *target_pid,
-                                            bool sensitive, bool pseudo,
-                                            bool noise, u32 path_hash,
-                                            bool created) {
+static void av_behavior_check_openat_common(
+    pid_t pid, const char *path, int flags, struct pid *target_pid,
+    bool sensitive, bool pseudo, bool noise, u32 path_hash, bool created,
+    u64 unlink_identity, u64 process_cookie, u64 observed_ns,
+    unsigned long observed) {
   struct av_behavior_entry *e;
   bool rapid = false;
   bool recreate = false;
@@ -1773,17 +1858,18 @@ static void av_behavior_check_openat_common(pid_t pid, const char *path,
      * above still applies regardless; only the volume-based signal
      * is exempted. */
     if (created) {
-      /* #266: a created open whose path was unlinked within the window
-       * is not a fresh extraction file - it is an unlink-then-recreate,
-       * the shape #263's creation split left uncounted. Correlate it and
-       * kill on a burst; a creation that matches no recent unlink keeps
-       * the #256 log-only treatment below. */
-      if (sliding_window_contains(path_hash, jiffies, UNLINK_WINDOW_MS,
-                                  e->recent_unlink_hashes,
-                                  e->recent_unlink_jiffies,
-                                  e->recent_unlink_filled)) {
+      /* #266: a created open whose resolved directory entry was
+       * unlinked by this same process incarnation within the window is
+       * not a fresh extraction file - it is an unlink-then-recreate,
+       * the shape #263's creation split left uncounted. The evidence
+       * was recorded synchronously at the unlink probe with its
+       * observation timestamp, so worker scheduling cannot hide it and
+       * a stale unlink/open pair is rejected. A creation that matches
+       * no recent unlink keeps the #256 log-only treatment below. */
+      if (unlink_observation_lookup(pid, process_cookie, unlink_identity,
+                                    observed_ns)) {
         unsigned int recreate_n = sliding_window_note(
-            path_hash, jiffies, RECREATE_WINDOW_MS,
+            path_hash, observed, RECREATE_WINDOW_MS,
             e->recent_recreate_hashes, e->recent_recreate_jiffies,
             MAX_TRACKED_RECREATES, &e->recent_recreate_next,
             &e->recent_recreate_filled);
@@ -1797,7 +1883,7 @@ static void av_behavior_check_openat_common(pid_t pid, const char *path,
          * burst, preserving the standalone kill for writes to existing
          * files. */
         unsigned int created_n = sliding_window_note(
-            path_hash, jiffies, WRITE_OPEN_WINDOW_MS,
+            path_hash, observed, WRITE_OPEN_WINDOW_MS,
             e->recent_created_hashes, e->recent_created_jiffies,
             MAX_TRACKED_PATHS, &e->recent_created_next,
             &e->recent_created_filled);
@@ -1844,37 +1930,20 @@ void av_behavior_check_openat_preclassified(pid_t pid, const char *path,
                                             int flags, struct pid *target_pid,
                                             bool sensitive, bool pseudo,
                                             bool noise, u32 path_hash,
-                                            bool created) {
+                                            bool created, u64 unlink_identity,
+                                            u64 process_cookie, u64 observed_ns,
+                                            unsigned long observed) {
   av_behavior_check_openat_common(pid, path, flags, target_pid, sensitive,
-                                  pseudo, noise, path_hash, created);
+                                  pseudo, noise, path_hash, created,
+                                  unlink_identity, process_cookie, observed_ns,
+                                  observed);
 }
 
-void av_behavior_check_unlink(pid_t pid, const char *path,
-                              struct pid *target_pid) {
-  struct av_behavior_entry *e;
-  u32 path_hash;
-
+void av_behavior_check_unlink(const char *path, struct pid *target_pid) {
   if (path_is_pseudo_fs(path))
     return;
   if (path_is_sensitive(path))
     kill_with_reason(target_pid, path, "deletion of sensitive path");
-
-  /* #266: remember the unlink so a later created open at the same path
-   * can be classified as a recreate instead of a fresh file. Trust and
-   * cache/journal-shaped-path exemptions match every other volume-based
-   * signal - the sensitive-path kill above is unaffected. */
-  if (path_is_rapid_write_noise(path))
-    return;
-
-  path_hash = full_name_hash(NULL, path, strlen(path));
-  mutex_lock(&behavior_lock);
-  e = get_or_create_entry(pid);
-  if (e && !e->trusted)
-    sliding_window_note(path_hash, jiffies, UNLINK_WINDOW_MS,
-                        e->recent_unlink_hashes, e->recent_unlink_jiffies,
-                        MAX_TRACKED_UNLINKS, &e->recent_unlink_next,
-                        &e->recent_unlink_filled);
-  mutex_unlock(&behavior_lock);
 }
 
 /* ---- exec identity: the self-delete heuristic (#230) ----

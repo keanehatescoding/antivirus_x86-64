@@ -71,6 +71,7 @@
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
 #include <linux/init.h>
+#include <linux/jiffies.h>
 #include <linux/kdev_t.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
@@ -1710,8 +1711,20 @@ static int handler_pre_inode_unlink(struct kprobe *p, struct pt_regs *regs) {
       (const struct inode *)regs_get_kernel_argument(regs, 0);
   struct dentry *dentry = (struct dentry *)regs_get_kernel_argument(regs, 1);
 
-  if (dentry)
+  if (dentry) {
     schedule_selfdel_work(dir, dentry, false);
+    /* #266: record the unlink observation HERE, synchronously, on the
+     * entry the kernel resolved - before any later open can queue its
+     * work item. Deferring this to av_wq let an open that recreated the
+     * path run its check before the unlink worker had recorded anything;
+     * it also made correlation depend on two workers agreeing on a
+     * pathname rendering. Kernel threads have no behavior entry and
+     * opens from them are filtered, so skip them. */
+    if (!(current->flags & PF_KTHREAD))
+      av_behavior_note_unlink_observed(
+          task_tgid_nr(current), current->group_leader->start_time,
+          av_behavior_dentry_identity(dentry), ktime_get_ns());
+  }
   return 0;
 }
 
@@ -1874,6 +1887,16 @@ struct av_fileopen_obs {
    * do not set FMODE_CREATED for nonexclusive creates (cifs on 6.17+). */
   bool entry_negative;
   u32 path_hash;
+  /* #266 correlation inputs, frozen at observation time: the resolved
+   * directory entry's identity, the thread group's start_time (shared by
+   * all its threads, changed by pid reuse) and probe-time timestamps
+   * (monotonic ns for exact unlink/open ordering, jiffies for the
+   * recreate ring). The worker must correlate against what was
+   * observed, not against when it happened to run. */
+  u64 unlink_identity;
+  u64 process_cookie;
+  u64 observed_ns;
+  unsigned long observed;
   bool has_file;
 };
 
@@ -1896,6 +1919,10 @@ struct av_fileopen_work {
    * late-set atomic-open creation (see av_finish_open_creates_late()). */
   bool created;
   u32 path_hash; /* rapid-write sliding-window key from the entry path */
+  u64 unlink_identity; /* #266: resolved dentry identity at entry */
+  u64 process_cookie;  /* #266: thread group leader start_time */
+  u64 observed_ns;     /* #266: probe-time monotonic timestamp */
+  unsigned long observed; /* #266: probe-time jiffies for the recreate ring */
   struct path path; /* pinned with path_get() in the entry handler, released
                      * in av_fileopen_work_fn(); d_path()'d there only for
                      * the log line and the rapid-write hash */
@@ -1946,7 +1973,9 @@ static void av_fileopen_work_fn(struct work_struct *w) {
   av_behavior_check_openat_preclassified(fw->pid, abs_path, fw->flags,
                                          fw->target_pid, sensitive,
                                          fw->pseudo, fw->noise,
-                                         fw->path_hash, fw->created);
+                                         fw->path_hash, fw->created,
+                                         fw->unlink_identity, fw->process_cookie,
+                                         fw->observed_ns, fw->observed);
   kfree(buf);
   path_put(&fw->path);
   put_pid(fw->target_pid);
@@ -2089,6 +2118,17 @@ static int entry_file_open(struct kretprobe_instance *ri,
     kfree(buf);
   }
 
+  /* #266: freeze the unlink-correlation inputs while this open is still
+   * the one the kernel observed. The identity comes from the resolved
+   * dentry (never a lexical rendering of the name), and the timestamp is
+   * probe time, so a worker that runs late still compares against when
+   * the unlink and the open actually happened. group_leader's start_time
+   * is shared by every thread of the process and differs on pid reuse. */
+  obs->unlink_identity = av_behavior_dentry_identity(path->dentry);
+  obs->process_cookie = current->group_leader->start_time;
+  obs->observed_ns = ktime_get_ns();
+  obs->observed = jiffies;
+
   /* Borrow the file pointer only. The open itself holds the file (and
    * therefore its path/vfsmount) until the probed function returns, so no
    * reference of ours can outlive the return handler on unload. The exit
@@ -2228,6 +2268,10 @@ static int exit_file_open(struct kretprobe_instance *ri,
   else
     fw->created = obs->created;
   fw->path_hash = obs->path_hash;
+  fw->unlink_identity = obs->unlink_identity;
+  fw->process_cookie = obs->process_cookie;
+  fw->observed_ns = obs->observed_ns;
+  fw->observed = obs->observed;
   INIT_WORK(&fw->work, av_fileopen_work_fn);
   queue_work(av_wq, &fw->work);
   return 0;
@@ -2488,9 +2532,6 @@ static void av_unregister_open_probe(void) {
 struct av_unlink_work {
   struct work_struct work;
   struct pid *target_pid;
-  pid_t tgid; /* thread group, captured in the calling process - the work
-               * item runs on a kworker, where current is not the caller.
-               * behavior.c keys every per-process heuristic by tgid. */
   struct path base; /* dfd resolved at kprobe time - see
                      * resolve_dfd_path(). For plain unlink() (no
                      * dfd arg) this is always the cwd capture, same
@@ -2512,7 +2553,7 @@ static void av_unlink_work_fn(struct work_struct *w) {
   }
 
   resolve_absolute_path(uw->path, &uw->base, abs_path, PATH_MAX);
-  av_behavior_check_unlink(uw->tgid, abs_path, uw->target_pid);
+  av_behavior_check_unlink(abs_path, uw->target_pid);
 
   kfree(abs_path);
   path_put(&uw->base);
@@ -2561,7 +2602,6 @@ static int schedule_unlink_work(const char __user *user_path, int dfd) {
   }
 
   uw->target_pid = get_task_pid(current, PIDTYPE_PID);
-  uw->tgid = task_tgid_nr(current);
   INIT_WORK(&uw->work, av_unlink_work_fn);
   queue_work(av_wq, &uw->work);
 

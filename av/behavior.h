@@ -17,10 +17,13 @@
  *      on either end - see av_behavior_check_rename() below
  *
  * All per-PROCESS state lives in a single mutex-protected hashtable,
- * since (unlike sigtable.c, which is read/written from arbitrary
- * process contexts) every access here now happens from workqueue
- * context only - the atomic kprobe handlers in main.c do nothing but
- * copy a path string and schedule work.
+ * since every access to it happens from workqueue context only - the
+ * atomic kprobe handlers in main.c do nothing but copy a path string
+ * and schedule work. The one exception is the unlink-observation table
+ * used for #266 correlation: it is a small raw-spinlock-protected ring
+ * written directly by the inode-level unlink probe, because ordering
+ * the unlink before a later open cannot be left to workqueue
+ * scheduling. See av_behavior_note_unlink_observed().
  *
  * IMPORTANT: every `pid_t pid` below is a tgid (thread-group/process
  * ID, i.e. what `ps` calls PID), NOT the individual calling thread's
@@ -91,6 +94,28 @@ bool av_behavior_path_is_pseudo_fs(const char *path);
 bool av_behavior_path_is_rapid_write_noise(const char *path);
 u32 av_behavior_path_hash(const char *path);
 
+/* #266 unlink-then-recreate correlation. The identity is a hash of the
+ * directory entry the kernel resolved - the superblock plus every name
+ * from the dentry up to its filesystem root - so two spellings that reach
+ * the same entry (a symlinked directory, "..", a bind mount) agree, and
+ * two different entries that only LOOK the same lexically (unlink of
+ * /a/link/../f0 removing /b/f0, followed by creation of /a/f0) do not.
+ * Callable from the atomic inode-level unlink probe and from the open
+ * kretprobe entry handler; returns 0 when no identity can be formed. */
+u64 av_behavior_dentry_identity(const struct dentry *dentry);
+
+/* Record an unlink observation from security_inode_unlink(), in ATOMIC
+ * context, at the moment the kernel resolved the entry. Doing this here
+ * rather than in the deferred unlink work item is what guarantees a
+ * creating open can match an unlink that happened earlier in the same
+ * process regardless of workqueue scheduling; `observed_ns` is a
+ * probe-time monotonic timestamp, not worker time. `pid` is the tgid and
+ * `process_cookie` the thread group's start_time, so pid reuse cannot
+ * alias two processes. A repeated unlink of the same entry refreshes its
+ * timestamp. */
+void av_behavior_note_unlink_observed(pid_t pid, u64 process_cookie,
+                                      u64 identity, u64 observed_ns);
+
 /* If the open is write-intent (flags indicate O_WRONLY/O_RDWR/O_CREAT/
  * O_TRUNC), update the sliding-window counter and check the sensitive-path
  * list, killing target_pid and logging if either heuristic trips - UNLESS
@@ -107,27 +132,33 @@ u32 av_behavior_path_hash(const char *path);
  * FMODE_CREATED bit: opens that created a new file go into a separate
  * window that logs bulk creation instead of killing (#256), since
  * tar/unzip/rpm/git extraction creates hundreds of new files - UNLESS
- * the same path was unlinked within the window, in which case the open
- * is counted as an unlink-then-recreate and a burst kills (#266). This is the
- * only open-driven entry point: the write-intent kretprobe supplies every
- * classification, including the FMODE_CREATED bit. `pid` is the tgid. */
+ * the same directory entry was unlinked within the window, in which case
+ * the open is counted as an unlink-then-recreate and a burst kills
+ * (#266). `unlink_identity` is av_behavior_dentry_identity() of the
+ * opened entry, `process_cookie` the opening thread group's start_time,
+ * `observed_ns` the probe-time monotonic timestamp used to order the
+ * unlink against this open, and `observed` probe-time jiffies for the
+ * recreate window - all captured at kretprobe entry so a late worker
+ * still correlates against what was observed, not against whenever it
+ * happened to run. This is the only open-driven entry point:
+ * the write-intent kretprobe supplies every classification, including
+ * the FMODE_CREATED bit. `pid` is the tgid. */
 void av_behavior_check_openat_preclassified(pid_t pid, const char *path,
                                             int flags, struct pid *target_pid,
                                             bool sensitive, bool pseudo,
                                             bool noise, u32 path_hash,
-                                            bool created);
+                                            bool created, u64 unlink_identity,
+                                            u64 process_cookie, u64 observed_ns,
+                                            unsigned long observed);
 
 /* Called from the unlink/unlinkat work handler. Kills target_pid if
  * `path` (the normalized absolute target) is on the sensitive-path
- * list. Trust status does NOT exempt this check. Also records the
- * unlink in the per-process sliding window so a later created open at
- * the same path is classified as an unlink-then-recreate (#266) rather
- * than a fresh file - see av_behavior_check_openat_preclassified().
- * `pid` is the tgid; path-shaped cache/journal noise is skipped for the
- * volume signal only. The self-delete heuristic is not here: it is
- * decided on the resolved dentry, see av_behavior_exec_ident_match(). */
-void av_behavior_check_unlink(pid_t pid, const char *path,
-                              struct pid *target_pid);
+ * list. Trust status does NOT exempt this check. The unlink-then-
+ * recreate evidence is NOT recorded here: it is captured synchronously
+ * in the inode-level probe, see av_behavior_note_unlink_observed().
+ * The self-delete heuristic is not here either: it is decided on the
+ * resolved dentry, see av_behavior_exec_ident_match(). */
+void av_behavior_check_unlink(const char *path, struct pid *target_pid);
 
 /* Self-delete detection on exec identity (see the comment above
  * struct av_exec_ident in behavior.c). The first three run in kprobe

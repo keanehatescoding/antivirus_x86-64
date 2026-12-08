@@ -375,21 +375,31 @@ Two evasion shapes follow from that split:
    `.tmp -> fN` because the new basename is shorter. No unlink is needed.
 
 The reversed order of shape 1 - **unlink then recreate at the same
-path** - is detected since #266. `behavior.c` keeps a per-process ring of
-recently unlinked path hashes; a created open whose path is still in that
-ring is counted as a recreate instead of a fresh file, and
-`RECREATE_THRESHOLD` distinct same-path recreates inside the window kill
-with `reason="rapid unlink-and-recreate (possible ransomware pattern)"`.
-Plain creation bursts never match the unlink ring, so extraction keeps
-the #256 log-only treatment, and unlinking many files while creating many
-**different** ones (rsync --delete, git checkout) does not kill because
-the correlation is per path. Correlation hashes two renderings of the
-name - the unlink worker's lexically normalized absolute path and the
-open hook's `d_path()` - so a spelling that differs between them (a
-target reached through a symlink, a path truncated at `PATH_MAX`) fails
-to correlate: a false negative, never a false positive. The unlink ring
-holds `MAX_TRACKED_PATHS` entries, so an all-unlinks-first burst can
-still correlate only its most recent enqueues.
+path** - is detected since #266. The inode-level unlink probe records
+the resolved directory entry's identity (superblock plus every
+component name from the dentry up to its filesystem root) together with
+the observation timestamp, synchronously at unlink time; a created open
+whose identity matches, for the same process incarnation, is counted as
+a recreate instead of a fresh file, and `RECREATE_THRESHOLD` distinct
+same-entry recreates inside the window kill with
+`reason="rapid unlink-and-recreate (possible ransomware pattern)"`.
+Plain creation bursts never match the unlink evidence, so extraction
+keeps the #256 log-only treatment, and unlinking many files while
+creating many **different** ones (rsync --delete, git checkout) does not
+kill because the correlation is per directory entry. Because the
+identity is the entry the kernel resolved - not a lexical rendering of
+the name - a symlinked directory, `..`, or a bind mount correlates on
+what was actually removed, and a later creation of a merely
+similar-looking path does not. The open is also required to have been
+observed after the unlink and within the window, so workers draining a
+stale backlog together cannot correlate old unlinks with new opens.
+The evidence table is bounded and a hash collision is possible, so a
+correlation can be missed (or, with vanishing probability, spurious):
+this is volume evidence, not proof - the probe runs before the
+filesystem's `->unlink()` and an unlink that later fails is recorded
+too. The table holds `MAX_UNLINK_OBSERVATIONS` entries; a flood of
+unrelated unlinks can evict evidence before its recreate is seen, which
+is a false negative.
 
 Create-then-unlink remains an accepted gap for the kill path: it still
 needs a signal beyond simple event counting.

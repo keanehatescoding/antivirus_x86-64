@@ -53,9 +53,10 @@ if ! dmesg -c >/dev/null 2>&1; then
 fi
 
 WORK="$(mktemp -d /tmp/av_bulk_write.XXXXXX)" || exit 1
-# Physical path: #266 correlates the unlink-side path with the open-side
-# d_path(), which resolves symlinks. A symlinked /tmp would make the two
-# spellings differ and silently defeat the correlation assertions.
+# Physical path: stable absolute names for the log/dmesg assertions and the
+# sensitive-path checks. #266 correlation itself is by resolved directory
+# entry identity, so it no longer depends on the two sides rendering the
+# same spelling.
 WORK="$(cd "$WORK" && pwd -P)" || exit 1
 AVD_PID=""
 AV_LOADED=0
@@ -130,7 +131,9 @@ int main(int argc, char **argv) {
       snprintf(p, sizeof(p), "%s/f%d", argv[1], i);
       if (unlink(p) != 0) return 4;
       fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-      if (fd >= 0) { (void)!write(fd, "x", 1); close(fd); }
+      if (fd < 0) return 6; /* required creation failed: not a completed workload */
+      (void)!write(fd, "x", 1);
+      close(fd);
       usleep(10000);
     }
     return 0;
@@ -147,7 +150,9 @@ int main(int argc, char **argv) {
       int fd;
       snprintf(p, sizeof(p), "%s/x%d", argv[1], i);
       fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-      if (fd >= 0) { (void)!write(fd, "x", 1); close(fd); }
+      if (fd < 0) return 6; /* required creation failed: not a completed workload */
+      (void)!write(fd, "x", 1);
+      close(fd);
       usleep(10000);
     }
     return 0;
