@@ -14,6 +14,7 @@
 #ifndef AV_CONTROL_PARSE_H
 #define AV_CONTROL_PARSE_H
 
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stddef.h>
@@ -63,17 +64,27 @@ static inline int quarantine_id_valid(const char *id) {
 
 /*
  * Strict VERDICTS RECENT count parsing for handle_control_line():
- * strtoul() + (end == arg || *end != '\0') rejection of empty,
- * non-numeric, and trailing-garbage inputs. Returns 1 with *nout set
- * when the input would be accepted, 0 when handle_control_line()
- * must reply "malformed VERDICTS RECENT".
+ * decimal digits only - no leading whitespace, no sign (strtoul() would
+ * otherwise accept " 5", "+5" and "-1", the last wrapping to ULONG_MAX),
+ * no trailing garbage, and out-of-range values (ERANGE) rejected rather
+ * than silently saturated. Returns 1 with *nout set when the input would
+ * be accepted, 0 when handle_control_line() must reply
+ * "malformed VERDICTS RECENT". errno is preserved.
  */
 static inline int parse_verdicts_count(const char *arg, unsigned long *nout) {
     char *end;
-    unsigned long n = strtoul(arg, &end, 10);
+    unsigned long n;
+    int saved_errno = errno;
 
-    if (end == arg || *end != '\0')
+    if (!isdigit((unsigned char)arg[0]))
         return 0;
+    errno = 0;
+    n = strtoul(arg, &end, 10);
+    if (end == arg || *end != '\0' || errno == ERANGE) {
+        errno = saved_errno;
+        return 0;
+    }
+    errno = saved_errno;
     if (nout)
         *nout = n;
     return 1;

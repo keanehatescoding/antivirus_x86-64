@@ -137,20 +137,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     memcpy(str, data, size);
     str[size] = '\0';
     ok = parse_verdicts_count(str, &n);
-    /* Independent grammar, written without strtoul(): optional leading
-     * whitespace, optional sign, one or more digits, nothing after. Both
-     * directions are checked, so a parser that rejects every argument
-     * (or accepts garbage) fails on the plain-number seeds too. */
+    /* Independent grammar, written without strtoul(): one or more
+     * decimal digits and nothing else - no leading whitespace, no sign
+     * (strtoul() would turn "-1" into ULONG_MAX), and no value that does
+     * not fit in an unsigned long. Both directions are checked, so a
+     * parser that rejects every argument (or accepts garbage) fails on
+     * the plain-number seeds too. */
     {
       const char *p = str;
       size_t digits = 0;
       unsigned long v = 0;
-      int negative = 0, overflow = 0;
+      int overflow = 0;
 
-      while (*p == ' ' || (*p >= '\t' && *p <= '\r'))
-        p++;
-      if (*p == '+' || *p == '-')
-        negative = *p++ == '-';
       for (; *p >= '0' && *p <= '9'; p++, digits++) {
         unsigned digit = (unsigned)(*p - '0');
 
@@ -161,15 +159,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             v = v * 10 + digit;
         }
       }
-      REQUIRE(ok == (digits > 0 && *p == '\0'));
-      if (ok) {
-        /* Out of range saturates to the maximum (the sign is not applied
-         * then); a minus sign otherwise negates modulo 2^N. */
-        unsigned long expected = overflow ? (unsigned long)-1
-                                          : (negative ? 0UL - v : v);
-
-        REQUIRE(n == expected);
-      }
+      REQUIRE(ok == (digits > 0 && *p == '\0' && !overflow));
+      if (ok)
+        REQUIRE(n == v);
     }
     break;
   }
