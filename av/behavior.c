@@ -1845,13 +1845,24 @@ static void behavior_gc_fn(struct work_struct *w) {
       removed++;
     } else if (e->start_time != 0 && e->start_time != cur_start) {
       /* PID recycled since this entry's last exec - start clean so the
-       * new occupant is never judged on the previous process's activity. */
+       * new occupant is never judged on the previous process's activity.
+       * Reset every incarnation-owned ring, not just path/rename: the
+       * created, recreate and replace rings (and their log flags) belong
+       * to the previous incarnation too, as in av_behavior_record_exec(). */
       e->start_time = cur_start;
       e->exec_path[0] = '\0';
       e->exec_dentry = NULL;
       e->trusted = false;
       e->recent_path_next = 0;
       e->recent_path_filled = 0;
+      e->recent_created_next = 0;
+      e->recent_created_filled = 0;
+      e->bulk_create_logged = false;
+      e->recent_recreate_next = 0;
+      e->recent_recreate_filled = 0;
+      e->recent_replace_next = 0;
+      e->recent_replace_filled = 0;
+      e->bulk_replace_logged = false;
       e->recent_rename_next = 0;
       e->recent_rename_filled = 0;
     }
@@ -1971,13 +1982,30 @@ static void av_behavior_check_openat_common(
   mutex_lock(&behavior_lock);
   e = get_or_create_entry(pid);
   /* A task that reused this pid before an exec or GC pass must not
-   * inherit the previous task's recreate ring (same non-zero guard as
-   * behavior_gc_fn). */
-  if (e && process_cookie && e->start_time &&
-      e->start_time != process_cookie) {
+   * inherit the previous task's state. e->start_time == 0 (entry created
+   * before any exec recorded a cookie) counts as a mismatch too, so the
+   * first nonzero process_cookie initializes it instead of leaving the
+   * entry permanently unguarded. On an incarnation change, reset the
+   * same state av_behavior_record_exec() resets: exec identity and trust
+   * (a recycled pid must not inherit a trusted binary's exemption) plus
+   * every sliding-window ring and its one-shot log flag. */
+  if (e && process_cookie && e->start_time != process_cookie) {
     e->start_time = process_cookie;
+    e->exec_path[0] = '\0';
+    e->exec_dentry = NULL;
+    e->trusted = false;
+    e->recent_path_next = 0;
+    e->recent_path_filled = 0;
+    e->recent_created_next = 0;
+    e->recent_created_filled = 0;
+    e->bulk_create_logged = false;
     e->recent_recreate_next = 0;
     e->recent_recreate_filled = 0;
+    e->recent_replace_next = 0;
+    e->recent_replace_filled = 0;
+    e->bulk_replace_logged = false;
+    e->recent_rename_next = 0;
+    e->recent_rename_filled = 0;
   }
   if (e && !e->trusted && !noise) {
     /* Rapid-write counting is skipped ENTIRELY for a trusted
