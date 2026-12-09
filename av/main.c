@@ -818,11 +818,15 @@ struct av_work {
                     * av_behavior_record_exec() keys behavior state by
                     * process rather than by the individual thread that
                     * happened to call execve(). */
-  u64 start_time;  /* current->start_time, captured here while still
-                    * running in the exec'ing task's own context - see
-                    * av_behavior_record_exec()'s comment for why this
+  u64 start_time;  /* thread-group leader's start_time
+                    * (current->group_leader->start_time, the same cookie
+                    * the open/unlink probes capture), captured here while
+                    * still running in the exec'ing task's own context -
+                    * see av_behavior_record_exec()'s comment for why this
                     * is needed to distinguish a genuine pid reuse from
-                    * the same process exec'ing again. */
+                    * the same process exec'ing again. A non-leader thread
+                    * exec'ing takes over the former leader's start_time,
+                    * so the leader's value is the one later opens see. */
   struct file *file; /* bprm->file - the file the kernel itself opened
                       * for this exec - pinned with get_file() in
                       * handler_pre_bprm_check() (a refcount bump,
@@ -1579,7 +1583,7 @@ static int handler_pre_bprm_check(struct kprobe *p, struct pt_regs *regs) {
   aw->file = get_file(bprm->file);
   aw->target_pid = get_task_pid(current, PIDTYPE_PID);
   aw->tgid = task_tgid_nr(current);
-  aw->start_time = current->start_time;
+  aw->start_time = current->group_leader->start_time;
   aw->fail_closed = atomic_read(&av_daemon_fail_closed);
   INIT_WORK(&aw->work, av_work_fn);
   queue_work(av_wq, &aw->work);
@@ -1745,13 +1749,14 @@ static int handler_pre_inode_unlink(struct kprobe *p, struct pt_regs *regs) {
 struct av_replace_work {
   struct work_struct work;
   pid_t tgid;
+  u64 process_cookie; /* renaming thread group's leader start_time */
   char *path; /* PATH_MAX, dentry_path_raw() fallback */
 };
 
 static void av_replace_work_fn(struct work_struct *w) {
   struct av_replace_work *rw = container_of(w, struct av_replace_work, work);
 
-  av_behavior_note_replace(rw->tgid, rw->path);
+  av_behavior_note_replace(rw->tgid, rw->path, rw->process_cookie);
   kfree(rw->path);
   kfree(rw);
   av_work_release();
@@ -1785,6 +1790,7 @@ static void schedule_replace_work(struct dentry *dentry) {
     memmove(rw->path, p, strlen(p) + 1);
 
   rw->tgid = task_tgid_nr(current);
+  rw->process_cookie = current->group_leader->start_time;
   INIT_WORK(&rw->work, av_replace_work_fn);
   queue_work(av_wq, &rw->work);
 }
@@ -1987,6 +1993,31 @@ static void av_fileopen_work_fn(struct work_struct *w) {
   av_work_release();
 }
 
+#ifndef VBOXSF_SUPER_MAGIC
+#define VBOXSF_SUPER_MAGIC 0x786f4256
+#endif
+#ifndef CIFS_SUPER_MAGIC
+#define CIFS_SUPER_MAGIC 0xFF534D42
+#endif
+
+/* True when a finish_open() entry could still be classified as a creation
+ * at return time by av_finish_open_creates_late(): v9fs and vboxsf set
+ * FMODE_CREATED only after finish_open() returns, so at entry neither
+ * FMODE_CREATED nor (on 6.12 9p dotl, which enters with a positive dentry)
+ * a negative dentry reveals it. Used only to decide whether to freeze the
+ * unlink snapshot at entry; the snapshot is consumed by the worker only
+ * when the return handler confirms creation, so existing-file opens on
+ * these filesystems still take the existing-file path. */
+static bool av_finish_open_may_create_late(const struct path *path,
+                                            unsigned int flags) {
+  unsigned long magic;
+
+  if (!(flags & O_CREAT) || !path->dentry || !path->dentry->d_sb)
+    return false;
+  magic = path->dentry->d_sb->s_magic;
+  return magic == V9FS_MAGIC || magic == VBOXSF_SUPER_MAGIC;
+}
+
 /* Entry half for whichever kretprobe won at load:
  *  security_file_open(file, cred): argument 0 is the file. do_dentry_open()
  *      has already set file->f_path before the LSM call, so use it.
@@ -2137,9 +2168,17 @@ static int entry_file_open(struct kretprobe_instance *ri,
    * entry would otherwise erase the evidence this open needs by the
    * time its worker runs. Doing the scan only for a possible creation
    * keeps it off the common write-intent path. The worker still does a
-   * fallback lookup for creates only learned at return time. */
+   * fallback lookup for creates only learned at return time. finish_open()
+   * opens that may be classified as creates only at return (9p/vboxsf set
+   * FMODE_CREATED after finish_open() returns, with a positive dentry at
+   * entry on 6.12 dotl) are included here too: without the entry-time
+   * freeze, a later unlink refreshing the slot before the worker runs
+   * would make the fallback lookup reject the newer timestamp. The frozen
+   * value is used only when the return handler confirms creation. */
   obs->unlink_observed_ns = 0;
-  if ((file->f_mode & FMODE_CREATED) || obs->entry_negative)
+  if ((file->f_mode & FMODE_CREATED) || obs->entry_negative ||
+      (get_kretprobe(ri) == &kr_file_open_finish &&
+       av_finish_open_may_create_late(path, flags)))
     obs->unlink_observed_ns = av_behavior_unlink_observation_lookup(
         task_tgid_nr(current), obs->process_cookie, obs->unlink_identity,
         obs->observed_ns);
@@ -2176,12 +2215,6 @@ static int entry_file_open(struct kretprobe_instance *ri,
  * for cifs. Other atomic_open users (NFS, ceph, gfs2, fuse) set FMODE_CREATED
  * before finish_open() and can reach it for existing files, so they keep
  * relying on the flag. */
-#ifndef VBOXSF_SUPER_MAGIC
-#define VBOXSF_SUPER_MAGIC 0x786f4256
-#endif
-#ifndef CIFS_SUPER_MAGIC
-#define CIFS_SUPER_MAGIC 0xFF534D42
-#endif
 static bool av_finish_open_creates_late(const struct file *file, int flags,
                                         bool entry_negative) {
   const struct dentry *d = file->f_path.dentry;
@@ -2658,6 +2691,10 @@ struct av_rename_work {
   pid_t pid;            /* tgid, not thread pid - behavior.c keys by thread
                          * group, so the rename counter is shared across a
                          * process's threads, like every other heuristic. */
+  u64 process_cookie;   /* renaming thread group's leader start_time,
+                         * captured at probe time like the open probe's:
+                         * initializes/validates the entry incarnation in
+                         * behavior.c (see av_behavior_check_rename()). */
   struct path old_base; /* olddfd resolved at kprobe time (AT_FDCWD
                          * for rename(), which has no dfd args of
                          * its own). old_base/new_base are
@@ -2700,7 +2737,8 @@ static void av_rename_work_fn(struct work_struct *w) {
 
   resolve_absolute_path(rw->oldpath, &rw->old_base, abs_old, PATH_MAX);
   resolve_absolute_path(rw->newpath, &rw->new_base, abs_new, PATH_MAX);
-  av_behavior_check_rename(rw->pid, abs_old, abs_new, rw->target_pid);
+  av_behavior_check_rename(rw->pid, abs_old, abs_new, rw->target_pid,
+                           rw->process_cookie);
 
   kfree(abs_new);
   kfree(abs_old);
@@ -2770,6 +2808,7 @@ static int schedule_rename_work(const char __user *user_oldpath, int olddfd,
   }
 
   rw->pid = task_tgid_nr(current);
+  rw->process_cookie = current->group_leader->start_time;
   rw->target_pid = get_task_pid(current, PIDTYPE_PID);
   INIT_WORK(&rw->work, av_rename_work_fn);
   queue_work(av_wq, &rw->work);

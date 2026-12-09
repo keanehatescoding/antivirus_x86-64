@@ -518,10 +518,13 @@ static unsigned int sliding_window_note(u64 hash, unsigned long now,
   if (anchor - now > window_jiffies)
     return 0;
 
-  /* Recreate ring: refreshed repeats leave the cursor behind, so the
-   * cursor slot can hold live evidence while expired slots exist. Prefer
-   * an expired slot over overwriting a live one. */
-  if (refresh_on_repeat && *filled == cap) {
+  /* The cursor can point at a live entry while expired slots exist:
+   * recreate repeats refresh timestamps in place, and probe-time
+   * timestamps (created/write rings) can leave the longest-lived entry
+   * at the cursor after out-of-order processing. Prefer an expired slot
+   * over overwriting a live one, for every ring; repeat entries are
+   * still refreshed only when refresh_on_repeat. */
+  if (*filled == cap) {
     for (i = 0; i < cap; i++) {
       unsigned int s = (*next + i) % cap;
 
@@ -1957,6 +1960,68 @@ u32 av_behavior_path_hash(const char *path) {
   return full_name_hash(NULL, path, strlen(path));
 }
 
+/* A deferred worker's captured cookie is only still valid while the
+ * TGID it was captured from is alive with that same start_time. If the
+ * process exited and its pid was reused before the worker ran, applying
+ * the saved event would modify the new occupant's entry (and, via the
+ * incarnation reset below, clear its rings/trust). A current event for
+ * the new occupant carries the new cookie and passes. No cookie (0)
+ * means the caller captured no identity - nothing to validate. */
+static bool process_cookie_current(pid_t pid, u64 cookie) {
+  struct pid *p;
+  struct task_struct *task;
+  u64 cur_start = 0;
+  bool alive;
+
+  if (!cookie)
+    return true;
+
+  rcu_read_lock();
+  p = find_vpid(pid);
+  task = p ? pid_task(p, PIDTYPE_TGID) : NULL;
+  if (task)
+    cur_start = READ_ONCE(task->start_time);
+  alive = (task != NULL);
+  rcu_read_unlock();
+  return alive && cur_start == cookie;
+}
+
+/* Bring `e` (under behavior_lock) under `cookie`'s incarnation. A zero
+ * recorded cookie means no exec/open/rename/replace path has claimed
+ * this entry yet: initialize it WITHOUT clearing, preserving activity
+ * recorded before the first cookie-bearing event - there is no trust or
+ * exec identity to inherit in that state, because only
+ * av_behavior_record_exec() sets those, and it sets start_time too. A
+ * differing nonzero cookie is a verified incarnation change (callers
+ * validate it against the live task first): reset the same state
+ * av_behavior_record_exec() resets - exec identity and trust (a recycled
+ * pid must not inherit a trusted binary's exemption) plus every
+ * sliding-window ring and its one-shot log flag. */
+static void entry_begin_incarnation(struct av_behavior_entry *e, u64 cookie) {
+  if (!e || !cookie || e->start_time == cookie)
+    return;
+  if (e->start_time == 0) {
+    e->start_time = cookie;
+    return;
+  }
+  e->start_time = cookie;
+  e->exec_path[0] = '\0';
+  e->exec_dentry = NULL;
+  e->trusted = false;
+  e->recent_path_next = 0;
+  e->recent_path_filled = 0;
+  e->recent_created_next = 0;
+  e->recent_created_filled = 0;
+  e->bulk_create_logged = false;
+  e->recent_recreate_next = 0;
+  e->recent_recreate_filled = 0;
+  e->recent_replace_next = 0;
+  e->recent_replace_filled = 0;
+  e->bulk_replace_logged = false;
+  e->recent_rename_next = 0;
+  e->recent_rename_filled = 0;
+}
+
 static void av_behavior_check_openat_common(
     pid_t pid, const char *path, int flags, struct pid *target_pid,
     bool sensitive, bool pseudo, bool noise, u32 path_hash, bool created,
@@ -1979,34 +2044,16 @@ static void av_behavior_check_openat_common(
   if (pseudo)
     return;
 
+  /* Reject a deferred open from a previous incarnation of this pid: the
+   * saved event must not modify the current occupant's entry. A current
+   * open carries the live cookie and passes; entry_begin_incarnation()
+   * then resets state only on a verified incarnation change. */
+  if (!process_cookie_current(pid, process_cookie))
+    return;
+
   mutex_lock(&behavior_lock);
   e = get_or_create_entry(pid);
-  /* A task that reused this pid before an exec or GC pass must not
-   * inherit the previous task's state. e->start_time == 0 (entry created
-   * before any exec recorded a cookie) counts as a mismatch too, so the
-   * first nonzero process_cookie initializes it instead of leaving the
-   * entry permanently unguarded. On an incarnation change, reset the
-   * same state av_behavior_record_exec() resets: exec identity and trust
-   * (a recycled pid must not inherit a trusted binary's exemption) plus
-   * every sliding-window ring and its one-shot log flag. */
-  if (e && process_cookie && e->start_time != process_cookie) {
-    e->start_time = process_cookie;
-    e->exec_path[0] = '\0';
-    e->exec_dentry = NULL;
-    e->trusted = false;
-    e->recent_path_next = 0;
-    e->recent_path_filled = 0;
-    e->recent_created_next = 0;
-    e->recent_created_filled = 0;
-    e->bulk_create_logged = false;
-    e->recent_recreate_next = 0;
-    e->recent_recreate_filled = 0;
-    e->recent_replace_next = 0;
-    e->recent_replace_filled = 0;
-    e->bulk_replace_logged = false;
-    e->recent_rename_next = 0;
-    e->recent_rename_filled = 0;
-  }
+  entry_begin_incarnation(e, process_cookie);
   if (e && !e->trusted && !noise) {
     /* Rapid-write counting is skipped ENTIRELY for a trusted
      * process (see behavior.h) or a cache/journal-shaped path -
@@ -2608,7 +2655,8 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
 }
 
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
-                              const char *newpath, struct pid *target_pid) {
+                              const char *newpath, struct pid *target_pid,
+                              u64 process_cookie) {
   struct av_behavior_entry *e;
   bool sensitive;
   bool rapid = false;
@@ -2630,9 +2678,11 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
    * Checked on BOTH ends: a rename touching /proc, /sys, or /dev on either side
    * isn't a meaningful signal for that heuristic. This only gates the
    * rapid-rename counter below, never the sensitive-path check above. */
-  if (is_extension_append_rename(oldpath, newpath)) {
+  if (is_extension_append_rename(oldpath, newpath) &&
+      process_cookie_current(pid, process_cookie)) {
     mutex_lock(&behavior_lock);
     e = get_or_create_entry(pid);
+    entry_begin_incarnation(e, process_cookie);
     if (e && !e->trusted && !path_is_pseudo_fs(oldpath) &&
         !path_is_pseudo_fs(newpath) && !path_is_rapid_write_noise(oldpath) &&
         !path_is_rapid_write_noise(newpath)) {
@@ -2674,16 +2724,20 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
  * Trusted / pseudo-fs / noise exemptions match the other volume-based
  * signals; this function has no kill path of any kind, so losing an event
  * under pressure is acceptable. */
-void av_behavior_note_replace(pid_t pid, const char *path) {
+void av_behavior_note_replace(pid_t pid, const char *path,
+                              u64 process_cookie) {
   struct av_behavior_entry *e;
   u32 path_hash;
 
   if (path_is_pseudo_fs(path) || path_is_rapid_write_noise(path))
     return;
+  if (!process_cookie_current(pid, process_cookie))
+    return;
 
   path_hash = full_name_hash(NULL, path, strlen(path));
   mutex_lock(&behavior_lock);
   e = get_or_create_entry(pid);
+  entry_begin_incarnation(e, process_cookie);
   if (e && !e->trusted) {
     unsigned int in_window = sliding_window_note(
         path_hash, jiffies, REPLACE_WINDOW_MS, e->recent_replace_hashes,
@@ -2696,7 +2750,7 @@ void av_behavior_note_replace(pid_t pid, const char *path) {
       /* Once per process incarnation: re-arming on a count falling back
        * below the threshold would let one long replacement burst emit
        * several lines. PID reuse resets the flag in
-       * av_behavior_record_exec(). */
+       * av_behavior_record_exec()/entry_begin_incarnation(). */
       e->bulk_replace_logged = true;
       pr_info("kernel-av: event=bulk-replace type=behavioral path=\"%s\" "
               "count=%u (existing files replaced; not killed)\n",
