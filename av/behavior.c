@@ -65,12 +65,13 @@
 
 #define BEHAVIOR_BITS 10          /* 1024 buckets */
 /* Hard cap on live behavior_table entries. Each entry is a
- * kzalloc(sizeof(struct av_behavior_entry)) slab (~5-8KB, dominated by
- * the PATH_MAX exec_path buffer) reachable by any unprivileged process
+ * kzalloc(sizeof(struct av_behavior_entry)) slab (~6-9KB, dominated by
+ * the PATH_MAX exec_path buffer plus the fixed sliding-window rings)
+ * reachable by any unprivileged process
  * that can execve() - see get_or_create_entry() below. Without a cap,
  * `while true; do /bin/true; done` from any local shell allocates
  * unreclaimable kernel memory as fast as GC_INTERVAL_MS lets exited
- * entries fall behind. 8192 entries is ~48MB worst case, comfortably
+ * entries fall behind. 8192 entries is ~58MB worst case, comfortably
  * above any realistic concurrent-process count while still bounding
  * the DoS. */
 #define MAX_BEHAVIOR_ENTRIES 8192
@@ -140,6 +141,32 @@
 #define REPLACE_WINDOW_MS WRITE_OPEN_WINDOW_MS
 #define REPLACE_THRESHOLD WRITE_OPEN_THRESHOLD
 #define MAX_TRACKED_REPLACES REPLACE_THRESHOLD
+
+/* #266: unlink-then-recreate correlation. #263's creation/modification
+ * split lets a process evade the rapid-write kill by unlinking existing
+ * files and recreating them at the same paths: the recreating opens carry
+ * FMODE_CREATED and go to the log-only creation ring, while the unlink
+ * side had no volume signal at all. A created open whose directory entry
+ * was recently unlinked by the same process is counted in a second ring,
+ * and a burst of those kills. Plain creation bursts (extraction,
+ * checkout, package install) never match the unlink evidence, so #256's
+ * log-only treatment is unchanged. Same-entry correlation (rather than
+ * "creation-heavy AND unlink-heavy") is deliberate: rsync --delete, git
+ * checkout and similar tools legitimately unlink and create many
+ * DIFFERENT entries in one process, which must not kill.
+ *
+ * The unlink side is recorded synchronously in the inode-level unlink
+ * probe, keyed by the resolved dentry identity and stamped with
+ * probe-time jiffies (see av_behavior_note_unlink_observed()). That is
+ * what makes the correlation independent of av_wq scheduling, of which
+ * spelling reached the entry, and of how long the workers took to run.
+ * MAX_UNLINK_OBSERVATIONS bounds the global table; exceeding it evicts
+ * the oldest observation (a false negative, never a false positive). */
+#define UNLINK_WINDOW_MS WRITE_OPEN_WINDOW_MS
+#define MAX_UNLINK_OBSERVATIONS 1024
+#define RECREATE_WINDOW_MS WRITE_OPEN_WINDOW_MS
+#define RECREATE_THRESHOLD WRITE_OPEN_THRESHOLD
+#define MAX_TRACKED_RECREATES RECREATE_THRESHOLD
 
 /* Paths under these prefixes are excluded from BOTH the rapid-write
  * counter and the sensitive-path check entirely - not just given a
@@ -328,7 +355,7 @@ struct av_behavior_entry {
    * note() does a full scan every time rather than assuming order,
    * since MAX_TRACKED_PATHS (50) is small enough that this costs
    * nothing meaningful. */
-  u32 recent_path_hashes[MAX_TRACKED_PATHS];
+  u64 recent_path_hashes[MAX_TRACKED_PATHS];
   unsigned long recent_path_jiffies[MAX_TRACKED_PATHS];
   unsigned int recent_path_next; /* ring buffer write cursor */
   unsigned int
@@ -341,7 +368,7 @@ struct av_behavior_entry {
    * overwriting existing files still trips the kill unchanged. Kept as
    * its own ring so a 200-file extraction cannot prime the kill
    * counter and kill the same process on its first in-place write. */
-  u32 recent_created_hashes[MAX_TRACKED_PATHS];
+  u64 recent_created_hashes[MAX_TRACKED_PATHS];
   unsigned long recent_created_jiffies[MAX_TRACKED_PATHS];
   unsigned int recent_created_next;
   unsigned int recent_created_filled;
@@ -352,11 +379,22 @@ struct av_behavior_entry {
    * emit several lines after an unlink/recreate of a counted path. */
   bool bulk_create_logged;
 
+  /* #266: unlink-then-recreate ring - DISTINCT entries recreated after a
+   * recent unlink of the same directory entry. Ring capacity ==
+   * RECREATE_THRESHOLD and the kill fires at >=, because the unlink
+   * evidence table can hold many correlatable observations: requiring
+   * one more than the capacity (the ">" convention of the other rings)
+   * would be unreachable for an all-unlinks-first burst. */
+  u64 recent_recreate_hashes[MAX_TRACKED_RECREATES];
+  unsigned long recent_recreate_jiffies[MAX_TRACKED_RECREATES];
+  unsigned int recent_recreate_next;
+  unsigned int recent_recreate_filled;
+
   /* Rename-over-existing-target ring (#263). Own ring and one-shot flag,
    * fed only by av_behavior_note_replace() from the inode-level rename
    * probe - never from the syscall rename hook, so each replacement is
    * counted exactly once. Log-only: no kill path uses this ring. */
-  u32 recent_replace_hashes[MAX_TRACKED_REPLACES];
+  u64 recent_replace_hashes[MAX_TRACKED_REPLACES];
   unsigned long recent_replace_jiffies[MAX_TRACKED_REPLACES];
   unsigned int recent_replace_next;
   unsigned int recent_replace_filled;
@@ -369,7 +407,7 @@ struct av_behavior_entry {
    * identity before the rename, mirroring "distinct paths written"
    * for the write-open counter). See av_behavior_check_rename() and
    * is_extension_append_rename(). */
-  u32 recent_rename_hashes[MAX_TRACKED_RENAMES];
+  u64 recent_rename_hashes[MAX_TRACKED_RENAMES];
   unsigned long recent_rename_jiffies[MAX_TRACKED_RENAMES];
   unsigned int recent_rename_next;
   unsigned int recent_rename_filled;
@@ -405,38 +443,97 @@ struct av_behavior_entry {
  * once the ring has wrapped) and `*next` is the write cursor.
  *
  * Scans every currently-valid slot, counting how many fall within the
- * trailing `window_ms` (jiffies_to_msecs(now - timestamp) <=
- * window_ms - entries older than that have "aged out" of the window
- * without needing to be physically removed; they simply stop counting
- * until the ring cursor eventually overwrites them) and whether `hash`
- * is already among them. If `hash` is already present within the
- * window, this is a repeat of something already counted - return 0
- * (nothing new to add) without touching the ring. Otherwise records
- * `hash` at the ring cursor (evicting whatever was there, which by
- * construction can only still be within-window in the exact edge case
- * where the returned count below already exceeds any real-world
- * threshold - see the call sites) and returns the number of distinct
- * entries within the window INCLUDING this new one, for the caller to
- * compare against its own threshold. */
-static unsigned int sliding_window_note(u32 hash, unsigned long now,
-                                        unsigned int window_ms, u32 *hashes,
+ * trailing `window_ms` ((anchor - timestamp) <= msecs_to_jiffies(window_ms),
+ * where `anchor` is the newest event time in the ring or `now` - see the
+ * out-of-order comment in the body; entries older than that have "aged
+ * out" of the window without needing to be physically
+ * removed; they simply stop counting until the ring cursor eventually
+ * overwrites them) and whether `hash` is already among them. If `hash`
+ * is already present within the window, this is a repeat of something
+ * already counted - return 0 (nothing new to add) without touching the
+ * ring. Otherwise records `hash` at the ring cursor (evicting whatever
+ * was there, which by construction can only still be within-window in
+ * the exact edge case where the returned count below already exceeds
+ * any real-world threshold - see the call sites) and returns the number
+ * of distinct entries within the window INCLUDING this new one, for the
+ * caller to compare against its own threshold. Keys are 64-bit so the
+ * recreate ring can use the resolved entry identity directly.
+ * A genuinely stale event (older than the window around `anchor`)
+ * returns 0 without touching the ring.
+ *
+ * `refresh_on_repeat` is for the recreate ring only: a repeated
+ * unlink-then-recreate of an entry still in the window must move that
+ * slot's timestamp forward, otherwise a paced attacker can repeat the
+ * same files after their original observations expire and stay below
+ * the distinct-entry kill threshold. The stored timestamp is only ever
+ * moved forward (work items can complete out of order). The repeat
+ * still returns 0 so it is not counted twice. Other rings deliberately
+ * keep the no-refresh behaviour - refreshing their repeats would keep
+ * repeated writes/renames counted longer and change their kill rules. */
+static unsigned int sliding_window_note(u64 hash, unsigned long now,
+                                        unsigned int window_ms, u64 *hashes,
                                         unsigned long *jiffies_arr,
                                         unsigned int cap, unsigned int *next,
-                                        unsigned int *filled) {
+                                        unsigned int *filled,
+                                        bool refresh_on_repeat) {
   unsigned int in_window = 0;
   unsigned int i;
+  unsigned long anchor = now;
+  unsigned long window_jiffies = msecs_to_jiffies(window_ms);
   bool seen = false;
 
+  /* Work items complete out of order (WQ_UNBOUND, and behavior_lock
+   * does not order them), so a later event can already be in the ring
+   * when an earlier one is noted. Anchor the trailing window at the
+   * newest event time in the ring: subtracting a FUTURE timestamp from
+   * `now` underflows to a huge age and silently drops a qualifying
+   * event, which is how a burst of exactly the threshold could top out
+   * one short forever. Genuinely old events are still rejected below. */
   for (i = 0; i < *filled; i++) {
-    if (jiffies_to_msecs(now - jiffies_arr[i]) <= window_ms) {
+    if (time_after(jiffies_arr[i], anchor))
+      anchor = jiffies_arr[i];
+  }
+
+  for (i = 0; i < *filled; i++) {
+    if (anchor - jiffies_arr[i] <= window_jiffies) {
       in_window++;
-      if (hashes[i] == hash)
+      if (hashes[i] == hash) {
         seen = true;
+        /* A repeated recreate in the window keeps the entry alive;
+         * work items can complete out of order, so never move its
+         * timestamp backward. Reporting 0 still avoids double
+         * counting the same entry. */
+        if (refresh_on_repeat && time_before(jiffies_arr[i], now))
+          jiffies_arr[i] = now;
+      }
     }
   }
 
   if (seen)
     return 0;
+
+  /* Stale event: older than the window around the newest observation.
+   * Counting or storing it would either credit a burst that is already
+   * over or evict live evidence, so report nothing new. */
+  if (anchor - now > window_jiffies)
+    return 0;
+
+  /* The cursor can point at a live entry while expired slots exist:
+   * recreate repeats refresh timestamps in place, and probe-time
+   * timestamps (created/write rings) can leave the longest-lived entry
+   * at the cursor after out-of-order processing. Prefer an expired slot
+   * over overwriting a live one, for every ring; repeat entries are
+   * still refreshed only when refresh_on_repeat. */
+  if (*filled == cap) {
+    for (i = 0; i < cap; i++) {
+      unsigned int s = (*next + i) % cap;
+
+      if (anchor - jiffies_arr[s] > window_jiffies) {
+        *next = s;
+        break;
+      }
+    }
+  }
 
   hashes[*next] = hash;
   jiffies_arr[*next] = now;
@@ -445,6 +542,188 @@ static unsigned int sliding_window_note(u32 hash, unsigned long now,
     (*filled)++;
 
   return in_window + 1;
+}
+
+/* #266 unlink observations: written synchronously by the inode-level
+ * unlink probe (atomic context, so a raw spinlock, not behavior_lock),
+ * read by the open work item. Each entry is one resolved directory entry
+ * unlinked by one process incarnation; a repeat unlink of the same entry
+ * refreshes its timestamp instead of occupying another slot (the review
+ * case: unlink/recreate 49 paths at t=0 and t=0.1, unlink them again at
+ * t=1.9 - the old timestamps must not expire while newer unlinks exist).
+ * `process_cookie` is the thread group leader's start_time, shared by
+ * every thread of the process and changed by pid reuse, so a recycled
+ * pid cannot inherit another process's evidence. */
+struct av_unlink_observation {
+  u64 identity;
+  u64 process_cookie;
+  u64 observed_ns;
+  pid_t tgid;
+};
+
+static struct av_unlink_observation unlink_observations
+    [MAX_UNLINK_OBSERVATIONS];
+static unsigned int unlink_observation_next;
+static unsigned int unlink_observation_filled;
+static DEFINE_RAW_SPINLOCK(unlink_observation_lock);
+
+#define UNLINK_WINDOW_NS ((u64)UNLINK_WINDOW_MS * NSEC_PER_MSEC)
+
+/* Deepest ancestry a single walk follows before giving up. A path can
+ * legally have thousands of components (PATH_MAX/2 at the minimum
+ * component size), so this is only a loop guard against a torn chain,
+ * not a realistic path limit. */
+#define DENTRY_IDENTITY_MAX_DEPTH 4096
+
+/* One RCU ancestry walk, hashing superblock plus every component name
+ * from `dentry` up to its filesystem root. Atomic context.
+ *
+ * Every component's name AND parent are read under that dentry's
+ * d_lock: d_lock is what keeps d_name (the pointer and the length
+ * together) and d_parent stable, so a concurrent rename can never hand
+ * us an old length with a new pointer - the mismatch that made
+ * full_name_hash() read past an inline name after a rename from a long
+ * external name to a short one. Hashing while the lock is held means the
+ * bytes are covered by the same snapshot as the length.
+ *
+ * Returns false when the walk cannot be completed safely. */
+static bool dentry_identity_walk(struct dentry *dentry, u64 *out) {
+  struct dentry *d = dentry;
+  u64 h = (u64)(uintptr_t)dentry->d_sb;
+  unsigned int depth = 0;
+
+  rcu_read_lock();
+  for (;;) {
+    struct dentry *parent;
+
+    if (depth++ >= DENTRY_IDENTITY_MAX_DEPTH) {
+      rcu_read_unlock();
+      return false;
+    }
+    spin_lock(&d->d_lock);
+    parent = d->d_parent;
+    /* The filesystem root's own name is not a path component. */
+    if (parent != d)
+      h = h * 0x9E3779B97F4A7C15ULL +
+          full_name_hash(NULL, d->d_name.name, d->d_name.len);
+    spin_unlock(&d->d_lock);
+    if (parent == d)
+      break;
+    d = parent;
+  }
+  rcu_read_unlock();
+
+  *out = h;
+  return true;
+}
+
+/* Hash of the resolved directory entry: superblock plus every component
+ * name from the dentry up to its filesystem root. RCU-safe (kprobe
+ * context); `dentry` itself is pinned by the caller for the duration.
+ * Returns 0 when no identity can be formed - 0 is the "unknown"
+ * sentinel, so a real hash of 0 is remapped to 1.
+ *
+ * The ancestry is observed optimistically, so it is validated by taking
+ * two full walks and accepting only when they agree: a rename of any
+ * component between them changes a name or a parent, and a rename during
+ * one of them makes that walk differ from the other. Retried a bounded
+ * number of times; when no stable snapshot can be obtained the identity
+ * is reported unknown rather than guessed. */
+u64 av_behavior_dentry_identity(struct dentry *dentry) {
+  unsigned int attempt;
+
+  if (!dentry || !dentry->d_sb)
+    return 0;
+
+  for (attempt = 0; attempt < 3; attempt++) {
+    u64 first, second;
+
+    if (!dentry_identity_walk(dentry, &first) ||
+        !dentry_identity_walk(dentry, &second))
+      return 0;
+    if (first == second)
+      return first ? first : 1;
+  }
+
+  return 0;
+}
+
+void av_behavior_note_unlink_observed(pid_t pid, u64 process_cookie,
+                                      u64 identity, u64 observed_ns) {
+  unsigned long flags;
+  unsigned int i;
+
+  if (!identity)
+    return;
+
+  raw_spin_lock_irqsave(&unlink_observation_lock, flags);
+  for (i = 0; i < unlink_observation_filled; i++) {
+    struct av_unlink_observation *o = &unlink_observations[i];
+
+    if (o->identity == identity && o->tgid == pid &&
+        o->process_cookie == process_cookie) {
+      /* Refresh, never move backwards (duplicate unlink of the same
+       * entry is newer evidence for the same slot). */
+      if (o->observed_ns <= observed_ns)
+        o->observed_ns = observed_ns;
+      goto out;
+    }
+  }
+
+  i = unlink_observation_next;
+  unlink_observation_next = (unlink_observation_next + 1) %
+                            MAX_UNLINK_OBSERVATIONS;
+  unlink_observations[i].identity = identity;
+  unlink_observations[i].process_cookie = process_cookie;
+  unlink_observations[i].observed_ns = observed_ns;
+  unlink_observations[i].tgid = pid;
+  if (unlink_observation_filled < MAX_UNLINK_OBSERVATIONS)
+    unlink_observation_filled++;
+out:
+  raw_spin_unlock_irqrestore(&unlink_observation_lock, flags);
+}
+
+/* Latest unlink observation of `identity` by this process incarnation
+ * that is not after `observed_ns` and still within the unlink window.
+ * Returns 0 when there is none. Read-only: an open must never extend
+ * unlink evidence.
+ *
+ * Called both when the open is observed (main.c freezes the answer into
+ * the work item) and, as a fallback, from the worker. The entry-time
+ * call is what keeps a later unlink from erasing the evidence a pending
+ * open needs: the table refreshes one timestamp per entry, so by the
+ * time a delayed worker runs, an unlink observed after its open can have
+ * replaced the one it must match. Capturing at open time - before that
+ * later unlink can exist - preserves it. */
+u64 av_behavior_unlink_observation_lookup(pid_t pid, u64 process_cookie,
+                                          u64 identity, u64 observed_ns) {
+  unsigned long flags;
+  u64 best = 0;
+  unsigned int i;
+
+  if (!identity)
+    return 0;
+
+  raw_spin_lock_irqsave(&unlink_observation_lock, flags);
+  for (i = 0; i < unlink_observation_filled; i++) {
+    const struct av_unlink_observation *o = &unlink_observations[i];
+
+    if (o->identity != identity || o->tgid != pid ||
+        o->process_cookie != process_cookie)
+      continue;
+    /* Require unlink observation <= open observation and a true
+     * trailing window. A stale pair whose workers happened to drain
+     * together is rejected here. */
+    if (o->observed_ns > observed_ns)
+      continue;
+    if (observed_ns - o->observed_ns > UNLINK_WINDOW_NS)
+      continue;
+    if (o->observed_ns > best)
+      best = o->observed_ns;
+  }
+  raw_spin_unlock_irqrestore(&unlink_observation_lock, flags);
+
+  return best;
 }
 
 static DEFINE_HASHTABLE(behavior_table, BEHAVIOR_BITS);
@@ -1237,8 +1516,7 @@ static u32 pid_key(pid_t pid) { return (u32)pid; }
  * the table can never stay permanently full of untouchable entries,
  * because SOME entry is always the least-recently-touched one and
  * becomes evictable. A process actively triggering the checks that
- * record activity for it (openat/rename/exec - unlink is a read-only
- * find_entry() lookup and deliberately does not touch LRU order)
+ * record activity for it (openat/rename/exec/unlink)
  * keeps refreshing its own last_touched and is never the eviction
  * target; only idle entries - the ones least likely to be mid-attack
  * right now - get reclaimed under pressure. */
@@ -1281,7 +1559,7 @@ static bool evict_lru_entry(void) {
 /* Read-only lookup for `pid`: returns the existing entry or NULL,
  * never allocating, evicting, or writing to the entry it finds - not
  * even last_touched, so a caller that only consults the table (see
- * av_behavior_check_unlink()) leaves LRU order exactly as it was.
+ * av_behavior_report_self_delete()) leaves LRU order exactly as it was.
  * Refreshing last_touched is get_or_create_entry()'s job, on its hit
  * path. Always called under behavior_lock. */
 static struct av_behavior_entry *find_entry(pid_t pid) {
@@ -1570,13 +1848,24 @@ static void behavior_gc_fn(struct work_struct *w) {
       removed++;
     } else if (e->start_time != 0 && e->start_time != cur_start) {
       /* PID recycled since this entry's last exec - start clean so the
-       * new occupant is never judged on the previous process's activity. */
+       * new occupant is never judged on the previous process's activity.
+       * Reset every incarnation-owned ring, not just path/rename: the
+       * created, recreate and replace rings (and their log flags) belong
+       * to the previous incarnation too, as in av_behavior_record_exec(). */
       e->start_time = cur_start;
       e->exec_path[0] = '\0';
       e->exec_dentry = NULL;
       e->trusted = false;
       e->recent_path_next = 0;
       e->recent_path_filled = 0;
+      e->recent_created_next = 0;
+      e->recent_created_filled = 0;
+      e->bulk_create_logged = false;
+      e->recent_recreate_next = 0;
+      e->recent_recreate_filled = 0;
+      e->recent_replace_next = 0;
+      e->recent_replace_filled = 0;
+      e->bulk_replace_logged = false;
       e->recent_rename_next = 0;
       e->recent_rename_filled = 0;
     }
@@ -1639,6 +1928,12 @@ void av_behavior_record_exec(pid_t pid, const char *path,
       e->recent_created_next = 0;
       e->recent_created_filled = 0;
       e->bulk_create_logged = false;
+      /* #266: the unlink-then-recreate ring is per-task incarnation as
+       * well - a recycled pid must not inherit it. The global unlink
+       * observation table is keyed by process_cookie, so it needs no
+       * per-entry reset. */
+      e->recent_recreate_next = 0;
+      e->recent_recreate_filled = 0;
       /* #263: the replacement ring and its log flag belong to this task
        * incarnation too, for the same reason as the creation ring. */
       e->recent_replace_next = 0;
@@ -1665,13 +1960,76 @@ u32 av_behavior_path_hash(const char *path) {
   return full_name_hash(NULL, path, strlen(path));
 }
 
-static void av_behavior_check_openat_common(pid_t pid, const char *path,
-                                            int flags, struct pid *target_pid,
-                                            bool sensitive, bool pseudo,
-                                            bool noise, u32 path_hash,
-                                            bool created) {
+/* A deferred worker's captured cookie is only still valid while the
+ * TGID it was captured from is alive with that same start_time. If the
+ * process exited and its pid was reused before the worker ran, applying
+ * the saved event would modify the new occupant's entry (and, via the
+ * incarnation reset below, clear its rings/trust). A current event for
+ * the new occupant carries the new cookie and passes. No cookie (0)
+ * means the caller captured no identity - nothing to validate. */
+static bool process_cookie_current(pid_t pid, u64 cookie) {
+  struct pid *p;
+  struct task_struct *task;
+  u64 cur_start = 0;
+  bool alive;
+
+  if (!cookie)
+    return true;
+
+  rcu_read_lock();
+  p = find_vpid(pid);
+  task = p ? pid_task(p, PIDTYPE_TGID) : NULL;
+  if (task)
+    cur_start = READ_ONCE(task->start_time);
+  alive = (task != NULL);
+  rcu_read_unlock();
+  return alive && cur_start == cookie;
+}
+
+/* Bring `e` (under behavior_lock) under `cookie`'s incarnation. A zero
+ * recorded cookie means no exec/open/rename/replace path has claimed
+ * this entry yet: initialize it WITHOUT clearing, preserving activity
+ * recorded before the first cookie-bearing event - there is no trust or
+ * exec identity to inherit in that state, because only
+ * av_behavior_record_exec() sets those, and it sets start_time too. A
+ * differing nonzero cookie is a verified incarnation change (callers
+ * validate it against the live task first): reset the same state
+ * av_behavior_record_exec() resets - exec identity and trust (a recycled
+ * pid must not inherit a trusted binary's exemption) plus every
+ * sliding-window ring and its one-shot log flag. */
+static void entry_begin_incarnation(struct av_behavior_entry *e, u64 cookie) {
+  if (!e || !cookie || e->start_time == cookie)
+    return;
+  if (e->start_time == 0) {
+    e->start_time = cookie;
+    return;
+  }
+  e->start_time = cookie;
+  e->exec_path[0] = '\0';
+  e->exec_dentry = NULL;
+  e->trusted = false;
+  e->recent_path_next = 0;
+  e->recent_path_filled = 0;
+  e->recent_created_next = 0;
+  e->recent_created_filled = 0;
+  e->bulk_create_logged = false;
+  e->recent_recreate_next = 0;
+  e->recent_recreate_filled = 0;
+  e->recent_replace_next = 0;
+  e->recent_replace_filled = 0;
+  e->bulk_replace_logged = false;
+  e->recent_rename_next = 0;
+  e->recent_rename_filled = 0;
+}
+
+static void av_behavior_check_openat_common(
+    pid_t pid, const char *path, int flags, struct pid *target_pid,
+    bool sensitive, bool pseudo, bool noise, u32 path_hash, bool created,
+    u64 unlink_identity, u64 unlink_observed_ns, u64 process_cookie,
+    u64 observed_ns, unsigned long observed) {
   struct av_behavior_entry *e;
   bool rapid = false;
+  bool recreate = false;
 
   /* Read-only opens aren't interesting for either heuristic here. */
   if (!(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)))
@@ -1686,8 +2044,16 @@ static void av_behavior_check_openat_common(pid_t pid, const char *path,
   if (pseudo)
     return;
 
+  /* Reject a deferred open from a previous incarnation of this pid: the
+   * saved event must not modify the current occupant's entry. A current
+   * open carries the live cookie and passes; entry_begin_incarnation()
+   * then resets state only on a verified incarnation change. */
+  if (!process_cookie_current(pid, process_cookie))
+    return;
+
   mutex_lock(&behavior_lock);
   e = get_or_create_entry(pid);
+  entry_begin_incarnation(e, process_cookie);
   if (e && !e->trusted && !noise) {
     /* Rapid-write counting is skipped ENTIRELY for a trusted
      * process (see behavior.h) or a cache/journal-shaped path -
@@ -1695,34 +2061,72 @@ static void av_behavior_check_openat_common(pid_t pid, const char *path,
      * above still applies regardless; only the volume-based signal
      * is exempted. */
     if (created) {
-      /* The file did not exist before this open: tar/unzip/rpm/git
-       * extraction creates hundreds of distinct files and is not
-       * ransomware. Count these in their own ring and only log a burst,
-       * preserving the standalone kill for writes to existing files. */
-      unsigned int created_n = sliding_window_note(
-          path_hash, jiffies, WRITE_OPEN_WINDOW_MS,
-          e->recent_created_hashes, e->recent_created_jiffies,
-          MAX_TRACKED_PATHS, &e->recent_created_next,
-          &e->recent_created_filled);
-      if (created_n > WRITE_OPEN_THRESHOLD && !e->bulk_create_logged) {
-        char *esc = av_log_escape(path, GFP_KERNEL);
+      /* #266: a created open whose resolved directory entry was
+       * unlinked by this same process incarnation within the window is
+       * not a fresh extraction file - it is an unlink-then-recreate,
+       * the shape #263's creation split left uncounted. The evidence
+       * was recorded synchronously at the unlink probe with its
+       * observation timestamp, so worker scheduling cannot hide it and
+       * a stale unlink/open pair is rejected. `unlink_observed_ns` is
+       * the match frozen when the open was observed; the lookup is only
+       * a fallback for opens whose creation was learned at return time.
+       *
+       * O_EXCL is excluded from the kill ring: git's checkout unlinks a
+       * tracked file and recreates it with O_CREAT|O_EXCL (write_entry),
+       * one process changing hundreds of files; a legitimate checkout
+       * is exactly the shape this ring would otherwise kill. Ransomware
+       * replacing files in place does not need exclusivity, so it keeps
+       * feeding the ring - and an attacker who deliberately adds
+       * O_EXCL trades a loud, kill-worthy pattern for the log-only
+       * creation ring. O_EXCL recreates are still counted there, so the
+       * bulk-create line still reports them. */
+      u64 matched_ns = unlink_observed_ns;
 
-        /* One line per process incarnation. Do not reset this on the
-         * count falling back below the threshold: unlink-and-recreate
-         * of a recently counted path makes sliding_window_note() return
-         * zero, which would otherwise let one burst log twice. */
-        e->bulk_create_logged = true;
-        pr_info(
-            "kernel-av: event=bulk-create type=behavioral path=\"%s\" "
-            "count=%u (new files; not killed)\n",
-            av_log_str(esc), created_n);
-        kfree(esc);
+      if (!matched_ns)
+        matched_ns = av_behavior_unlink_observation_lookup(
+            pid, process_cookie, unlink_identity, observed_ns);
+
+      if (matched_ns && !(flags & O_EXCL)) {
+        unsigned int recreate_n = sliding_window_note(
+            unlink_identity, observed, RECREATE_WINDOW_MS,
+            e->recent_recreate_hashes, e->recent_recreate_jiffies,
+            MAX_TRACKED_RECREATES, &e->recent_recreate_next,
+            &e->recent_recreate_filled, true);
+
+        if (recreate_n >= RECREATE_THRESHOLD)
+          recreate = true;
+      } else {
+        /* No recent unlink of this entry (or an exclusive recreate, the
+         * checkout/replace shape above): tar/unzip/rpm/git extraction
+         * creates hundreds of distinct files and is not ransomware.
+         * Count these in their own ring and only log a burst, preserving
+         * the standalone kill for writes to existing files. */
+        unsigned int created_n = sliding_window_note(
+            path_hash, observed, WRITE_OPEN_WINDOW_MS,
+            e->recent_created_hashes, e->recent_created_jiffies,
+            MAX_TRACKED_PATHS, &e->recent_created_next,
+            &e->recent_created_filled, false);
+        if (created_n > WRITE_OPEN_THRESHOLD && !e->bulk_create_logged) {
+          char *esc = av_log_escape(path, GFP_KERNEL);
+
+          /* One line per process incarnation. Do not reset this on the
+           * count falling back below the threshold: unlink-and-recreate
+           * of a recently counted path makes sliding_window_note()
+           * return zero, which would otherwise let one burst log
+           * twice. */
+          e->bulk_create_logged = true;
+          pr_info(
+              "kernel-av: event=bulk-create type=behavioral path=\"%s\" "
+              "count=%u (new files; not killed)\n",
+              av_log_str(esc), created_n);
+          kfree(esc);
+        }
       }
     } else {
       unsigned int in_window = sliding_window_note(
           path_hash, jiffies, WRITE_OPEN_WINDOW_MS, e->recent_path_hashes,
           e->recent_path_jiffies, MAX_TRACKED_PATHS, &e->recent_path_next,
-          &e->recent_path_filled);
+          &e->recent_path_filled, false);
 
       if (in_window > WRITE_OPEN_THRESHOLD)
         rapid = true;
@@ -1732,18 +2136,24 @@ static void av_behavior_check_openat_common(pid_t pid, const char *path,
 
   if (sensitive)
     kill_with_reason(target_pid, path, "write-intent open of sensitive path");
+  else if (recreate)
+    kill_with_reason(
+        target_pid, path,
+        "rapid unlink-and-recreate (possible ransomware pattern)");
   else if (rapid)
     kill_with_reason(target_pid, path,
                      "rapid file modification (possible ransomware pattern)");
 }
 
-void av_behavior_check_openat_preclassified(pid_t pid, const char *path,
-                                            int flags, struct pid *target_pid,
-                                            bool sensitive, bool pseudo,
-                                            bool noise, u32 path_hash,
-                                            bool created) {
+void av_behavior_check_openat_preclassified(
+    pid_t pid, const char *path, int flags, struct pid *target_pid,
+    bool sensitive, bool pseudo, bool noise, u32 path_hash, bool created,
+    u64 unlink_identity, u64 unlink_observed_ns, u64 process_cookie,
+    u64 observed_ns, unsigned long observed) {
   av_behavior_check_openat_common(pid, path, flags, target_pid, sensitive,
-                                  pseudo, noise, path_hash, created);
+                                  pseudo, noise, path_hash, created,
+                                  unlink_identity, unlink_observed_ns,
+                                  process_cookie, observed_ns, observed);
 }
 
 void av_behavior_check_unlink(const char *path, struct pid *target_pid) {
@@ -2245,7 +2655,8 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
 }
 
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
-                              const char *newpath, struct pid *target_pid) {
+                              const char *newpath, struct pid *target_pid,
+                              u64 process_cookie) {
   struct av_behavior_entry *e;
   bool sensitive;
   bool rapid = false;
@@ -2267,9 +2678,11 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
    * Checked on BOTH ends: a rename touching /proc, /sys, or /dev on either side
    * isn't a meaningful signal for that heuristic. This only gates the
    * rapid-rename counter below, never the sensitive-path check above. */
-  if (is_extension_append_rename(oldpath, newpath)) {
+  if (is_extension_append_rename(oldpath, newpath) &&
+      process_cookie_current(pid, process_cookie)) {
     mutex_lock(&behavior_lock);
     e = get_or_create_entry(pid);
+    entry_begin_incarnation(e, process_cookie);
     if (e && !e->trusted && !path_is_pseudo_fs(oldpath) &&
         !path_is_pseudo_fs(newpath) && !path_is_rapid_write_noise(oldpath) &&
         !path_is_rapid_write_noise(newpath)) {
@@ -2283,7 +2696,7 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
       unsigned int in_window = sliding_window_note(
           path_hash, jiffies, RENAME_WINDOW_MS, e->recent_rename_hashes,
           e->recent_rename_jiffies, MAX_TRACKED_RENAMES,
-          &e->recent_rename_next, &e->recent_rename_filled);
+          &e->recent_rename_next, &e->recent_rename_filled, false);
 
       if (in_window > RENAME_THRESHOLD)
         rapid = true;
@@ -2311,21 +2724,25 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
  * Trusted / pseudo-fs / noise exemptions match the other volume-based
  * signals; this function has no kill path of any kind, so losing an event
  * under pressure is acceptable. */
-void av_behavior_note_replace(pid_t pid, const char *path) {
+void av_behavior_note_replace(pid_t pid, const char *path,
+                              u64 process_cookie) {
   struct av_behavior_entry *e;
   u32 path_hash;
 
   if (path_is_pseudo_fs(path) || path_is_rapid_write_noise(path))
     return;
+  if (!process_cookie_current(pid, process_cookie))
+    return;
 
   path_hash = full_name_hash(NULL, path, strlen(path));
   mutex_lock(&behavior_lock);
   e = get_or_create_entry(pid);
+  entry_begin_incarnation(e, process_cookie);
   if (e && !e->trusted) {
     unsigned int in_window = sliding_window_note(
         path_hash, jiffies, REPLACE_WINDOW_MS, e->recent_replace_hashes,
         e->recent_replace_jiffies, MAX_TRACKED_REPLACES,
-        &e->recent_replace_next, &e->recent_replace_filled);
+        &e->recent_replace_next, &e->recent_replace_filled, false);
 
     if (in_window > REPLACE_THRESHOLD && !e->bulk_replace_logged) {
       char *esc = av_log_escape(path, GFP_KERNEL);
@@ -2333,7 +2750,7 @@ void av_behavior_note_replace(pid_t pid, const char *path) {
       /* Once per process incarnation: re-arming on a count falling back
        * below the threshold would let one long replacement burst emit
        * several lines. PID reuse resets the flag in
-       * av_behavior_record_exec(). */
+       * av_behavior_record_exec()/entry_begin_incarnation(). */
       e->bulk_replace_logged = true;
       pr_info("kernel-av: event=bulk-replace type=behavioral path=\"%s\" "
               "count=%u (existing files replaced; not killed)\n",

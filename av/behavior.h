@@ -5,7 +5,8 @@
  * path - see main.c's architecture note, this is the same lesson from
  * v0.1.0 applied again):
  *   1. Rapid write-intent file opens in a short window (ransomware-like:
- *      touching many files fast)
+ *      touching many files fast), including a burst of unlink-then-
+ *      recreate at the same paths (#266)
  *   2. Write-intent opens or deletions targeting sensitive paths
  *      (/etc/passwd, /etc/shadow, ~/.ssh, /boot)
  *   3. A process deleting the very executable it was started from
@@ -16,10 +17,13 @@
  *      on either end - see av_behavior_check_rename() below
  *
  * All per-PROCESS state lives in a single mutex-protected hashtable,
- * since (unlike sigtable.c, which is read/written from arbitrary
- * process contexts) every access here now happens from workqueue
- * context only - the atomic kprobe handlers in main.c do nothing but
- * copy a path string and schedule work.
+ * since every access to it happens from workqueue context only - the
+ * atomic kprobe handlers in main.c do nothing but copy a path string
+ * and schedule work. The one exception is the unlink-observation table
+ * used for #266 correlation: it is a small raw-spinlock-protected ring
+ * written directly by the inode-level unlink probe, because ordering
+ * the unlink before a later open cannot be left to workqueue
+ * scheduling. See av_behavior_note_unlink_observed().
  *
  * IMPORTANT: every `pid_t pid` below is a tgid (thread-group/process
  * ID, i.e. what `ps` calls PID), NOT the individual calling thread's
@@ -90,6 +94,39 @@ bool av_behavior_path_is_pseudo_fs(const char *path);
 bool av_behavior_path_is_rapid_write_noise(const char *path);
 u32 av_behavior_path_hash(const char *path);
 
+/* #266 unlink-then-recreate correlation. The identity is a hash of the
+ * directory entry the kernel resolved - the superblock plus every name
+ * from the dentry up to its filesystem root - so two spellings that reach
+ * the same entry (a symlinked directory, "..", a bind mount) agree, and
+ * two different entries that only LOOK the same lexically (unlink of
+ * /a/link/../f0 removing /b/f0, followed by creation of /a/f0) do not.
+ * Callable from the atomic inode-level unlink probe and from the open
+ * kretprobe entry handler; returns 0 when no identity can be formed (or
+ * when a stable ancestry snapshot cannot be validated). */
+u64 av_behavior_dentry_identity(struct dentry *dentry);
+
+/* Record an unlink observation from security_inode_unlink(), in ATOMIC
+ * context, at the moment the kernel resolved the entry. Doing this here
+ * rather than in the deferred unlink work item is what guarantees a
+ * creating open can match an unlink that happened earlier in the same
+ * process regardless of workqueue scheduling; `observed_ns` is a
+ * probe-time monotonic timestamp, not worker time. `pid` is the tgid and
+ * `process_cookie` the thread group's start_time, so pid reuse cannot
+ * alias two processes. A repeated unlink of the same entry refreshes its
+ * timestamp. */
+void av_behavior_note_unlink_observed(pid_t pid, u64 process_cookie,
+                                      u64 identity, u64 observed_ns);
+
+/* Latest unlink observation of `identity` by this process incarnation
+ * that is not after `observed_ns` and still within the unlink window;
+ * 0 when there is none. Called at open observation time (the answer is
+ * frozen into the work item) and as a worker fallback. Capturing at open
+ * time matters: the table refreshes one timestamp per entry, so a later
+ * unlink of the same entry would otherwise erase the evidence a pending
+ * open still needs. */
+u64 av_behavior_unlink_observation_lookup(pid_t pid, u64 process_cookie,
+                                          u64 identity, u64 observed_ns);
+
 /* If the open is write-intent (flags indicate O_WRONLY/O_RDWR/O_CREAT/
  * O_TRUNC), update the sliding-window counter and check the sensitive-path
  * list, killing target_pid and logging if either heuristic trips - UNLESS
@@ -105,20 +142,34 @@ u32 av_behavior_path_hash(const char *path);
  * chrooted /documents/f under /.cache/). `created` is the hook-time
  * FMODE_CREATED bit: opens that created a new file go into a separate
  * window that logs bulk creation instead of killing (#256), since
- * tar/unzip/rpm/git extraction creates hundreds of new files. This is the
- * only open-driven entry point: the write-intent kretprobe supplies every
- * classification, including the FMODE_CREATED bit. `pid` is the tgid. */
-void av_behavior_check_openat_preclassified(pid_t pid, const char *path,
-                                            int flags, struct pid *target_pid,
-                                            bool sensitive, bool pseudo,
-                                            bool noise, u32 path_hash,
-                                            bool created);
+ * tar/unzip/rpm/git extraction creates hundreds of new files - UNLESS
+ * the same directory entry was unlinked within the window, in which case
+ * the open is counted as an unlink-then-recreate and a burst kills
+ * (#266) - except an O_EXCL recreate, the git-checkout/replace shape,
+ * which stays in the log-only creation ring. `unlink_identity` is
+ * av_behavior_dentry_identity() of the opened entry,
+ * `unlink_observed_ns` the unlink match frozen at open observation time
+ * (0 when none), `process_cookie` the opening thread group's start_time,
+ * `observed_ns` the probe-time monotonic timestamp used to order the
+ * unlink against this open, and `observed` probe-time jiffies for the
+ * recreate window - all captured at kretprobe entry so a late worker
+ * still correlates against what was observed, not against whenever it
+ * happened to run. This is the only open-driven entry point:
+ * the write-intent kretprobe supplies every classification, including
+ * the FMODE_CREATED bit. `pid` is the tgid. */
+void av_behavior_check_openat_preclassified(
+    pid_t pid, const char *path, int flags, struct pid *target_pid,
+    bool sensitive, bool pseudo, bool noise, u32 path_hash, bool created,
+    u64 unlink_identity, u64 unlink_observed_ns, u64 process_cookie,
+    u64 observed_ns, unsigned long observed);
 
 /* Called from the unlink/unlinkat work handler. Kills target_pid if
  * `path` (the normalized absolute target) is on the sensitive-path
- * list. Trust status does NOT exempt this check. The self-delete
- * heuristic is not here: it is decided on the resolved dentry, see
- * av_behavior_exec_ident_match(). */
+ * list. Trust status does NOT exempt this check. The unlink-then-
+ * recreate evidence is NOT recorded here: it is captured synchronously
+ * in the inode-level probe, see av_behavior_note_unlink_observed().
+ * The self-delete heuristic is not here either: it is decided on the
+ * resolved dentry, see av_behavior_exec_ident_match(). */
 void av_behavior_check_unlink(const char *path, struct pid *target_pid);
 
 /* Self-delete detection on exec identity (see the comment above
@@ -163,9 +214,15 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
  * flags a rename involving a sensitive path on either end. Same
  * trust exemption as av_behavior_check_openat: trust skips the
  * volume-based signal only, never the sensitive-path check. `pid` is
- * the tgid - see the note above. */
+ * the tgid - see the note above. `process_cookie` is the renaming
+ * thread group's leader start_time, captured in the rename probe: it
+ * initializes/validates the entry's incarnation (see
+ * entry_begin_incarnation in behavior.c) so rename activity recorded
+ * before the first exec/open is preserved, and a deferred worker from
+ * a previous incarnation of the pid cannot record into the entry. */
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
-                               const char *newpath, struct pid *target_pid);
+                               const char *newpath, struct pid *target_pid,
+                               u64 process_cookie);
 
 /* #263: log-only accounting for a rename that replaced an EXISTING regular
  * file. Called from the work item queued by the security_inode_rename kprobe
@@ -173,8 +230,12 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
  * av_behavior_check_rename()). Emits at most one event=bulk-replace line per
  * process incarnation; there is deliberately no kill path. `pid` is the
  * tgid - see the note above. `path` is the hook-time rendering of the new
- * (replaced) name; it may be mount-relative. */
-void av_behavior_note_replace(pid_t pid, const char *path);
+ * (replaced) name; it may be mount-relative. `process_cookie` is the
+ * renaming thread group's leader start_time, captured in the inode-rename
+ * probe, with the same incarnation ownership rule as
+ * av_behavior_check_rename(). */
+void av_behavior_note_replace(pid_t pid, const char *path,
+                              u64 process_cookie);
 
 /* Trusted-binary-hash management, mirroring sigtable.c's pattern.
  * Returns 0 on success, negative errno on failure (-EINVAL for a

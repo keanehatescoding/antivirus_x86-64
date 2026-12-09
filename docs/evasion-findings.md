@@ -374,9 +374,53 @@ Two evasion shapes follow from that split:
    only log, and `is_extension_append_rename()` deliberately rejects
    `.tmp -> fN` because the new basename is shorter. No unlink is needed.
 
-Both gaps are accepted for the kill path. Closing either needs a signal
-beyond simple event counting — for example correlating creation with a
-later unlink or replacement — and neither is claimed to be solved here.
+The reversed order of shape 1 - **unlink then recreate at the same
+path** - is detected since #266. The inode-level unlink probe records
+the resolved directory entry's identity (superblock plus every
+component name from the dentry up to its filesystem root) together with
+the observation timestamp, synchronously at unlink time; a created open
+whose identity matches, for the same process incarnation, is counted as
+a recreate instead of a fresh file, and `RECREATE_THRESHOLD` distinct
+same-entry recreates inside the window kill with
+`reason="rapid unlink-and-recreate (possible ransomware pattern)"`.
+Plain creation bursts never match the unlink evidence, so extraction
+keeps the #256 log-only treatment, and unlinking many files while
+creating many **different** ones (rsync --delete, git checkout) does not
+kill because the correlation is per directory entry. Because the
+identity is the entry the kernel resolved - not a lexical rendering of
+the name - a symlinked directory, `..`, or a bind mount correlates on
+what was actually removed, and a later creation of a merely
+similar-looking path does not. The open is also required to have been
+observed after the unlink and within the window, so workers draining a
+stale backlog together cannot correlate old unlinks with new opens.
+The evidence table is bounded and a hash collision is possible, so a
+correlation can be missed (or, with vanishing probability, spurious):
+this is volume evidence, not proof - the probe runs before the
+filesystem's `->unlink()` and an unlink that later fails is recorded
+too. The table holds `MAX_UNLINK_OBSERVATIONS` entries; a flood of
+unrelated unlinks can evict evidence before its recreate is seen, which
+is a false negative.
+
+Two policy details keep that signal from turning into false positives:
+
+- **O_EXCL recreates are log-only.** Git's checkout unlinks a tracked
+  file and immediately recreates it with `O_CREAT|O_EXCL`
+  (`write_entry()`), one process changing any number of files when
+  switching commits. Those opens stay in the creation ring (still
+  reported by `event=bulk-create`) instead of feeding the kill ring.
+  In-place replacement by ransomware does not need exclusivity, so it
+  keeps feeding the kill ring; an attacker who deliberately adds
+  `O_EXCL` trades the kill-worthy shape for the log-only one.
+- **The recreate ring is keyed by resolved entry identity**, not by a
+  rendered pathname, so bind-mount aliases of one entry count as one
+  recreate rather than as many. Counting anchors on event time, not
+  worker completion order: a work item may run before an earlier one,
+  and a trailing window anchored only at `now` would treat the later
+  event as infinitely old and never reach the threshold. Events older
+  than the window around the newest observation are still rejected.
+
+Create-then-unlink remains an accepted gap for the kill path: it still
+needs a signal beyond simple event counting.
 The second shape now has **visibility instead of detection**: the
 `security_inode_rename` kprobe counts renames that replace an existing
 regular file and emits one `event=bulk-replace` line per process

@@ -8,6 +8,11 @@
 #   - a creation-heavy burst must log (event=bulk-create), not kill
 #   - temp-file replacements must log (event=bulk-replace), never kill;
 #     plain moves that replace nothing must not log it
+#   - #266: unlink-then-recreate at the SAME path must be killed, while
+#     unlinking many files and creating many DIFFERENT ones (rsync
+#     --delete shape) must survive
+#   - #266: unlink-then-recreate with O_EXCL (the git checkout shape,
+#     one process replacing 50+ tracked files) must survive
 #
 # All fixtures are built BEFORE loading av.ko: generating hundreds of
 # files with the module loaded would itself trip the heuristic and kill
@@ -50,8 +55,14 @@ if ! dmesg -c >/dev/null 2>&1; then
 fi
 
 WORK="$(mktemp -d /tmp/av_bulk_write.XXXXXX)" || exit 1
+# Physical path: stable absolute names for the log/dmesg assertions and the
+# sensitive-path checks. #266 correlation itself is by resolved directory
+# entry identity, so it no longer depends on the two sides rendering the
+# same spelling.
+WORK="$(cd "$WORK" && pwd -P)" || exit 1
 AVD_PID=""
 AV_LOADED=0
+BIND_MOUNTS=()
 cleanup() {
     [ -n "$AVD_PID" ] && kill "$AVD_PID" 2>/dev/null || true
     wait "$AVD_PID" 2>/dev/null || true
@@ -60,6 +71,21 @@ cleanup() {
     # loaded av.ko must not silently remove someone else's protection.
     if [ "$AV_LOADED" -eq 1 ]; then
         rmmod av 2>/dev/null || true
+    fi
+    if [ "${#BIND_MOUNTS[@]}" -gt 0 ]; then
+        UNMOUNT_FAILED=0
+        for m in "${BIND_MOUNTS[@]}"; do
+            if ! umount "$m" 2>/dev/null; then
+                echo "cleanup: failed to unmount $m" >&2
+                UNMOUNT_FAILED=1
+            fi
+        done
+        # Keep the workspace while an alias is still mounted: removing it
+        # would leave the mount behind and hide which one failed.
+        if [ "$UNMOUNT_FAILED" -ne 0 ]; then
+            echo "cleanup: keeping $WORK (bind mount still active)" >&2
+            return
+        fi
     fi
     rm -rf "$WORK"
 }
@@ -83,11 +109,38 @@ SRC="$WORK/src"
 OVERWRITE="$WORK/overwrite"
 REPLACE="$WORK/replace"
 MOVE="$WORK/move"
-mkdir -p "$SRC" "$OVERWRITE" "$REPLACE" "$MOVE"
+# #266 fixtures: same-path unlink/recreate, unlink many + create different,
+# and a handful of same-path recreates below the threshold.
+RECREATE="$WORK/recreate"
+RECREATE_MIX="$WORK/recreate_mix"
+RECREATE_FEW="$WORK/recreate_few"
+CHECKOUT="$WORK/checkout"
+mkdir -p "$SRC" "$OVERWRITE" "$REPLACE" "$MOVE" \
+         "$RECREATE" "$RECREATE_MIX" "$RECREATE_FEW" "$CHECKOUT"
 for i in $(seq 1 240); do printf 'file %s\n' "$i" > "$SRC/file_$i.txt"; done
 for i in $(seq 1 120); do printf 'old\n' > "$OVERWRITE/f$i"; done
 # Targets for the bulk-replace (write temp, rename over existing) case.
 for i in $(seq 0 119); do printf 'old\n' > "$REPLACE/f$i"; done
+for i in $(seq 0 119); do printf 'old\n' > "$RECREATE/f$i"; done
+for i in $(seq 0 119); do printf 'old\n' > "$RECREATE_MIX/f$i"; done
+for i in $(seq 0 19); do printf 'old\n' > "$RECREATE_FEW/f$i"; done
+for i in $(seq 0 119); do printf 'old\n' > "$CHECKOUT/f$i"; done
+# 50 bind-mount aliases of ONE directory: the same entry spelled 50 ways.
+# A recreate through a different alias each time must count once, because
+# the ring is keyed by resolved entry identity, not by rendered pathname.
+BIND="$WORK/bind"
+BIND_OK=1
+mkdir -p "$BIND/real"
+printf 'old\n' > "$BIND/real/f"
+for i in $(seq 0 49); do
+    mkdir -p "$BIND/alias/$i"
+    if mount --bind "$BIND/real" "$BIND/alias/$i" 2>/dev/null; then
+        BIND_MOUNTS+=("$BIND/alias/$i")
+    else
+        BIND_OK=0
+        break
+    fi
+done
 tar -czf "$WORK/archive.tgz" -C "$SRC" . || { fail "tar archive"; exit 1; }
 cat > "$WORK/writer.c" <<'CEOF'
 #include <fcntl.h>
@@ -98,11 +151,85 @@ cat > "$WORK/writer.c" <<'CEOF'
  * shell sleep/read timeouts perturb the probe budget in this test.
  * mode 0: overwrite fN in place; 1: create nN;
  * mode 2: write fN.tmp and rename it OVER existing fN (replacement);
- * mode 3: write fN.tmp and rename it to a fresh mN (plain move). */
+ * mode 3: write fN.tmp and rename it to a fresh mN (plain move);
+ * mode 4: unlink fN then recreate fN (same path, 120x, #266);
+ * mode 5: unlink fN then create unrelated xN (different paths, #266);
+ * mode 6: unlink/recreate fN only 20x (below threshold, #266);
+ * mode 7: unlink fN then recreate it with O_EXCL (git checkout shape);
+ * mode 8: unlink/recreate ONE entry through 50 bind-mount aliases. */
 int main(int argc, char **argv) {
   int i, mode = (argc > 2) ? atoi(argv[2]) : 0;
   int create = (mode == 1);
   if (argc < 2) return 2;
+  if (mode == 4 || mode == 6) {
+    int n = (mode == 6) ? 20 : 120;
+    for (i = 0; i < n; i++) {
+      char p[4096];
+      int fd;
+      snprintf(p, sizeof(p), "%s/f%d", argv[1], i);
+      if (unlink(p) != 0) return 4;
+      fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd < 0) return 6; /* required creation failed: not a completed workload */
+      (void)!write(fd, "x", 1);
+      close(fd);
+      usleep(10000);
+    }
+    return 0;
+  }
+  if (mode == 7) {
+    /* git's checkout_entry_ca(): unlink a tracked path, then
+     * write_entry() reopens it with O_CREAT|O_EXCL. One process doing
+     * this to 50+ files in a window is a legitimate checkout. */
+    for (i = 0; i < 120; i++) {
+      char p[4096];
+      int fd;
+      snprintf(p, sizeof(p), "%s/f%d", argv[1], i);
+      if (unlink(p) != 0) return 4;
+      fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0644);
+      if (fd < 0) return 6; /* required creation failed: not a completed workload */
+      (void)!write(fd, "x", 1);
+      close(fd);
+      usleep(10000);
+    }
+    return 0;
+  }
+  if (mode == 8) {
+    /* One directory entry, 50 different mount-point spellings. Each
+     * unlink/open pair goes through alias i, so a pathname-keyed ring
+     * sees 50 distinct paths while the resolved entry is always the
+     * same one. */
+    for (i = 0; i < 50; i++) {
+      char p[4096];
+      int fd;
+      snprintf(p, sizeof(p), "%s/alias/%d/f", argv[1], i);
+      if (unlink(p) != 0) return 4;
+      fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd < 0) return 6; /* required creation failed: not a completed workload */
+      (void)!write(fd, "x", 1);
+      close(fd);
+      usleep(10000);
+    }
+    return 0;
+  }
+  if (mode == 5) {
+    for (i = 0; i < 120; i++) {
+      char p[4096];
+      snprintf(p, sizeof(p), "%s/f%d", argv[1], i);
+      if (unlink(p) != 0) return 5;
+    }
+    usleep(200000); /* let the unlink work items drain */
+    for (i = 0; i < 120; i++) {
+      char p[4096];
+      int fd;
+      snprintf(p, sizeof(p), "%s/x%d", argv[1], i);
+      fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd < 0) return 6; /* required creation failed: not a completed workload */
+      (void)!write(fd, "x", 1);
+      close(fd);
+      usleep(10000);
+    }
+    return 0;
+  }
   if (mode == 2 || mode == 3) {
     for (i = 0; i < 120; i++) {
       char tmp[4096], dest[4096];
@@ -320,6 +447,87 @@ if dmesg_since "$MARK" | grep -q 'event=bulk-create'; then
     pass "bulk-create was logged"
 else
     fail "no event=bulk-create log line"
+fi
+
+section "6: unlink-then-recreate at the same path is killed (#266)"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$RECREATE" 4 >/dev/null 2>&1 &
+writer=$!
+wait "$writer" 2>/dev/null
+rc=$?
+if [ "$rc" -eq 137 ]; then
+    pass "same-path unlink/recreate writer was SIGKILLed"
+else
+    fail "same-path unlink/recreate writer exited $rc, expected 137"
+fi
+if dmesg_since "$MARK" | grep -q 'reason="rapid unlink-and-recreate'; then
+    pass "unlink-and-recreate kill reason present"
+else
+    fail "no unlink-and-recreate kill logged"
+fi
+
+section "7: unlink many and create DIFFERENT paths is not killed (#266)"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$RECREATE_MIX" 5 >/dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    pass "unlink-many/create-different writer survived"
+else
+    fail "unlink-many/create-different writer exited $rc (expected 0)"
+fi
+if dmesg_since "$MARK" | grep -q 'reason="rapid unlink-and-recreate'; then
+    fail "same-path correlation fired for different paths"
+else
+    pass "no unlink-and-recreate kill for different paths"
+fi
+
+section "8: a few same-path recreates stay below the threshold (#266)"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$RECREATE_FEW" 6 >/dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    pass "20 same-path recreates survived"
+else
+    fail "20 same-path recreates writer exited $rc (expected 0)"
+fi
+if dmesg_since "$MARK" | grep -q 'reason="rapid unlink-and-recreate'; then
+    fail "unlink-and-recreate kill fired below the threshold"
+else
+    pass "no unlink-and-recreate kill below the threshold"
+fi
+
+section "9: O_EXCL unlink/recreate (git checkout shape) is not killed (#266)"
+MARK="$(dmesg_mark)"
+"$WORK/writer" "$CHECKOUT" 7 >/dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    pass "O_EXCL unlink/recreate writer survived (checkout shape)"
+else
+    fail "O_EXCL unlink/recreate writer exited $rc (expected 0)"
+fi
+if dmesg_since "$MARK" | grep -q 'reason="rapid unlink-and-recreate'; then
+    fail "unlink-and-recreate kill fired for the O_EXCL checkout shape"
+else
+    pass "no unlink-and-recreate kill for the O_EXCL checkout shape"
+fi
+
+section "10: bind-mount aliases of one entry count once (#266)"
+if [ "$BIND_OK" -eq 1 ]; then
+    MARK="$(dmesg_mark)"
+    "$WORK/writer" "$BIND" 8 >/dev/null 2>&1
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        pass "alias writer survived (one entry, 50 spellings)"
+    else
+        fail "alias writer exited $rc (expected 0)"
+    fi
+    if dmesg_since "$MARK" | grep -q 'reason="rapid unlink-and-recreate'; then
+        fail "unlink-and-recreate kill fired for aliases of one entry"
+    else
+        pass "no unlink-and-recreate kill for aliases of one entry"
+    fi
+else
+    echo "  SKIP: reason=cannot-bind-mount-aliases (needs mount privileges)"
 fi
 
 echo
