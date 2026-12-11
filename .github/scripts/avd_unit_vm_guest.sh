@@ -163,6 +163,36 @@ for _ in $(seq 1 60); do
     /usr/bin/id >/dev/null
 done
 
+log "wait for avd's control socket"
+# avd treats a control socket it cannot create as non-fatal ("control socket
+# unavailable", scanning carries on), and it binds the socket after it has
+# registered with the module and started its workers, so avctl can reach
+# neither an avd that is only just up nor one that quietly went without. The
+# first run of the detection check below failed on Fedora with "No such file
+# or directory" for /run/avd/control.sock while scans were working. Poll for
+# the socket so a slow start is not a failure, and if it never appears say why:
+# that is then a real finding (avctl and the GUI do not work under the shipped
+# unit on this distribution), not a flake. The diagnostics need no journal
+# line from startup, which the scan flood can rate-limit away.
+CTL_SOCK=/run/avd/control.sock
+for _ in $(seq 1 60); do
+    [ -S "$CTL_SOCK" ] && break
+    sleep 1
+done
+if [ ! -S "$CTL_SOCK" ]; then
+    echo "--- control socket $CTL_SOCK never appeared; diagnostics:"
+    ls -ldZ /run/avd 2>&1 || ls -ld /run/avd 2>&1 || true
+    ls -laZ /run/avd 2>&1 || ls -la /run/avd 2>&1 || true
+    echo "selinux: $(getenforce 2>&1 || true)"
+    echo "--- avd startup messages about the control socket:"
+    journalctl -u avd.service --no-pager -b 2>&1 | \
+        grep -i -E 'control socket|could not create|could not bind|unavailable' | head -20 || true
+    echo "--- recent AVC denials:"
+    ausearch -m avc,user_avc -ts recent 2>&1 | tail -20 || true
+    fail "avd's control socket was never created under the shipped unit"
+fi
+echo "control socket present: $(ls -l "$CTL_SOCK")"
+
 log "detection through the worker: a marker file must convict, a benign file must not"
 # Placed before the counters below so the inconclusive, SECCOMP and SIGSYS
 # assertions also cover these two scans. The random nonce keeps the SHA-256
