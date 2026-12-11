@@ -1312,11 +1312,17 @@ cannot lock itself down stops avd at startup.
 
 ## Open items
 
-- No CI job runs avd at all, with or without privilege separation: the QEMU
-  boot job has no avd, libyara or libnl in its static initramfs, and the
-  end-to-end scripts need root, a module build and (for fanotify) a VM. A job
-  that does would be the safety net Stage 2 wants; it is a separate piece of
-  work.
+- `.github/workflows/avd-unit-systemd.yml` runs avd under the shipped unit with
+  `AVD_PRIVSEP=1` in throwaway Ubuntu and Fedora VMs: it checks the spawner's
+  and the main process's `/proc` state, requires real scans with no
+  inconclusive results, no `SECCOMP` audit records and no `SIGSYS`, and
+  requires a marker file to be convicted by a CI-only YARA rule (so the verdict
+  has to come out of a worker) while a benign file stays CLEAN. It runs
+  nightly, on pushes to master that touch avd, the module, packaging or tests,
+  and on demand, not on every pull request (the hosted runners have no KVM and
+  a run takes 10 to 15 minutes). The QEMU boot job still has no avd, and the
+  fanotify end-to-end suite (`tests/test_fanotify_exec.sh --privsep`) is still
+  a manual run, so enforcement (exec refused with `EPERM`) is not covered in CI.
 - The parent's filter and the unit's `SystemCallFilter=` have been traced and
   tested on one distribution (glibc 2.44, Linux 7.3, systemd 262). Before the
   parent filter is enabled elsewhere, run once with `AVD_PRIVSEP_SECCOMP=log`

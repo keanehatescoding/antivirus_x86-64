@@ -61,6 +61,34 @@ if grep -q '^AmbientCapabilities=' "$UNIT"; then
     echo "unit: $(grep -E '^(Environment=AVD_PRIVSEP|AmbientCapabilities|NoNewPrivileges)' "$UNIT" | tr '\n' ' ')"
 fi
 
+log "add a CI-only YARA rule so a detection has to come out of a worker"
+# Nothing else in this job proves the worker can still convict. The kernel
+# module seeds an EICAR SHA-256 signature that the parent matches before any
+# worker runs, and the shipped rules need a real ELF to reach a verdict. A
+# worker that returned CLEAN for everything would pass every other check here.
+# Rules load once at startup, so this has to be in place before avd starts.
+# The marker is a hex string, and the test file below is built with printf
+# escapes, so neither this script nor the rule file contains it literally
+# and nothing that scans them can trip on it.
+RULES_DIR=$(awk '/^ExecStart=/{print $2; exit}' "$UNIT")
+[ -d "$RULES_DIR" ] || fail "cannot find the rules directory from ExecStart= in $UNIT (got '$RULES_DIR')"
+cat > "$RULES_DIR/ci_privsep_worker.yar" <<'EOF'
+rule Ci_Privsep_Worker_Marker
+{
+    meta:
+        description = "CI only: proves an unprivileged worker can still convict"
+        weight = 100
+        override = true
+
+    strings:
+        $m = { 41 56 44 2d 43 49 2d 57 4f 52 4b 45 52 2d 4d 41 52 4b 45 52 }
+
+    condition:
+        $m
+}
+EOF
+chmod 0644 "$RULES_DIR/ci_privsep_worker.yar"
+
 log "create the unprivileged worker user before loading the module"
 getent passwd hyprav-scan >/dev/null || useradd -r -s /usr/sbin/nologin -d / hyprav-scan
 getent group hyprav >/dev/null || groupadd -r hyprav
@@ -134,6 +162,34 @@ for _ in $(seq 1 60); do
     /usr/bin/cat /etc/os-release >/dev/null
     /usr/bin/id >/dev/null
 done
+
+log "detection through the worker: a marker file must convict, a benign file must not"
+# Placed before the counters below so the inconclusive, SECCOMP and SIGSYS
+# assertions also cover these two scans. The random nonce keeps the SHA-256
+# unique, so a hit cannot come from the parent's exact-signature lookup, and
+# the verdict has to name the CI rule, which only a worker's YARA scan can
+# produce. The CLEAN control catches a worker that convicts everything.
+AVCTL="$REPO/userspace/avctl/avctl"
+[ -x "$AVCTL" ] || fail "avctl was not built at $AVCTL"
+DETDIR=$(mktemp -d /var/tmp/avd-ci-det.XXXXXX)
+chmod 0755 "$DETDIR"
+nonce=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+printf '\x41\x56\x44\x2d\x43\x49\x2d\x57\x4f\x52\x4b\x45\x52\x2d\x4d\x41\x52\x4b\x45\x52 %s\n' \
+    "$nonce" > "$DETDIR/marker.bin"
+printf 'benign file %s\n' "$nonce" > "$DETDIR/benign.txt"
+
+out=$("$AVCTL" scan "$DETDIR/marker.bin" 2>&1) || fail "avctl scan of the marker file failed: $out"
+echo "$out"
+grep -q '^MALICIOUS: .* - .*Ci_Privsep_Worker_Marker' <<<"$out" || \
+    fail "marker file was not convicted by the CI rule through the worker: $out"
+[ ! -e "$DETDIR/marker.bin" ] || fail "marker file was convicted but not quarantined"
+
+out=$("$AVCTL" scan "$DETDIR/benign.txt" 2>&1) || fail "avctl scan of the benign file failed: $out"
+echo "$out"
+grep -q '^CLEAN: ' <<<"$out" || fail "benign file was not reported CLEAN: $out"
+[ -e "$DETDIR/benign.txt" ] || fail "benign file disappeared after a CLEAN scan"
+rm -rf "$DETDIR"
+
 sleep 3
 scans=$($JOURNAL | grep -c 'scan request' || true)
 # analyze_in_worker() logs "inconclusive in the worker" when the worker
