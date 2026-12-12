@@ -109,6 +109,18 @@ systemctl is-active --quiet auditd || pgrep -x auditd >/dev/null || \
 [ -r /var/log/audit/audit.log ] || \
     fail "/var/log/audit/audit.log is not readable; cannot assert SECCOMP audit records"
 
+log "prepare a bulk-extraction archive (before the module is loaded)"
+# #256: with av.ko loaded and avd registered, `tar xzf` of a source tree was
+# SIGKILLed by the "rapid file modification" heuristic. The archive is built
+# now because generating hundreds of files with the module loaded would trip
+# the same heuristic on the setup itself; it is extracted after the daemon is
+# up, further down.
+BULK_TGZ=$(mktemp /var/tmp/avd-ci-bulk.XXXXXX.tgz)
+tar -C "$REPO" --exclude=./.git -czf "$BULK_TGZ" .
+BULK_ENTRIES=$(tar -tzf "$BULK_TGZ" | wc -l)
+echo "bulk archive: $BULK_ENTRIES entries"
+[ "$BULK_ENTRIES" -ge 200 ] || fail "bulk archive has only $BULK_ENTRIES entries; too few to exercise the heuristic"
+
 log "load module, start the shipped unit"
 cd "$REPO/av"
 rmmod av 2>/dev/null || true
@@ -238,6 +250,26 @@ echo "$out"
 grep -q '^CLEAN: ' <<<"$out" || fail "benign file was not reported CLEAN: $out"
 [ -e "$DETDIR/benign.txt" ] || fail "benign file disappeared after a CLEAN scan"
 rm -rf "$DETDIR"
+
+log "bulk extraction with the module loaded and avd registered (#256)"
+# The exact shape of #256: one tar process creating hundreds of files while
+# the module's behavioral engine and the daemon are both live. It must finish,
+# extract everything, and leave no "rapid file modification" kill in the log.
+rapid_before=$(dmesg | grep -c 'reason="rapid file modification' || true)
+BULK_DST=$(mktemp -d /tmp/avd-ci-bulk.XXXXXX)
+bulk_rc=0
+tar -xzf "$BULK_TGZ" -C "$BULK_DST" || bulk_rc=$?
+rapid_after=$(dmesg | grep -c 'reason="rapid file modification' || true)
+bulk_files=$(find "$BULK_DST" -mindepth 1 | wc -l)
+echo "tar rc=$bulk_rc extracted=$bulk_files of $BULK_ENTRIES entries rapid_kills=$((rapid_after - rapid_before))"
+if [ "$bulk_rc" -ne 0 ] || [ "$rapid_after" -ne "$rapid_before" ]; then
+    dmesg | grep -E 'kernel-av: event=(detected|bulk-create)' | tail -10 || true
+    fail "tar extraction was killed or failed with the module loaded (rc=$bulk_rc, rapid kills $((rapid_after - rapid_before)))"
+fi
+# tar -t counts the "." root entry, which find -mindepth 1 does not.
+[ "$bulk_files" -ge $((BULK_ENTRIES - 1)) ] || \
+    fail "extraction incomplete: $bulk_files files for $BULK_ENTRIES archive entries"
+rm -rf "$BULK_DST" "$BULK_TGZ"
 
 sleep 3
 scans=$($JOURNAL | grep -c 'scan request' || true)

@@ -1317,7 +1317,9 @@ cannot lock itself down stops avd at startup.
   and the main process's `/proc` state, requires real scans with no
   inconclusive results, no `SECCOMP` audit records and no `SIGSYS`, and
   requires a marker file to be convicted by a CI-only YARA rule (so the verdict
-  has to come out of a worker) while a benign file stays CLEAN. It runs
+  has to come out of a worker) while a benign file stays CLEAN. It also
+  extracts a few-hundred-entry tarball with the module loaded and avd
+  registered and requires no "rapid file modification" kill (#256). It runs
   nightly, on pushes to master that touch avd, the module, packaging or tests,
   and on demand, not on every pull request (the hosted runners have no KVM and
   a run takes 10 to 15 minutes). The QEMU boot job still has no avd, and the
