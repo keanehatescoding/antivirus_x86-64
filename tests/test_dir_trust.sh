@@ -31,8 +31,10 @@ trap cleanup EXIT
 
 awk '/^static int trust_one_component\(/ {in_body=1} in_body{print} in_body && /^}/{exit}' \
     "$AVD" > "$BUILD_DIR/func.inc"
-if ! grep -q S_IWGRP "$BUILD_DIR/func.inc"; then
-    echo "FAIL: could not extract trust_one_component() from $AVD"
+awk '/^static int dir_hierarchy_trusted\(/ {in_body=1} in_body{print} in_body && /^}/{exit}' \
+    "$AVD" >> "$BUILD_DIR/func.inc"
+if ! grep -q S_IWGRP "$BUILD_DIR/func.inc" || ! grep -q dir_hierarchy_trusted "$BUILD_DIR/func.inc"; then
+    echo "FAIL: could not extract trust_one_component()/dir_hierarchy_trusted() from $AVD"
     exit 1
 fi
 
@@ -40,6 +42,7 @@ cat > "$BUILD_DIR/harness.c" <<'EOF'
 /* Built and run by tests/test_dir_trust.sh only. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +54,15 @@ cat > "$BUILD_DIR/harness.c" <<'EOF'
 #include "func.inc"
 
 int main(int argc, char **argv) {
+  /* "hier <fixture-root> <path> <sticky_ok>": chroot into the fixture so
+   * "/" is a directory with controlled owner/mode, then run the whole
+   * chain check on <path> (as the final component's caller would). */
+  if (argc == 5 && strcmp(argv[1], "hier") == 0) {
+    if (chroot(argv[2]) != 0 || chdir("/") != 0)
+      return 2;
+    return dir_hierarchy_trusted("test dir", argv[3], argv[4][0] == '1') == 0
+               ? 0 : 1;
+  }
   /* argv: path ancestor(0/1) sticky_ok(0/1); prints nothing, exit 0 =
    * trusted, 1 = refused. stderr (avd's own message) is kept. */
   if (argc != 4)
@@ -109,6 +121,31 @@ check refused "0775 root:65534 ancestor (non-root group)"       0775 0 65534 1 1
 check refused "0775 65534:root ancestor (non-root owner)"       0775 65534 0 1 1
 check refused "0777 root:root ancestor (other-write is never ok)" 0777 0 0 1 0
 check refused "0772 root:root ancestor (other-write is never ok)" 0772 0 0 1 0
+
+# Whole-chain checks with a controlled "/" (the harness chroots into it).
+# check_hier <want> <desc> <mode> <uid> <gid> <path> [sticky_ok]
+check_hier() {
+    local want="$1" desc="$2" mode="$3" uid="$4" gid="$5" path="$6" sticky="${7:-1}"
+    local d="$FIX/h$((n++))" rc
+    if ! { mkdir "$d" && mkdir "$d/sub" && chown "$uid:$gid" "$d" && chmod "$mode" "$d" \
+           && chmod 0755 "$d/sub"; }; then
+        echo "  FAIL: fixture setup for: $desc"; FAIL=$((FAIL+1)); return
+    fi
+    "$BUILD_DIR/harness" hier "$d" "$path" "$sticky" 2>/dev/null
+    rc=$?
+    if { [ "$want" = trusted ] && [ "$rc" -eq 0 ]; } ||
+       { [ "$want" = refused ] && [ "$rc" -eq 1 ]; }; then
+        echo "  PASS: $desc"; PASS=$((PASS+1))
+    else
+        echo "  FAIL: $desc (want $want, rc=$rc)"; FAIL=$((FAIL+1))
+    fi
+}
+
+check_hier trusted "chain /sub with / 0775 root:root (stock Fedora Cloud)" 0775 0 0 /sub
+check_hier refused "chain / itself with / 0775 root:root (final component)" 0775 0 0 /
+check_hier refused "chain / itself with / 0775 root:root, no sticky allowance" 0775 0 0 / 0
+check_hier trusted "chain / itself with / 0755 root:root"                 0755 0 0 /
+check_hier refused "chain /sub with / 0775 root:65534"                    0775 0 65534 /sub
 
 echo
 echo "dir trust: $PASS passed, $FAIL failed"

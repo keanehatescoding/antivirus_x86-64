@@ -1662,6 +1662,12 @@ static int dir_hierarchy_trusted(const char *label, const char *dir,
     buf[--len] = '\0';
   /* "/" itself is an ancestor of everything: sticky-tolerant, like
    * all non-final components. (In practice root-owned 555/755.) */
+  if (len == 1) {
+    /* The directory IS "/": it is the final component, so it gets the
+     * caller's policy and never the ancestor exception (a socket in
+     * "/" with "/" group-writable must stay refused). */
+    return trust_one_component(label, "/", allow_sticky_ww, false);
+  }
   if (trust_one_component(label, "/", true, true) != 0)
     return -1;
   /* Every deeper prefix ending at a component boundary, shallow
