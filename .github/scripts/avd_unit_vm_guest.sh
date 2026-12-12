@@ -224,34 +224,58 @@ fi
 echo "control socket present: $(ls -l "$CTL_SOCK")"
 
 log "let the scan workload drain before the detection check"
-# The VM is software-emulated (TCG, two vCPUs) on the hosted runners. The scan
-# workload above leaves several hyprav-scan workers runnable, and an avctl scan
-# issued on top of them has been seen to hit avctl's fixed 30 second reply
-# timeout with avd having logged nothing (the intermittent "timed out waiting
-# for avd response" failures, worst on Ubuntu). Wait until no worker is
-# runnable for three samples in a row. This is not a retry: a worker that
-# really spins forever never drains, which fails here with its CPU time in the
-# diagnostics instead of as an unexplained scan timeout later.
+# The VM is software-emulated (TCG, two vCPUs) on the hosted runners, and avd
+# rescans every exec the module reports (its verdict cache only serves the
+# fanotify path), so the scan workload above leaves a backlog in the worker
+# pool. An avctl scan issued behind that backlog has been seen to hit avctl's
+# fixed 30 second reply timeout with avd having logged nothing (the
+# intermittent "timed out waiting for avd response" failures, worst on
+# Ubuntu). Wait until no worker is runnable for three samples in a row.
+#
+# This loop must not exec anything: every exec is itself a scan request, so a
+# `ps | awk | sleep` probe keeps the pool busy and never sees it drain. It
+# uses shell builtins and /proc reads only. It is not a retry: workers that
+# never go idle fail the step with their CPU time in the diagnostics.
+exec 9<> <(:)
+count_runnable_workers() {
+    local d line comm state n=0 p
+    for d in /proc/[0-9]*; do
+        p=${d#/proc/}
+        [ "$p" = "$pid" ] && continue
+        [ "$p" = "$spawner" ] && continue
+        read -r line < "$d/stat" 2>/dev/null || continue
+        comm=${line#*(}
+        comm=${comm%%)*}
+        [ "$comm" = avd ] || continue
+        state=${line##*) }
+        state=${state%% *}
+        [ "$state" = R ] && n=$((n + 1))
+    done
+    echo "$n"
+}
 quiet=0
 drain_s=0
-while [ "$drain_s" -lt 240 ]; do
-    busy=$(ps -eo stat,user:20,comm | awk '$1 ~ /^R/ && $2 == "hyprav-scan" && $3 == "avd" {n++} END {print n+0}')
+busy=0
+while [ "$drain_s" -lt 300 ]; do
+    busy=$(count_runnable_workers)
     if [ "$busy" -eq 0 ]; then
         quiet=$((quiet + 1))
         [ "$quiet" -ge 3 ] && break
     else
         quiet=0
     fi
-    sleep 1
+    read -r -t 1 -u 9 _ || true
     drain_s=$((drain_s + 1))
 done
-echo "drain wait: ${drain_s}s, runnable workers=$busy, loadavg=$(cut -d' ' -f1-3 /proc/loadavg)"
+read -r l1 l2 l3 _ < /proc/loadavg
+echo "drain wait: ${drain_s}s, runnable workers=$busy, loadavg=$l1 $l2 $l3"
 if [ "$quiet" -lt 3 ]; then
-    avd_diag "hyprav-scan workers still runnable after ${drain_s}s"
+    avd_diag "avd workers still runnable after ${drain_s}s"
     sleep 5
     avd_diag "same, five seconds later"
-    fail "hyprav-scan workers never went idle after the scan workload (spinning, not draining)"
+    fail "avd workers never went idle after the scan workload (spinning, not draining)"
 fi
+exec 9<&-
 
 log "detection through the worker: a marker file must convict, a benign file must not"
 # Placed before the counters below so the inconclusive, SECCOMP and SIGSYS
