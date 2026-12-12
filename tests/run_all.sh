@@ -38,6 +38,12 @@ echo "### test_quarantine_unlink.sh (quarantine's removal of the original, #231)
 "$REPO_ROOT/tests/test_quarantine_unlink.sh" || FAIL=1
 
 echo
+echo "### test_dir_trust.sh (avd's per-directory trust gate, group-write on root:root ancestors) ###"
+# Builds avd's trust_one_component() into a harness; needs root to chown
+# fixtures and skips itself otherwise. No module, no VM.
+"$REPO_ROOT/tests/test_dir_trust.sh" || FAIL=1
+
+echo
 echo "### test_quarantine_dirfd.sh (quarantine created through the pinned dirfd, #231) ###"
 # Same no-root-needed reasoning as test_sha256.sh above - pure
 # source-level greps, no module, no VM.
