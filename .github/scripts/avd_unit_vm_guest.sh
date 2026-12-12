@@ -163,6 +163,49 @@ for _ in $(seq 1 60); do
     /usr/bin/id >/dev/null
 done
 
+log "wait for avd's control socket"
+# avd treats a control socket it cannot create as non-fatal ("control socket
+# unavailable", scanning carries on), and it binds the socket after it has
+# registered with the module and started its workers, so avctl can reach
+# neither an avd that is only just up nor one that quietly went without. The
+# first run of the detection check below failed on Fedora with "No such file
+# or directory" for /run/avd/control.sock while scans were working. Poll for
+# the socket so a slow start is not a failure, and if it never appears say why:
+# that is then a real finding (avctl and the GUI do not work under the shipped
+# unit on this distribution), not a flake.
+CTL_SOCK=/run/avd/control.sock
+
+# Everything worth knowing when avd's control path misbehaves. The journal tail
+# that the workflow prints after a failure is the last 200 lines, which the
+# per-scan flood fills, so the startup lines (where "control socket
+# unavailable" is explained) are gone by then; ask for them here, minus the
+# per-scan lines.
+avd_diag() {
+    echo "--- avd diagnostics ($1)"
+    echo "--- every avd message except per-scan lines:"
+    journalctl -u avd.service --no-pager -b -o cat 2>&1 | \
+        grep -E '^avd: ' | grep -v -E '^avd: (scan request|scan ")' | head -80 || true
+    echo "--- path trust chain (avd refuses a parent others can write):"
+    stat -c '%A %U:%G %n' / /run /run/avd 2>&1 || true
+    namei -l "$CTL_SOCK" 2>&1 || true
+    ls -laZ /run/avd 2>&1 || ls -la /run/avd 2>&1 || true
+    echo "--- avd and avctl threads (state, wait channel):"
+    ps -eLo pid,tid,stat,wchan:32,comm 2>&1 | \
+        awk 'NR == 1 || $5 ~ /avd|avctl|scan/' | head -40 || true
+    echo "--- selinux: $(getenforce 2>&1 || true); recent AVC denials:"
+    ausearch -m avc,user_avc -ts recent 2>&1 | tail -20 || true
+}
+
+for _ in $(seq 1 60); do
+    [ -S "$CTL_SOCK" ] && break
+    sleep 1
+done
+if [ ! -S "$CTL_SOCK" ]; then
+    avd_diag "control socket $CTL_SOCK never appeared"
+    fail "avd's control socket was never created under the shipped unit"
+fi
+echo "control socket present: $(ls -l "$CTL_SOCK")"
+
 log "detection through the worker: a marker file must convict, a benign file must not"
 # Placed before the counters below so the inconclusive, SECCOMP and SIGSYS
 # assertions also cover these two scans. The random nonce keeps the SHA-256
@@ -178,13 +221,19 @@ printf '\x41\x56\x44\x2d\x43\x49\x2d\x57\x4f\x52\x4b\x45\x52\x2d\x4d\x41\x52\x4b
     "$nonce" > "$DETDIR/marker.bin"
 printf 'benign file %s\n' "$nonce" > "$DETDIR/benign.txt"
 
-out=$("$AVCTL" scan "$DETDIR/marker.bin" 2>&1) || fail "avctl scan of the marker file failed: $out"
+out=$("$AVCTL" scan "$DETDIR/marker.bin" 2>&1) || {
+    avd_diag "marker scan failed"
+    fail "avctl scan of the marker file failed: $out"
+}
 echo "$out"
 grep -q '^MALICIOUS: .* - .*Ci_Privsep_Worker_Marker' <<<"$out" || \
     fail "marker file was not convicted by the CI rule through the worker: $out"
 [ ! -e "$DETDIR/marker.bin" ] || fail "marker file was convicted but not quarantined"
 
-out=$("$AVCTL" scan "$DETDIR/benign.txt" 2>&1) || fail "avctl scan of the benign file failed: $out"
+out=$("$AVCTL" scan "$DETDIR/benign.txt" 2>&1) || {
+    avd_diag "benign scan failed"
+    fail "avctl scan of the benign file failed: $out"
+}
 echo "$out"
 grep -q '^CLEAN: ' <<<"$out" || fail "benign file was not reported CLEAN: $out"
 [ -e "$DETDIR/benign.txt" ] || fail "benign file disappeared after a CLEAN scan"
