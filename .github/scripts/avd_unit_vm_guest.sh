@@ -169,10 +169,24 @@ echo "pid=$pid NNP=$nnp CapPrm=$(awk '/^CapPrm/{print $2}' "/proc/$pid/status")"
 echo "spawner=$spawner NNP=$snnp CapPrm=$sprm"
 
 log "real scan workload (module loaded, worker user present)"
-for _ in $(seq 1 60); do
+# Paced on purpose. The module reports every exec without waiting for the
+# verdict, so a tight loop of 180 execs puts 180 scan requests in front of the
+# worker pool at once. On the software-emulated (TCG) two-vCPU runners eight
+# workers then share two CPUs, each scan runs several times slower than it
+# does alone, and scans of Ubuntu's Rust coreutils multicall binaries
+# (/usr/lib/cargo/bin/coreutils/*) overrun avd's per-scan deadline: the worker
+# is killed, replaced, and the result is inconclusive, which the "scans were
+# inconclusive" assertion below correctly rejects. About one scan per second
+# keeps the pool near its real operating point. The pause uses a shell builtin
+# (read -t) because a `sleep` would be one more exec to scan.
+exec 9<> <(:)
+for _ in $(seq 1 30); do
     /usr/bin/ls /usr/bin >/dev/null 2>&1
+    read -r -t 1 -u 9 _ || true
     /usr/bin/cat /etc/os-release >/dev/null
+    read -r -t 1 -u 9 _ || true
     /usr/bin/id >/dev/null
+    read -r -t 1 -u 9 _ || true
 done
 
 log "wait for avd's control socket"
@@ -236,7 +250,6 @@ log "let the scan workload drain before the detection check"
 # `ps | awk | sleep` probe keeps the pool busy and never sees it drain. It
 # uses shell builtins and /proc reads only. It is not a retry: workers that
 # never go idle fail the step with their CPU time in the diagnostics.
-exec 9<> <(:)
 count_runnable_workers() {
     local d line comm state n=0 p
     for d in /proc/[0-9]*; do
