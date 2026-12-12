@@ -201,6 +201,11 @@ avd_diag() {
     stat -c '%A %U:%G %n' / /run /run/avd 2>&1 || true
     namei -l "$CTL_SOCK" 2>&1 || true
     ls -laZ /run/avd 2>&1 || ls -la /run/avd 2>&1 || true
+    echo "--- load and avd processes (a worker that is spinning, not just"
+    echo "--- starved, shows CPU time growing between two diagnostics):"
+    cat /proc/loadavg 2>&1 || true
+    ps -eo pid,ppid,stat,user:14,pcpu,time,comm 2>&1 | \
+        awk 'NR == 1 || $7 ~ /avd|avctl/' | head -40 || true
     echo "--- avd and avctl threads (state, wait channel):"
     ps -eLo pid,tid,stat,wchan:32,comm 2>&1 | \
         awk 'NR == 1 || $5 ~ /avd|avctl|scan/' | head -40 || true
@@ -217,6 +222,36 @@ if [ ! -S "$CTL_SOCK" ]; then
     fail "avd's control socket was never created under the shipped unit"
 fi
 echo "control socket present: $(ls -l "$CTL_SOCK")"
+
+log "let the scan workload drain before the detection check"
+# The VM is software-emulated (TCG, two vCPUs) on the hosted runners. The scan
+# workload above leaves several hyprav-scan workers runnable, and an avctl scan
+# issued on top of them has been seen to hit avctl's fixed 30 second reply
+# timeout with avd having logged nothing (the intermittent "timed out waiting
+# for avd response" failures, worst on Ubuntu). Wait until no worker is
+# runnable for three samples in a row. This is not a retry: a worker that
+# really spins forever never drains, which fails here with its CPU time in the
+# diagnostics instead of as an unexplained scan timeout later.
+quiet=0
+drain_s=0
+while [ "$drain_s" -lt 240 ]; do
+    busy=$(ps -eo stat,user:20,comm | awk '$1 ~ /^R/ && $2 == "hyprav-scan" && $3 == "avd" {n++} END {print n+0}')
+    if [ "$busy" -eq 0 ]; then
+        quiet=$((quiet + 1))
+        [ "$quiet" -ge 3 ] && break
+    else
+        quiet=0
+    fi
+    sleep 1
+    drain_s=$((drain_s + 1))
+done
+echo "drain wait: ${drain_s}s, runnable workers=$busy, loadavg=$(cut -d' ' -f1-3 /proc/loadavg)"
+if [ "$quiet" -lt 3 ]; then
+    avd_diag "hyprav-scan workers still runnable after ${drain_s}s"
+    sleep 5
+    avd_diag "same, five seconds later"
+    fail "hyprav-scan workers never went idle after the scan workload (spinning, not draining)"
+fi
 
 log "detection through the worker: a marker file must convict, a benign file must not"
 # Placed before the counters below so the inconclusive, SECCOMP and SIGSYS
