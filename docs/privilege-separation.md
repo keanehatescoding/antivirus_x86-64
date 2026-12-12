@@ -1325,10 +1325,15 @@ cannot lock itself down stops avd at startup.
   a run takes 10 to 15 minutes). The QEMU boot job still has no avd, and the
   fanotify end-to-end suite (`tests/test_fanotify_exec.sh --privsep`) is still
   a manual run, so enforcement (exec refused with `EPERM`) is not covered in CI.
-- The parent's filter and the unit's `SystemCallFilter=` have been traced and
-  tested on one distribution (glibc 2.44, Linux 7.3, systemd 262). Before the
-  parent filter is enabled elsewhere, run once with `AVD_PRIVSEP_SECCOMP=log`
-  and check the audit log. The unit filter has no log mode. On a new distribution, a
+- The parent's filter and the unit's `SystemCallFilter=` were traced on one
+  distribution (glibc 2.44, Linux 7.3, systemd 262). The `avd-unit-systemd`
+  job (above) now also runs the netlink scan path, with scans done in workers,
+  under the shipped unit on Ubuntu 26.04 (systemd 259) and Fedora 43
+  (systemd 258) and requires no `SECCOMP` audit record and no `SIGSYS`, so a
+  gap on the paths that job exercises shows up there. It does not cover the
+  fanotify path (see the first item). Before the parent filter is enabled on
+  another distribution, run once with `AVD_PRIVSEP_SECCOMP=log` and check the
+  audit log. The unit filter has no log mode. On a new distribution, a
   gap in avd itself shows as avd killed by `SIGSYS`, with the call in the
   audit log (or in the core dump's signal info). A gap in a worker shows only
   as `scan of ... failed ... result inconclusive` lines. A call newer than
