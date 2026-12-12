@@ -28,7 +28,11 @@ When you report something, include the commit SHA you tested against
   friends, signature matching, behavioral heuristics, and the netlink
   channel to `avd`
 - `userspace/avd/` — the root-privileged scanning/quarantine daemon and its
-  Unix control socket (`/run/avd/control.sock`)
+  Unix control socket (`/run/avd/control.sock`). With `AVD_PRIVSEP=1`, which
+  the shipped systemd unit sets, the detectors that parse the scanned file
+  (YARA, ssdeep, TLSH) run in unprivileged, seccomp-confined worker
+  processes started by a spawner, and the main process runs with a reduced
+  capability set; see `docs/privilege-separation.md`
 - `userspace/avctl/` — the CLI and its polkit policy (`org.hyprav.avctl.policy`,
   the per-verb `org.hyprav.avctl.*` actions)
 - `userspace/av-gui/` — the GTK4 console and its `pkexec` bridge to `avctl`
@@ -59,6 +63,12 @@ software. All of the following are in scope:
   or `avd`'s control socket (authenticated via `SO_PEERCRED`)
 - Quarantine bugs — path traversal, symlink races, or anything that makes
   quarantine act on a file other than the one that was actually scanned
+- Privilege-separation escapes — with `AVD_PRIVSEP=1`, a crafted file that
+  takes over a scan worker is the threat the design is built around, so a
+  way out of the worker is in scope: a malformed worker reply the parent
+  accepts, a hole in the spawner's control channel, a gap in a seccomp
+  filter, or a worker that keeps a capability, uid or descriptor it should
+  not have
 - Anything that leaves the system fail-open after an operator has
   explicitly set `avctl policy set fail-closed`
 
