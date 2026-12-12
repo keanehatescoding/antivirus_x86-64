@@ -109,6 +109,18 @@ systemctl is-active --quiet auditd || pgrep -x auditd >/dev/null || \
 [ -r /var/log/audit/audit.log ] || \
     fail "/var/log/audit/audit.log is not readable; cannot assert SECCOMP audit records"
 
+log "prepare a bulk-extraction archive (before the module is loaded)"
+# #256: with av.ko loaded and avd registered, `tar xzf` of a source tree was
+# SIGKILLed by the "rapid file modification" heuristic. The archive is built
+# now because generating hundreds of files with the module loaded would trip
+# the same heuristic on the setup itself; it is extracted after the daemon is
+# up, further down.
+BULK_TGZ=$(mktemp /var/tmp/avd-ci-bulk.XXXXXX.tgz)
+tar -C "$REPO" --exclude=./.git -czf "$BULK_TGZ" .
+BULK_ENTRIES=$(tar -tzf "$BULK_TGZ" | wc -l)
+echo "bulk archive: $BULK_ENTRIES entries"
+[ "$BULK_ENTRIES" -ge 200 ] || fail "bulk archive has only $BULK_ENTRIES entries; too few to exercise the heuristic"
+
 log "load module, start the shipped unit"
 cd "$REPO/av"
 rmmod av 2>/dev/null || true
@@ -189,6 +201,11 @@ avd_diag() {
     stat -c '%A %U:%G %n' / /run /run/avd 2>&1 || true
     namei -l "$CTL_SOCK" 2>&1 || true
     ls -laZ /run/avd 2>&1 || ls -la /run/avd 2>&1 || true
+    echo "--- load and avd processes (a worker that is spinning, not just"
+    echo "--- starved, shows CPU time growing between two diagnostics):"
+    cat /proc/loadavg 2>&1 || true
+    ps -eo pid,ppid,stat,user:14,pcpu,time,comm 2>&1 | \
+        awk 'NR == 1 || $7 ~ /avd|avctl/' | head -40 || true
     echo "--- avd and avctl threads (state, wait channel):"
     ps -eLo pid,tid,stat,wchan:32,comm 2>&1 | \
         awk 'NR == 1 || $5 ~ /avd|avctl|scan/' | head -40 || true
@@ -205,6 +222,60 @@ if [ ! -S "$CTL_SOCK" ]; then
     fail "avd's control socket was never created under the shipped unit"
 fi
 echo "control socket present: $(ls -l "$CTL_SOCK")"
+
+log "let the scan workload drain before the detection check"
+# The VM is software-emulated (TCG, two vCPUs) on the hosted runners, and avd
+# rescans every exec the module reports (its verdict cache only serves the
+# fanotify path), so the scan workload above leaves a backlog in the worker
+# pool. An avctl scan issued behind that backlog has been seen to hit avctl's
+# fixed 30 second reply timeout with avd having logged nothing (the
+# intermittent "timed out waiting for avd response" failures, worst on
+# Ubuntu). Wait until no worker is runnable for three samples in a row.
+#
+# This loop must not exec anything: every exec is itself a scan request, so a
+# `ps | awk | sleep` probe keeps the pool busy and never sees it drain. It
+# uses shell builtins and /proc reads only. It is not a retry: workers that
+# never go idle fail the step with their CPU time in the diagnostics.
+exec 9<> <(:)
+count_runnable_workers() {
+    local d line comm state n=0 p
+    for d in /proc/[0-9]*; do
+        p=${d#/proc/}
+        [ "$p" = "$pid" ] && continue
+        [ "$p" = "$spawner" ] && continue
+        read -r line < "$d/stat" 2>/dev/null || continue
+        comm=${line#*(}
+        comm=${comm%%)*}
+        [ "$comm" = avd ] || continue
+        state=${line##*) }
+        state=${state%% *}
+        [ "$state" = R ] && n=$((n + 1))
+    done
+    echo "$n"
+}
+quiet=0
+drain_s=0
+busy=0
+while [ "$drain_s" -lt 300 ]; do
+    busy=$(count_runnable_workers)
+    if [ "$busy" -eq 0 ]; then
+        quiet=$((quiet + 1))
+        [ "$quiet" -ge 3 ] && break
+    else
+        quiet=0
+    fi
+    read -r -t 1 -u 9 _ || true
+    drain_s=$((drain_s + 1))
+done
+read -r l1 l2 l3 _ < /proc/loadavg
+echo "drain wait: ${drain_s}s, runnable workers=$busy, loadavg=$l1 $l2 $l3"
+if [ "$quiet" -lt 3 ]; then
+    avd_diag "avd workers still runnable after ${drain_s}s"
+    sleep 5
+    avd_diag "same, five seconds later"
+    fail "avd workers never went idle after the scan workload (spinning, not draining)"
+fi
+exec 9<&-
 
 log "detection through the worker: a marker file must convict, a benign file must not"
 # Placed before the counters below so the inconclusive, SECCOMP and SIGSYS
@@ -238,6 +309,26 @@ echo "$out"
 grep -q '^CLEAN: ' <<<"$out" || fail "benign file was not reported CLEAN: $out"
 [ -e "$DETDIR/benign.txt" ] || fail "benign file disappeared after a CLEAN scan"
 rm -rf "$DETDIR"
+
+log "bulk extraction with the module loaded and avd registered (#256)"
+# The exact shape of #256: one tar process creating hundreds of files while
+# the module's behavioral engine and the daemon are both live. It must finish,
+# extract everything, and leave no "rapid file modification" kill in the log.
+rapid_before=$(dmesg | grep -c 'reason="rapid file modification' || true)
+BULK_DST=$(mktemp -d /tmp/avd-ci-bulk.XXXXXX)
+bulk_rc=0
+tar -xzf "$BULK_TGZ" -C "$BULK_DST" || bulk_rc=$?
+rapid_after=$(dmesg | grep -c 'reason="rapid file modification' || true)
+bulk_files=$(find "$BULK_DST" -mindepth 1 | wc -l)
+echo "tar rc=$bulk_rc extracted=$bulk_files of $BULK_ENTRIES entries rapid_kills=$((rapid_after - rapid_before))"
+if [ "$bulk_rc" -ne 0 ] || [ "$rapid_after" -ne "$rapid_before" ]; then
+    dmesg | grep -E 'kernel-av: event=(detected|bulk-create)' | tail -10 || true
+    fail "tar extraction was killed or failed with the module loaded (rc=$bulk_rc, rapid kills $((rapid_after - rapid_before)))"
+fi
+# tar -t counts the "." root entry, which find -mindepth 1 does not.
+[ "$bulk_files" -ge $((BULK_ENTRIES - 1)) ] || \
+    fail "extraction incomplete: $bulk_files files for $BULK_ENTRIES archive entries"
+rm -rf "$BULK_DST" "$BULK_TGZ"
 
 sleep 3
 scans=$($JOURNAL | grep -c 'scan request' || true)
