@@ -4,7 +4,9 @@ name: avd unit under real systemd
 # av.ko from this checkout, starts avd.service through the real `make
 # install` unit and checks that real execs reach it and are scanned with
 # privilege separation on, and that a detection still convicts through an
-# unprivileged worker (a CI-only YARA rule, see avd_unit_vm_guest.sh).
+# unprivileged worker (a CI-only YARA rule, see avd_unit_vm_guest.sh), and
+# that a bulk `tar xzf` with the module loaded is not killed as ransomware
+# (#256).
 # This is the check that would have caught #252:
 # the in-guest end-to-end tests start avd outside systemd under setpriv,
 # which applies capability sets as declared and cannot reproduce what a
