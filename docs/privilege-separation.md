@@ -9,8 +9,8 @@ request/reply loop), the spawner with its control channel
 (`privsep_client.h`: reader thread, request table, the `/proc/<pid>/status`
 check, canonical failure on any anomaly). Stage 1e wires them into avd behind
 `AVD_PRIVSEP=1` (see "As wired into avd" under Rollout). Stage 1f locks the
-spawner itself down (`privsep_lockdown.h`: capabilities cut to four,
-`NO_NEW_PRIVS`, a seccomp superset filter; see "As implemented" under "The
+spawner itself down (`privsep_lockdown.h`: it drops to the workers' uid with
+no capabilities, `NO_NEW_PRIVS`, a seccomp superset filter; see "As implemented" under "The
 spawner"), and avd now logs why the spawner died (see "Open items").
 `tests/test_fanotify_exec.sh --privsep` runs the end-to-end fanotify suite with
 privilege separation on (see "End-to-end test with privilege separation on");
@@ -223,16 +223,19 @@ The spawner:
 
 - stays single-threaded for its whole life, so it can always `fork()` safely
 - holds the compiled rules and corpora, which every worker it forks inherits
-- is the only process that holds `CAP_SETUID`, `CAP_SETGID` and `CAP_SETPCAP`
-  (the last to empty a worker's bounding set), plus `CAP_KILL`, which it needs
-  to signal a worker running as a different uid; everything else is dropped,
-  with `NO_NEW_PRIVS` and a seccomp filter that is a **superset** of the
-  worker allowlist (see "Seccomp filters stack" below)
+- runs as the workers' own uid and gid with every capability set empty: avd
+  starts it as root, and the first thing it does is what a worker's hardening
+  does (empty the bounding set, drop to the dedicated uid and gid, clear the
+  capabilities), then `NO_NEW_PRIVS` and a seccomp filter that is a
+  **superset** of the worker allowlist (see "Seccomp filters stack" below).
+  Its workers inherit all of that and only verify it. It needs no `CAP_KILL`
+  because a process may signal another with the same uid
 - never reads a scanned file or handles file content, so it is not part of
   the attack surface
 
-This also answers "who keeps the bootstrap capabilities for respawns": the
-spawner does, and the main process does not need them (Stage 2).
+This also answers "who keeps the bootstrap capabilities for respawns": nobody
+does. Respawned workers inherit their credentials from the spawner, so no
+process holds `CAP_SETUID` or `CAP_SETGID` after avd has started it.
 
 **As implemented (`privsep_spawner.h`).** The behaviour above is in, and the
 spawner's own lockdown is described in the next subsection. These details are
@@ -282,20 +285,21 @@ worth knowing that the sketch did not say:
 **As implemented: the spawner's lockdown (`privsep_lockdown.h`).** The spawner
 locks itself down inside `ps_spawner_run()`, once its own setup is done and
 before it serves anything. It cannot be switched off in a production build.
-The steps run in this order. Steps 1 to 4 are read back; step 5 (seccomp) is
+The steps run in this order. Steps 1 to 5 are read back; step 6 (seccomp) is
 checked only by the return value of `prctl(PR_SET_SECCOMP)`. A failure at any
-step ends the spawner with exit status `16 + step`, avd sees the channel close
-and refuses to run:
+step ends the spawner with exit status `16 + step` (the credential step is
+numbered 6 to keep the older numbers, though it runs second), avd sees the
+channel close and refuses to run:
 
-1. bounding set cut to `CAP_SETUID`, `CAP_SETGID`, `CAP_SETPCAP`, `CAP_KILL`
-   (a missing one is an error: the next step could not raise it)
-2. effective and permitted set to the same four, inheritable empty (which also
-   empties the ambient set)
-3. `NO_NEW_PRIVS`
-4. `PR_SET_PDEATHSIG` again, read back, and `getppid()` must still be avd. A
-   capability drop should not clear it, but the contract is "if avd dies, so
-   do I", so a kernel or a reordering that disagrees fails closed
-5. the seccomp filter, last
+1. bounding set emptied (needs `CAP_SETPCAP`, whose last use this is)
+2. credentials: the workers' uid and gid, supplementary groups cleared, and
+   proof that uid 0 cannot be regained
+3. every capability set emptied (inheritable too, so ambient as well)
+4. `NO_NEW_PRIVS`
+5. `PR_SET_PDEATHSIG`, read back, and `getppid()` must still be avd. It comes
+   after step 2 because the kernel clears the signal when the credentials
+   change; a reordering or a kernel that disagrees fails closed
+6. the seccomp filter, last
 
 The filter is built by a small label assembler (about 75 instructions) rather
 than by hand-computed offsets. It is a superset of the worker allowlist plus
@@ -305,17 +309,19 @@ the code. Things the trace turned up that the sketch missed:
 
 - `set_robust_list`: glibc calls it in every fork child, so it runs after the
   spawner's filter is installed
-- `setuid` and `setgid`: worker hardening probes that `setuid(0)` now fails,
-  and a killed probe would be a worker that can never start
+- the credential family (`setuid`, `setgid`, `setgroups`, `setresuid`,
+  `setresgid`) and `capset`: an earlier version allowed them because every
+  worker changed its own credentials under this filter. Workers now inherit
+  theirs, so the filter leaves them out, and so does `PR_CAPBSET_DROP`
 - `signalfd4` is not on the list at all: the spawner calls it before the
   filter exists, which is why the lockdown comes last. (`rt_sigaction` is on
   the list, through the worker allowlist.)
 
-Argument checks: `prctl` only for the seven options in use (and
-`PR_SET_PDEATHSIG` only with `SIGKILL`, which stops it being cleared with
-`prctl` but not by a credential change; see "Residual risk: a compromised
-spawner can outlive avd" below), `kill` only with `SIGKILL` (the signal only, not the
-target; see "Residual risk: the spawner can signal any process" below), `clone` only with exactly `fork()`'s flags (`CHILD_SETTID`,
+Argument checks: `prctl` only for the six options in use (and
+`PR_SET_PDEATHSIG` only with `SIGKILL`, so it cannot be cleared with `prctl`
+or by a credential change, which the filter also forbids), `kill` only with
+`SIGKILL` (the signal only; the target is limited by the spawner's uid, see
+"Residual risks that are closed" below), `clone` only with exactly `fork()`'s flags (`CHILD_SETTID`,
 `CHILD_CLEARTID`, exit signal `SIGCHLD`, upper half zero, so no threads and no
 `CLONE_NEW*`), `socketpair` only `AF_UNIX`, `prlimit64` only on pid 0,
 `newfstatat` only with `AT_EMPTY_PATH`. Everything else, including `open*`,
@@ -350,8 +356,8 @@ guarantee. The main process also needs no `CAP_KILL` for this.
 
 Orphans. Each worker sets `PR_SET_PDEATHSIG` to `SIGKILL`, and so does the
 spawner with respect to the main process, so killing avd leaves nothing
-running, unless the spawner is compromised (see "Residual risk: a compromised
-spawner can outlive avd"). The signal follows the thread that forked; the spawner is forked by
+running. A compromised spawner cannot clear its signal: it cannot change its
+credentials. The signal follows the thread that forked; the spawner is forked by
 the main thread, which lives as long as the process.
 
 Pool shape: each existing scan thread owns one worker process. The queue, the
@@ -680,7 +686,7 @@ strictest result wins. Three consequences:
    a worker needs, so it is a superset of the worker allowlist plus what only
    the spawner needs
    (`clone`/`fork`, `wait4`, `kill`, `socketpair`, `sendmsg`/`recvmsg`,
-   `poll`, the credential, capability and rlimit calls, `prctl`). A narrow
+   `poll`, the read-only credential and capability checks, `prctl`). A narrow
    spawner filter would kill the workers it creates. The tight worker-only filter above is installed last, inside the
    worker, after hardening.
 2. The `SystemCallFilter=` in `packaging/avd.service` (built, see "The unit:
@@ -711,78 +717,37 @@ use a fresh worker per scan from the spawner (removes it, at the price of one
 `fork()` per scan, which must be measured against the fanotify deadline). This
 is an open question below.
 
-#### Residual risk: the spawner can signal any process
+#### Residual risks that are closed: the spawner's signals and its parent-death signal
 
-The spawner keeps `CAP_KILL` so that it can `SIGKILL` a worker that runs as
-another uid. The seccomp filter pins the signal to `SIGKILL` but not the
-target, so a compromised spawner could `kill(-1, SIGKILL)` or signal avd
-itself. The filter cannot close this: it cannot know which pids are workers,
-and pinning avd's pid would not help either, because `kill()` on any of avd's
-thread ids signals the whole process (checked here, and the thread ids are not
-fixed). The result is a loss of protection, not code execution as root: avd
-dies, the kernel module's own fail-open or fail-closed policy applies until
-systemd restarts it, and an attacker who can do this can also kill other
-services.
+Two risks existed while the spawner stayed root. Both are closed by running it
+as the workers' uid with no capabilities (#103 question 7, three PRs).
 
-How likely it is: the spawner never reads a scanned file. Its only inputs are
-fixed 40-byte control messages from avd and, until a worker reports ready, that
-worker's readiness message, all validated; once a worker is ready its socket
-belongs to avd and the worker can no longer reach the spawner. Compromising it
-takes a bug in that validation, which sees no file content.
+- It could signal any process. It held `CAP_KILL` to `SIGKILL` workers of
+  another uid, and the filter pins the signal but not the target, so a
+  compromised spawner could `kill(-1, SIGKILL)` or signal avd. Now it shares
+  its workers' uid, holds no `CAP_KILL`, and the kernel limits its targets to
+  processes of that uid.
+- It could outlive avd. The kernel clears the parent-death signal when the
+  effective uid or gid changes, and the spawner had to allow `setresuid` and
+  `setresgid` for its workers, so a compromised spawner could clear its own
+  signal (measured: `PR_GET_PDEATHSIG` read 9 before and 0 after
+  `setresgid()`). Now the filter has no credential calls and the signal is
+  set after the credentials are fixed. `tests/test_privsep_lockdown.sh`
+  checks that `setresgid`, `setresuid`, `capset`, `PR_CAPBSET_DROP` and
+  clearing the signal each kill the spawner with `SIGSYS`; they used to be a
+  recorded known gap.
 
-Real fixes are boundary changes, so this is an open question below and not
-part of Stage 1f: run the spawner and its workers in their own PID namespace
-(`CLONE_NEWPID` when avd forks the spawner, which needs `CAP_SYS_ADMIN` at that
-moment; the pid avd's `/proc` check reads from `READY` would then need
-translating), or remove the spawner's need for `CAP_KILL`. The next subsection
-has a way of doing the second that also closes its own problem.
+What it costs. The uid separation between the spawner and its workers is gone:
+a worker that escaped its filter through a kernel bug would have the
+spawner's uid and could signal it. The spawner holds nothing worth taking
+(no capabilities, no files, no sockets but its control channel), and avd's
+control channel to it is the only thing a hijacked spawner could abuse. A
+spawner that is not root also cannot be a path back to root.
 
-#### Residual risk: a compromised spawner can outlive avd
+`ps_client_stop()` in avd (which has no `CAP_KILL` either) cannot `kill()` a
+spawner of another uid, so it skips the blocking `waitpid` when `kill` fails;
+the parent-death signal still ends the spawner.
 
-The parent-death signal is what ends the spawner when avd dies. The kernel
-clears it whenever the process's effective or filesystem uid or gid changes,
-and the spawner keeps `CAP_SETUID` and `CAP_SETGID` and has to allow
-`setresuid`, `setresgid`, `setuid`, `setgid` and `setgroups` in its filter,
-because every worker it forks runs its own credential change and its
-`setuid(0)` probe under that inherited filter before its tight filter exists.
-So the `PR_SET_PDEATHSIG` rule in the filter only closes the direct route
-(`prctl(PR_SET_PDEATHSIG, 0)`); a compromised spawner can still call
-`setresgid()` and the signal is gone.
-
-Measured, as root, with the real lockdown (`ps_spawner_lockdown()`) and the
-real filter, the spawner reading `PR_GET_PDEATHSIG` before and after: with no
-credential change it reads 9 (`SIGKILL`) throughout and is killed when its
-parent is killed; after `setresgid(65534, 65534, 65534)` or
-`setresuid(65534, 65534, 65534)` it reads 0 and keeps running after its parent
-is killed. The filter cannot prevent it: the values the workers need (the
-dedicated uid and gid) are the ones that change the effective id, so pinning
-the arguments does not help, and a filter cannot tell the spawner from the
-workers it forks. `tests/test_privsep_lockdown.sh` records this as a known gap.
-
-What bounds it today. A surviving spawner is not a root process with free
-rein: it is cut to four capabilities and cannot open files, execute programs
-or create sockets. When avd runs under the packaged unit, which sets no
-`KillMode=` and so gets systemd's default `control-group`, systemd kills every
-process left in the unit's cgroup when it stops the unit, before
-`Restart=on-failure` starts it again. That is systemd's documented behaviour
-and has not been exercised here. A manual launch has no such backstop.
-
-A way to close this and the `CAP_KILL` risk together, not built or tested:
-run the spawner as the workers' uid. avd (root) forks the spawner, and the
-spawner's first act is what a worker's hardening does today (empty the
-bounding set, drop to the dedicated uid and gid, clear the capabilities,
-`NO_NEW_PRIVS`, parent-death signal, filter), so its workers inherit all of it
-and need only their rlimits and their tight filter. With no capabilities the
-spawner needs no `CAP_KILL` (a process may signal another whose real or saved
-uid is its own effective uid, which the workers share), no `CAP_SETUID` or
-`CAP_SETGID` (so the filter can drop the whole credential family and the
-effective ids can no longer change) and no `CAP_SETPCAP` (the bounding set is
-already empty and inherited). The spawner would stop being a root process at
-all. The cost: the uid separation between the spawner and its workers goes (a
-worker that escaped its filter through a kernel bug would be the spawner's
-uid, though the spawner would hold nothing worth taking), and worker hardening
-and its tests (Stages 1b and 1c) are reworked, so it is a design change to
-review and not a fix to this slice.
 ### Stage 2: shrink the parent
 
 After init the parent still needs real power, so this stage is smaller than
@@ -829,9 +794,10 @@ and exits instead of running as an unreduced root. The process stays uid 0.
 Everything else goes, notably `CAP_SETUID`, `CAP_SETGID`, `CAP_SETPCAP`,
 `CAP_KILL`, `CAP_SYS_PTRACE`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO` and
 `CAP_MKNOD`. Two things that look like they need a capability do not:
-`ps_client_stop()` still `SIGKILL`s the spawner, which works because both run
-as uid 0 (a signal needs a matching uid or `CAP_KILL`), and the client reads
-`/proc/<worker>/status`, which is world-readable.
+`ps_client_stop()` tries to `SIGKILL` the spawner and, if that is refused
+(the spawner has another uid and avd has no `CAP_KILL`), relies on the
+parent-death signal, and the client reads `/proc/<worker>/status`, which is
+world-readable.
 
 The audit behind the table is a reading of every `chown`, `chmod`, `unlink`,
 `rename`, `linkat`, `bind`, `setsockopt`, `fanotify_*`, `/proc` and `exec`
@@ -876,10 +842,12 @@ each step. `tests/test_fanotify_exec.sh --privsep` also reads `CapEff`, `CapPrm`
 `packaging/avd.service` sets, for every start, privilege separation on or not:
 
 - `CapabilityBoundingSet=` to the union of the two sets, `0x2011ef`: the
-  parent's six plus `CAP_SETUID`, `CAP_SETGID`, `CAP_SETPCAP` and `CAP_KILL`
-  for the spawner. The spawner's own lockdown fails if its bounding set lacks
-  any of its four, and with `AVD_PRIVSEP=1` the parent drops those four itself
-  afterwards. Without `AVD_PRIVSEP=1`, avd runs with these ten instead of all
+  parent's six plus `CAP_SETUID`, `CAP_SETGID`, `CAP_SETPCAP` and `CAP_KILL`.
+  The first three are what avd needs to start the spawner, which then drops
+  them itself (it drops credentials and empties its bounding set), and with
+  `AVD_PRIVSEP=1` the parent drops all four afterwards. `CAP_KILL` is no longer
+  used by anything and can leave the unit once that has been validated under
+  systemd. Without `AVD_PRIVSEP=1`, avd runs with these ten instead of all
   of them.
 - `AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_KILL`. With the
   unit's `SystemCallFilter=`/`SystemCallArchitectures=` and
@@ -887,9 +855,9 @@ each step. `tests/test_fanotify_exec.sh --privsep` also reads `CapEff`, `CapPrm`
   (Fedora 43), 259 (Ubuntu 26.04) and 262 (Arch) with `CAP_SETUID` absent
   from `CapPrm` (`0x20116f` rather than `0x2011ef`). The spawner then cannot
   raise it in `capset()`, fails lockdown step 2, and avd exits instead of
-  scanning. Declaring the spawner's four capabilities as ambient makes avd
+  scanning. Declaring the capabilities as ambient makes avd
   start on those systems without changing `NoNewPrivileges=`. The workers
-  still narrow their own sets. The four caps are the minimum needed here;
+  still narrow their own sets. These are the minimum needed here;
   the `/proc/<pid>/status` captures and validation results are in PR #254.
 - `NoNewPrivileges=yes`. avd never `exec()`s, so this costs nothing.
 
@@ -1212,14 +1180,12 @@ superset property against the worker filter, and the assembler's failure modes.
 Against the real kernel it installs the same filter in forked children (no root
 needed) to show that what the spawner uses works, including a real glibc
 `fork()`, and that what it must never do kills it with `SIGSYS`. As root it
-reads a real spawner back from `/proc` (four capabilities in every set,
-`NoNewPrivs`, `Seccomp: 2`) and the worker it made (still fully hardened under
+reads a real spawner back from `/proc` (the workers' uid and gid, every
+capability set empty, `NoNewPrivs`, `Seccomp: 2`) and the worker it made (still fully hardened under
 both filters), injects a failure at each lockdown step, shows that a missing
-`CAP_SETPCAP` or a wrong parent pid is refused before anything serves, and
-kills avd to show the locked-down spawner dies with it. The suite also runs
-cleanly inside a bounding set already cut to the four capabilities (a
-stricter set than the packaged unit's `CapabilityBoundingSet=`), where the first refusal
-moves from the bounding-set step to the capabilities step. `tests/test_perform_scan.sh`
+`CAP_SETPCAP` (with a bounding set still to empty) or a wrong parent pid is
+refused before anything serves, and
+kills avd to show the locked-down spawner dies with it. `tests/test_perform_scan.sh`
 reads the spawner back from inside the real avd and checks that a spawner that
 cannot lock itself down stops avd at startup.
 
@@ -1298,17 +1264,10 @@ cannot lock itself down stops avd at startup.
    million symbols and up at the default) fail open in a worker, as they would
    at YARA's timeout, and the cause is not in the reply (see "The memory
    limit").
-7. The spawner holds `CAP_KILL`, which the filter cannot limit to its
-   workers, and `CAP_SETUID`/`CAP_SETGID`, which let it clear its own
-   parent-death signal (see "Residual risk: the spawner can signal any
-   process" and "Residual risk: a compromised spawner can outlive avd").
-   Options: run the spawner as the workers' uid with no capabilities, which
-   closes both (described under the second risk); a separate PID namespace for
-   the spawner and its workers, with the `/proc` check reworked for
-   namespace-local pids, which closes only the first; or workers that never
-   need a signal from a more privileged process (exit on socket EOF,
-   `RLIMIT_CPU` as the backstop for a hang), which removes `CAP_KILL` but not
-   the case of a worker stuck in a call that does neither.
+7. ~~The spawner holds `CAP_KILL` and can clear its own parent-death signal.~~
+   Resolved: it runs as the workers' uid with no capabilities (see "Residual
+   risks that are closed"). The remaining cost is that a worker and the
+   spawner share a uid.
 
 ## Open items
 
@@ -1351,8 +1310,8 @@ all run with scans done in workers. The watchdog's hold gate sits in the
 parent's scan threads, so it still pins them. It also creates the
 `hyprav-scan` user in the guest if missing (the guest is throwaway) and, once
 scans have run, checks `/proc` independently of avd's own check: the spawner
-is uid 0 with a capability bounding set of exactly `CAP_KILL`, `CAP_SETGID`,
-`CAP_SETUID` and `CAP_SETPCAP` (`0x1e0`), `NO_NEW_PRIVS` and a seccomp filter,
+is the `hyprav-scan` uid and gid with every capability set empty,
+`NO_NEW_PRIVS` and a seccomp filter,
 and every thread of the main process is uid 0 with exactly the six parent
 capabilities (`0x20100f`) and `NO_NEW_PRIVS`, and every worker is the `hyprav-scan` uid and
 gid with no capabilities, `NO_NEW_PRIVS` and a seccomp filter. The host environment does not reach a

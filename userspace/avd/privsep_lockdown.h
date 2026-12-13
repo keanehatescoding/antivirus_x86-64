@@ -2,20 +2,25 @@
  * privsep_lockdown.h - the spawner's own lockdown (#103, Stage 1f; see
  * docs/privilege-separation.md, "The spawner" and "Seccomp filters stack").
  *
- * The spawner is the only process that keeps root's power after avd starts
- * (it has to change a worker's uid and signal it). It never reads a scanned
- * file, so it is not part of the attack surface, but nothing about its job
- * needs the rest of root's capabilities or syscalls either. This header
- * removes them:
+ * The spawner forks the workers and relays their ready and exit messages. It
+ * never reads a scanned file, so it is not part of the attack surface, and it
+ * needs no privilege of its own. avd starts it as root and it then does to
+ * itself what a worker's hardening does before the worker serves anything:
  *
- *   1. bounding set    cut to CAP_SETUID, CAP_SETGID, CAP_SETPCAP, CAP_KILL
- *   2. capabilities    effective and permitted the same four, inheritable
- *                      (and so ambient) empty, read back
- *   3. NO_NEW_PRIVS    set and read back
- *   4. parent death    PR_SET_PDEATHSIG again, read back, and getppid() must
- *                      still be avd (see "Why again" below)
- *   5. seccomp         a filter that is a SUPERSET of the worker allowlist
+ *   1. bounding set    emptied (needs CAP_SETPCAP, whose last use this is)
+ *   2. credentials     the workers' dedicated uid and gid, supplementary
+ *                      groups cleared, and proof that root cannot be regained
+ *   3. capabilities    every set emptied, read back
+ *   4. NO_NEW_PRIVS    set and read back
+ *   5. parent death    PR_SET_PDEATHSIG, read back, and getppid() must still
+ *                      be avd (see "Why after the credentials" below)
+ *   6. seccomp         a filter that is a SUPERSET of the worker allowlist
  *                      plus what only the spawner needs, installed last
+ *
+ * It shares its workers' uid, so it signals them without CAP_KILL, and the
+ * workers inherit this state and only verify it (creds_inherited in
+ * privsep_worker.h). A compromised spawner can therefore signal only
+ * processes of that uid, and cannot clear its own parent-death signal.
  *
  * Same fail-closed shape as ps_worker_harden(): the first failing step is
  * returned (errno left as that step set it) and the spawner exits instead of
@@ -24,25 +29,22 @@
  * Why the filter must be a superset. A seccomp filter is inherited across
  * fork() and can only ever be added to: every attached filter is evaluated and
  * the strictest verdict wins. Each worker is forked by the spawner and then
- * hardens itself, so it runs its whole hardening sequence (close_range,
- * prlimit64, prctl, setgroups, setresuid, capset, ...) and reports ready under
- * THIS filter before its own tight one is installed, and afterwards the
- * worker's filter and this one both apply. A narrow spawner filter would
- * therefore kill the workers it creates. The test suite checks that every
- * syscall the worker filter allows is also allowed here.
+ * hardens itself, so it runs its hardening sequence (close_range, prlimit64,
+ * prctl, the read-only credential and capability checks, ...) and reports
+ * ready under THIS filter before its own tight one is installed, and
+ * afterwards the worker's filter and this one both apply. A narrow spawner
+ * filter would therefore kill the workers it creates. The test suite checks
+ * that every syscall the worker filter allows is also allowed here.
  *
- * Why again (step 4). The kernel clears the parent-death signal when the
- * process's credentials change in a way that can widen access. Dropping
- * capabilities should not do that, but the spawner's contract with avd is
- * "if avd dies, so do I", so it is set again after the drop and read back,
- * which makes a future reordering or a kernel that behaves differently fail
- * closed instead of leaving an orphaned process holding CAP_SETUID.
- *
- * This guards against mistakes, not against a compromised spawner: it keeps
- * CAP_SETUID and CAP_SETGID, the filter has to allow the credential calls
- * (workers make them under it), and changing the effective uid or gid clears
- * the signal. See docs/privilege-separation.md, "Residual risk: a compromised
- * spawner can outlive avd".
+ * Why after the credentials (step 5). The kernel clears the parent-death
+ * signal when the process's credentials change, so it is set after them and
+ * read back, and getppid() is checked, so a future reordering or a kernel that
+ * behaves differently fails closed instead of leaving an orphaned process.
+ * The filter keeps setresuid(), setresgid(), setuid(), setgid(), setgroups()
+ * and capset() out, so a compromised spawner cannot change its credentials
+ * again and clear the signal. Workers need none of them: they inherit their
+ * credentials. (An earlier design kept root, CAP_SETUID and CAP_SETGID here;
+ * docs/privilege-separation.md has the history.)
  *
  * Same arrangement as privsep_worker.h: header-only, dependency-free, compiled
  * standalone by tests/test_privsep_lockdown.sh. x86-64 only (the worker header
@@ -54,18 +56,6 @@
 
 #include "privsep_worker.h"
 
-/* ------------------------------------------------------------------------
- * Capabilities the spawner keeps
- * ------------------------------------------------------------------------ */
-
-/* CAP_SETUID and CAP_SETGID change a worker's credentials, CAP_SETPCAP lets a
- * worker empty its bounding set (PR_CAPBSET_DROP needs it in the EFFECTIVE set
- * of the forked child, which inherits it from here), CAP_KILL signals a worker
- * that runs as a different uid. Nothing else. */
-#define PS_SPAWNER_CAPS                                                        \
-  ((1ULL << CAP_SETUID) | (1ULL << CAP_SETGID) | (1ULL << CAP_SETPCAP) |       \
-   (1ULL << CAP_KILL))
-
 /* The steps of ps_spawner_lockdown(), in the order they run. */
 enum ps_lock_step {
   PS_L_BOUNDING_SET = 1,
@@ -73,7 +63,7 @@ enum ps_lock_step {
   PS_L_NO_NEW_PRIVS,
   PS_L_PDEATHSIG,
   PS_L_SECCOMP,
-  PS_L_CREDENTIALS, /* unprivileged mode only; appended so existing numbers hold */
+  PS_L_CREDENTIALS, /* numbered last to keep the older numbers; runs second */
   PS_L_STEP_COUNT /* not a step */
 };
 
@@ -324,10 +314,11 @@ static inline size_t ps_asm_finish(struct ps_asm *a) {
  *   socketpair   only AF_UNIX
  *   prlimit64    only on itself (pid 0)
  *   anything else                                 -> SECCOMP_RET_KILL_PROCESS */
-/* In the unprivileged mode the spawner has already dropped to the workers' uid
- * and holds no capabilities, so the filter no longer allows the calls that
- * change credentials or capabilities. That is the point: a compromised spawner
- * can no longer clear its own parent-death signal with setresgid(). The
+/* By the time the filter goes on, the spawner has already dropped to the
+ * workers' uid and holds no capabilities, so the filter leaves out the calls
+ * that change credentials or capabilities (the tables below still list them
+ * for reference; the builder skips them). That is the point: a compromised
+ * spawner cannot clear its own parent-death signal with setresgid(). The
  * workers it forks only read their state back (getres*, getgroups, capget,
  * PR_CAPBSET_READ), all still allowed. */
 static inline bool ps_spawner_call_is_priv(int nr) {
@@ -335,7 +326,7 @@ static inline bool ps_spawner_call_is_priv(int nr) {
          nr == SYS_setuid || nr == SYS_setgid || nr == SYS_capset;
 }
 
-static inline size_t ps_seccomp_build_spawner(struct ps_asm *a, bool unpriv) {
+static inline size_t ps_seccomp_build_spawner(struct ps_asm *a) {
   ps_asm_init(a);
 
   ps_asm_stmt(a, BPF_LD | BPF_W | BPF_ABS, PS_SD_ARCH);
@@ -347,7 +338,7 @@ static inline size_t ps_seccomp_build_spawner(struct ps_asm *a, bool unpriv) {
     ps_asm_jump(a, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)ps_allow_plain[i],
                 PSL_ALLOW, PSL_NONE);
   for (size_t i = 0; i < PS_ALLOW_SPAWNER_EXTRA_N; i++) {
-    if (unpriv && ps_spawner_call_is_priv(ps_allow_spawner_extra[i]))
+    if (ps_spawner_call_is_priv(ps_allow_spawner_extra[i]))
       continue;
     ps_asm_jump(a, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)ps_allow_spawner_extra[i],
                 PSL_ALLOW, PSL_NONE);
@@ -378,7 +369,7 @@ static inline size_t ps_seccomp_build_spawner(struct ps_asm *a, bool unpriv) {
     size_t n = 0;
 
     for (size_t i = 0; i < PS_ALLOW_PRCTL_OPTS_N; i++) {
-      if (unpriv && ps_allow_prctl_opts[i] == PR_CAPBSET_DROP)
+      if (ps_allow_prctl_opts[i] == PR_CAPBSET_DROP)
         continue; /* nothing left to drop, and nothing may drop more */
       opts[n++] = ps_allow_prctl_opts[i];
     }
@@ -400,11 +391,9 @@ static inline size_t ps_seccomp_build_spawner(struct ps_asm *a, bool unpriv) {
   ps_asm_stmt(a, BPF_LD | BPF_W | BPF_ABS, PS_SD_ARG_LO(1));
   ps_asm_jump(a, BPF_JMP | BPF_JEQ | BPF_K, SIGKILL, PSL_ALLOW, PSL_KILL);
 
-  /* Only the SIGNAL is pinned, not the target: the spawner holds CAP_KILL and
-   * the filter cannot know which pids are its workers. Pinning avd's pid would
-   * not close this either, since kill() on any of avd's thread ids signals the
-   * whole process. See docs/privilege-separation.md, "Residual risk: the
-   * spawner can signal any process". */
+  /* Only the SIGNAL is pinned, not the target: the filter cannot know which
+   * pids are its workers. The spawner shares its workers' uid and holds no
+   * CAP_KILL, so the kernel limits its targets to processes of that uid. */
   ps_asm_bind(a, PSL_KILLSIG);
   ps_asm_stmt(a, BPF_LD | BPF_W | BPF_ABS, PS_SD_ARG_LO(1));
   ps_asm_jump(a, BPF_JMP | BPF_JEQ | BPF_K, SIGKILL, PSL_ALLOW, PSL_KILL);
@@ -438,10 +427,10 @@ static inline size_t ps_seccomp_build_spawner(struct ps_asm *a, bool unpriv) {
 }
 
 /* Install it. NO_NEW_PRIVS must already be set. */
-static inline int ps_seccomp_install_spawner(bool unpriv) {
+static inline int ps_seccomp_install_spawner(void) {
   struct ps_asm a;
   struct sock_fprog fprog;
-  size_t n = ps_seccomp_build_spawner(&a, unpriv);
+  size_t n = ps_seccomp_build_spawner(&a);
 
   if (n == 0) {
     errno = E2BIG;
@@ -461,34 +450,25 @@ static inline int ps_seccomp_install_spawner(bool unpriv) {
  * the process that forked the spawner (avd). Call it once the spawner has
  * finished its own setup (the signalfd), because the filter does not allow
  * signalfd4. */
-/* `unpriv` NULL: the original mode, which keeps four capabilities and root's
- * uid (see PS_SPAWNER_CAPS). Non-NULL: the spawner does to itself what a
- * worker's hardening does (empty bounding set, the dedicated uid and gid, no
- * capabilities), so it needs no CAP_KILL (it shares its workers' uid), no
- * CAP_SETUID/CAP_SETGID, and its filter can drop the credential calls. Its
- * parent-death signal is set AFTER the credential change, because the kernel
- * clears it on one. */
-struct ps_spawner_unpriv {
+/* The identity the spawner drops to: the workers' own. The spawner needs no
+ * CAP_KILL (it shares their uid) and its filter has no credential calls. */
+struct ps_spawner_id {
   uid_t uid;
   gid_t gid;
 };
 
 static inline int ps_spawner_lockdown(pid_t expect_ppid,
-                                      const struct ps_spawner_unpriv *unpriv) {
+                                      const struct ps_spawner_id *id) {
   PS_LOCK_HOOK(PS_L_BOUNDING_SET);
-  if ((unpriv ? ps_drop_bounding_set() : ps_bounding_set_to(PS_SPAWNER_CAPS)) <
-      0)
+  if (ps_drop_bounding_set() < 0)
     return PS_L_BOUNDING_SET;
 
-  if (unpriv) {
-    PS_LOCK_HOOK(PS_L_CREDENTIALS);
-    if (ps_drop_credentials(unpriv->uid, unpriv->gid) < 0)
-      return PS_L_CREDENTIALS;
-  }
+  PS_LOCK_HOOK(PS_L_CREDENTIALS);
+  if (ps_drop_credentials(id->uid, id->gid) < 0)
+    return PS_L_CREDENTIALS;
 
   PS_LOCK_HOOK(PS_L_CAPABILITIES);
-  if ((unpriv ? ps_clear_capabilities() : ps_set_capabilities_to(PS_SPAWNER_CAPS)) <
-      0)
+  if (ps_clear_capabilities() < 0)
     return PS_L_CAPABILITIES;
 
   PS_LOCK_HOOK(PS_L_NO_NEW_PRIVS);
@@ -511,7 +491,7 @@ static inline int ps_spawner_lockdown(pid_t expect_ppid,
   }
 
   PS_LOCK_HOOK(PS_L_SECCOMP);
-  if (ps_seccomp_install_spawner(unpriv != NULL) < 0)
+  if (ps_seccomp_install_spawner() < 0)
     return PS_L_SECCOMP;
 
   return 0;

@@ -310,7 +310,6 @@ int main(int argc, char **argv) {
     dir = argv[1];
     printf("PS_PARENT_CAPS = 0x%llx\n", (unsigned long long)PS_PARENT_CAPS);
     CHECK(PS_PARENT_CAPS == 0x20100fULL, "mask is NET_ADMIN|SYS_ADMIN|DAC_READ_SEARCH|DAC_OVERRIDE|FOWNER|CHOWN (0x20100f)");
-    CHECK(!(PS_PARENT_CAPS & PS_SPAWNER_CAPS), "parent and spawner capability sets are disjoint");
     for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
         int r;
 

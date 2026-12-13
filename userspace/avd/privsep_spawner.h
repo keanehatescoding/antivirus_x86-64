@@ -358,11 +358,6 @@ struct ps_spawner_cfg {
   pid_t main_pid;              /* the process that forked the spawner; filled in
                                 * by ps_spawner_start(), whatever the caller put
                                 * here */
-  /* True: the spawner drops to harden.uid/harden.gid with no capabilities
-   * before it serves anything, and its workers inherit that and only verify
-   * it (harden.creds_inherited is set for them). False: the original mode,
-   * a root spawner with four capabilities. See ps_spawner_lockdown(). */
-  bool unprivileged;
 };
 
 /* What ps_spawner_run() returns, and so the spawner's exit status: 0 is an
@@ -462,7 +457,14 @@ static inline void ps_spawner_child(const struct ps_spawner_cfg *cfg, int sock,
   struct ps_harden_cfg h = cfg->harden;
   int rc;
 
-  h.creds_inherited = cfg->unprivileged;
+  /* The spawner has already dropped to the workers' identity and its workers
+   * inherit it, so they only verify it. Tests that skip the spawner's
+   * lockdown leave the credentials root's, so their workers drop them. */
+  h.creds_inherited = true;
+#ifdef PS_SPAWNER_TEST_HOOKS
+  if (ps_spawner_test_no_lockdown)
+    h.creds_inherited = false;
+#endif
   (void)sigprocmask(SIG_SETMASK, oldmask, NULL);
   h.ipc_fd = sock;
   h.log_fd = -1;
@@ -771,8 +773,8 @@ static inline int ps_spawner_run(const struct ps_spawner_cfg *cfg, int ctl) {
   if (!ps_spawner_test_no_lockdown)
 #endif
   {
-    struct ps_spawner_unpriv u = {.uid = cfg->harden.uid, .gid = cfg->harden.gid};
-    int step = ps_spawner_lockdown(cfg->main_pid, cfg->unprivileged ? &u : NULL);
+    struct ps_spawner_id id = {.uid = cfg->harden.uid, .gid = cfg->harden.gid};
+    int step = ps_spawner_lockdown(cfg->main_pid, &id);
 
     if (step != 0) {
       close(sfd);
