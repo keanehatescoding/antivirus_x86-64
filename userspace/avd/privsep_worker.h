@@ -320,11 +320,10 @@ static inline int ps_verify_inherited(enum ps_inherit_check which, uid_t uid,
       errno = EPERM;
       return -1;
     }
-    /* Same proof as ps_drop_credentials(): the change cannot be undone. */
-    if (setuid(0) == 0 || setgid(0) == 0 || ps_setresuid(0, 0, 0) == 0) {
-      errno = EPERM;
-      return -1;
-    }
+    /* No setuid(0) probe here, unlike ps_drop_credentials(): the spawner ran
+     * it before it installed its own filter, and a worker inherits that
+     * filter, which (by design) no longer allows the credential calls, so
+     * probing would be killed by it rather than answered. */
     return 0;
   }
   /* PS_INH_CAPS: read only. Clearing first (ps_clear_capabilities()) would

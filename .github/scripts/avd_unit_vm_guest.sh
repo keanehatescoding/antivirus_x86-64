@@ -143,14 +143,14 @@ log "assert the daemon is under the unit"
 # Do not assert on journal startup lines: with av.ko loaded, the scan flood
 # can make journald rate-limit them away. The live process state below is
 # the evidence that privsep actually came up.
-if journalctl -u avd.service --no-pager | grep -q 'lockdown step 2 failed'; then
-    fail "spawner failed capset() at lockdown step 2"
+if journalctl -u avd.service --no-pager | grep -q 'lockdown step [0-9]* failed'; then
+    fail "spawner lockdown failed (see the journal)"
 fi
 tr '\0' '\n' <"/proc/$pid/environ" | grep -qx 'AVD_PRIVSEP=1' || fail "AVD_PRIVSEP=1 not in avd's environment"
 nnp=$(awk '/^NoNewPrivs/{print $2}' "/proc/$pid/status")
 [ "$nnp" = 1 ] || fail "NoNewPrivs=$nnp, expected 1"
-# The parent narrows its own capabilities after the spawner starts, so the
-# CAP_SETUID check belongs on the spawner (the child that does capset()).
+# The spawner is a child of avd that dropped to the scan user with no
+# capabilities (#103 q7), so its /proc state is what proves the drop worked.
 spawner=""
 for _ in $(seq 1 10); do
     spawner=$(pgrep -P "$pid" -x avd | head -1 || true)
@@ -158,11 +158,14 @@ for _ in $(seq 1 10); do
     sleep 1
 done
 [ -n "$spawner" ] || fail "no spawner child of avd pid $pid"
+scan_uid=$(id -u hyprav-scan)
+suid=$(awk '/^Uid:/{print $2 " " $3 " " $4 " " $5}' "/proc/$spawner/status")
+[ "$suid" = "$scan_uid $scan_uid $scan_uid $scan_uid" ] || fail "spawner Uid='$suid', expected hyprav-scan ($scan_uid)"
+for f in CapPrm CapEff CapBnd CapInh CapAmb; do
+    v=$(awk -v k="$f:" '$1==k{print $2}' "/proc/$spawner/status")
+    [ "$v" = 0000000000000000 ] || fail "spawner $f=$v, expected empty"
+done
 sprm=$(awk '/^CapPrm/{print $2}' "/proc/$spawner/status")
-[ -n "$sprm" ] || fail "no CapPrm in /proc/$spawner/status"
-if [ $(( (16#$sprm & 0x1e0) != 0x1e0 )) -ne 0 ]; then
-    fail "spawner lacks one of its four capabilities (CapPrm=$sprm)"
-fi
 snnp=$(awk '/^NoNewPrivs/{print $2}' "/proc/$spawner/status")
 [ "$snnp" = 1 ] || fail "spawner NoNewPrivs=$snnp, expected 1"
 echo "pid=$pid NNP=$nnp CapPrm=$(awk '/^CapPrm/{print $2}' "/proc/$pid/status")"

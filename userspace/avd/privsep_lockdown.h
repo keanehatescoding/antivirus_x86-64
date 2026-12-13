@@ -73,6 +73,7 @@ enum ps_lock_step {
   PS_L_NO_NEW_PRIVS,
   PS_L_PDEATHSIG,
   PS_L_SECCOMP,
+  PS_L_CREDENTIALS, /* unprivileged mode only; appended so existing numbers hold */
   PS_L_STEP_COUNT /* not a step */
 };
 
@@ -323,7 +324,18 @@ static inline size_t ps_asm_finish(struct ps_asm *a) {
  *   socketpair   only AF_UNIX
  *   prlimit64    only on itself (pid 0)
  *   anything else                                 -> SECCOMP_RET_KILL_PROCESS */
-static inline size_t ps_seccomp_build_spawner(struct ps_asm *a) {
+/* In the unprivileged mode the spawner has already dropped to the workers' uid
+ * and holds no capabilities, so the filter no longer allows the calls that
+ * change credentials or capabilities. That is the point: a compromised spawner
+ * can no longer clear its own parent-death signal with setresgid(). The
+ * workers it forks only read their state back (getres*, getgroups, capget,
+ * PR_CAPBSET_READ), all still allowed. */
+static inline bool ps_spawner_call_is_priv(int nr) {
+  return nr == SYS_setgroups || nr == SYS_setresgid || nr == SYS_setresuid ||
+         nr == SYS_setuid || nr == SYS_setgid || nr == SYS_capset;
+}
+
+static inline size_t ps_seccomp_build_spawner(struct ps_asm *a, bool unpriv) {
   ps_asm_init(a);
 
   ps_asm_stmt(a, BPF_LD | BPF_W | BPF_ABS, PS_SD_ARCH);
@@ -334,9 +346,12 @@ static inline size_t ps_seccomp_build_spawner(struct ps_asm *a) {
   for (size_t i = 0; i < PS_ALLOW_PLAIN_N; i++)
     ps_asm_jump(a, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)ps_allow_plain[i],
                 PSL_ALLOW, PSL_NONE);
-  for (size_t i = 0; i < PS_ALLOW_SPAWNER_EXTRA_N; i++)
+  for (size_t i = 0; i < PS_ALLOW_SPAWNER_EXTRA_N; i++) {
+    if (unpriv && ps_spawner_call_is_priv(ps_allow_spawner_extra[i]))
+      continue;
     ps_asm_jump(a, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)ps_allow_spawner_extra[i],
                 PSL_ALLOW, PSL_NONE);
+  }
 
   ps_asm_jump(a, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SYS_newfstatat, PSL_STAT,
               PSL_NONE);
@@ -358,11 +373,20 @@ static inline size_t ps_seccomp_build_spawner(struct ps_asm *a) {
 
   ps_asm_bind(a, PSL_PRCTL);
   ps_asm_stmt(a, BPF_LD | BPF_W | BPF_ABS, PS_SD_ARG_LO(0));
-  for (size_t i = 0; i < PS_ALLOW_PRCTL_OPTS_N; i++)
-    ps_asm_jump(a, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)ps_allow_prctl_opts[i],
-                ps_allow_prctl_opts[i] == PR_SET_PDEATHSIG ? PSL_PDEATH
-                                                           : PSL_ALLOW,
-                i + 1 == PS_ALLOW_PRCTL_OPTS_N ? PSL_KILL : PSL_NONE);
+  {
+    int opts[PS_ALLOW_PRCTL_OPTS_N];
+    size_t n = 0;
+
+    for (size_t i = 0; i < PS_ALLOW_PRCTL_OPTS_N; i++) {
+      if (unpriv && ps_allow_prctl_opts[i] == PR_CAPBSET_DROP)
+        continue; /* nothing left to drop, and nothing may drop more */
+      opts[n++] = ps_allow_prctl_opts[i];
+    }
+    for (size_t i = 0; i < n; i++)
+      ps_asm_jump(a, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)opts[i],
+                  opts[i] == PR_SET_PDEATHSIG ? PSL_PDEATH : PSL_ALLOW,
+                  i + 1 == n ? PSL_KILL : PSL_NONE);
+  }
 
   /* PR_SET_PDEATHSIG only with SIGKILL. The option is on the list so that
    * hardening can set it, and with any other signal (0 clears it) it would
@@ -414,10 +438,10 @@ static inline size_t ps_seccomp_build_spawner(struct ps_asm *a) {
 }
 
 /* Install it. NO_NEW_PRIVS must already be set. */
-static inline int ps_seccomp_install_spawner(void) {
+static inline int ps_seccomp_install_spawner(bool unpriv) {
   struct ps_asm a;
   struct sock_fprog fprog;
-  size_t n = ps_seccomp_build_spawner(&a);
+  size_t n = ps_seccomp_build_spawner(&a, unpriv);
 
   if (n == 0) {
     errno = E2BIG;
@@ -437,13 +461,34 @@ static inline int ps_seccomp_install_spawner(void) {
  * the process that forked the spawner (avd). Call it once the spawner has
  * finished its own setup (the signalfd), because the filter does not allow
  * signalfd4. */
-static inline int ps_spawner_lockdown(pid_t expect_ppid) {
+/* `unpriv` NULL: the original mode, which keeps four capabilities and root's
+ * uid (see PS_SPAWNER_CAPS). Non-NULL: the spawner does to itself what a
+ * worker's hardening does (empty bounding set, the dedicated uid and gid, no
+ * capabilities), so it needs no CAP_KILL (it shares its workers' uid), no
+ * CAP_SETUID/CAP_SETGID, and its filter can drop the credential calls. Its
+ * parent-death signal is set AFTER the credential change, because the kernel
+ * clears it on one. */
+struct ps_spawner_unpriv {
+  uid_t uid;
+  gid_t gid;
+};
+
+static inline int ps_spawner_lockdown(pid_t expect_ppid,
+                                      const struct ps_spawner_unpriv *unpriv) {
   PS_LOCK_HOOK(PS_L_BOUNDING_SET);
-  if (ps_bounding_set_to(PS_SPAWNER_CAPS) < 0)
+  if ((unpriv ? ps_drop_bounding_set() : ps_bounding_set_to(PS_SPAWNER_CAPS)) <
+      0)
     return PS_L_BOUNDING_SET;
 
+  if (unpriv) {
+    PS_LOCK_HOOK(PS_L_CREDENTIALS);
+    if (ps_drop_credentials(unpriv->uid, unpriv->gid) < 0)
+      return PS_L_CREDENTIALS;
+  }
+
   PS_LOCK_HOOK(PS_L_CAPABILITIES);
-  if (ps_set_capabilities_to(PS_SPAWNER_CAPS) < 0)
+  if ((unpriv ? ps_clear_capabilities() : ps_set_capabilities_to(PS_SPAWNER_CAPS)) <
+      0)
     return PS_L_CAPABILITIES;
 
   PS_LOCK_HOOK(PS_L_NO_NEW_PRIVS);
@@ -466,7 +511,7 @@ static inline int ps_spawner_lockdown(pid_t expect_ppid) {
   }
 
   PS_LOCK_HOOK(PS_L_SECCOMP);
-  if (ps_seccomp_install_spawner() < 0)
+  if (ps_seccomp_install_spawner(unpriv != NULL) < 0)
     return PS_L_SECCOMP;
 
   return 0;
