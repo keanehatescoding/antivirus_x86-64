@@ -93,6 +93,14 @@ struct ps_harden_cfg {
   rlim_t data_bytes; /* RLIMIT_DATA, not RLIMIT_AS: see ps_worker_harden() */
   rlim_t cpu_seconds; /* RLIMIT_CPU */
   rlim_t nofile;      /* RLIMIT_NOFILE: small, a leak must fail fast */
+  /* False (the default, and what every caller uses today): this process
+   * still has its parent's privileges and ps_worker_harden() drops them.
+   * True: the spawner already dropped them and this process inherited the
+   * result (see ps_verify_inherited_credentials()). The steps are not
+   * skipped on trust: each one checks the inherited state and fails with the
+   * same step number if it is not what a fully hardened process has, so a
+   * spawner that forgot to drop still produces no ready worker. */
+  bool creds_inherited;
 };
 
 #ifdef PS_WORKER_TEST_HOOKS
@@ -276,6 +284,68 @@ static inline int ps_clear_capabilities(void) {
       return -1;
     }
   return 0;
+}
+
+/* The inherited-credentials counterpart of ps_drop_bounding_set(),
+ * ps_drop_credentials() and ps_clear_capabilities(): change nothing, require
+ * that the process already is what they would have made it. Returns 0 or -1
+ * with errno EPERM (or the failing call's errno). `which` selects the check
+ * so each hardening step keeps its own number. */
+enum ps_inherit_check { PS_INH_BOUNDING, PS_INH_CREDENTIALS, PS_INH_CAPS };
+
+static inline int ps_verify_inherited(enum ps_inherit_check which, uid_t uid,
+                                      gid_t gid) {
+  if (which == PS_INH_BOUNDING) {
+    for (int cap = 0;; cap++) {
+      int r = prctl(PR_CAPBSET_READ, cap, 0, 0, 0);
+      if (r < 0)
+        return errno == EINVAL ? 0 : -1;
+      if (r != 0) {
+        errno = EPERM;
+        return -1;
+      }
+    }
+  }
+  if (which == PS_INH_CREDENTIALS) {
+    uid_t r, e, s;
+    gid_t rg, eg, sg;
+
+    if (uid == 0 || gid == 0) {
+      errno = EINVAL;
+      return -1;
+    }
+    if (ps_getresuid(&r, &e, &s) < 0 || r != uid || e != uid || s != uid ||
+        ps_getresgid(&rg, &eg, &sg) < 0 || rg != gid || eg != gid ||
+        sg != gid || getgroups(0, NULL) != 0) {
+      errno = EPERM;
+      return -1;
+    }
+    /* Same proof as ps_drop_credentials(): the change cannot be undone. */
+    if (setuid(0) == 0 || setgid(0) == 0 || ps_setresuid(0, 0, 0) == 0) {
+      errno = EPERM;
+      return -1;
+    }
+    return 0;
+  }
+  /* PS_INH_CAPS: read only. Clearing first (ps_clear_capabilities()) would
+   * hide an incomplete drop: a credential change empties the permitted and
+   * effective sets but leaves the inheritable one, so a spawner that kept an
+   * inheritable bit would pass this check after the clear removed it. */
+  {
+    struct __user_cap_header_struct hdr = {
+        .version = _LINUX_CAPABILITY_VERSION_3, .pid = 0};
+    struct __user_cap_data_struct data[2];
+
+    memset(data, 0xff, sizeof(data));
+    if (syscall(SYS_capget, &hdr, data) < 0)
+      return -1;
+    for (int i = 0; i < 2; i++)
+      if (data[i].effective || data[i].permitted || data[i].inheritable) {
+        errno = EPERM;
+        return -1;
+      }
+    return 0;
+  }
 }
 
 /* ------------------------------------------------------------------------
@@ -508,15 +578,19 @@ static inline int ps_worker_harden(const struct ps_harden_cfg *c) {
     return PS_H_RLIMITS;
 
   PS_HOOK(PS_H_BOUNDING_SET);
-  if (ps_drop_bounding_set() < 0)
+  if ((c->creds_inherited ? ps_verify_inherited(PS_INH_BOUNDING, c->uid, c->gid)
+                          : ps_drop_bounding_set()) < 0)
     return PS_H_BOUNDING_SET;
 
   PS_HOOK(PS_H_CREDENTIALS);
-  if (ps_drop_credentials(c->uid, c->gid) < 0)
+  if ((c->creds_inherited
+           ? ps_verify_inherited(PS_INH_CREDENTIALS, c->uid, c->gid)
+           : ps_drop_credentials(c->uid, c->gid)) < 0)
     return PS_H_CREDENTIALS;
 
   PS_HOOK(PS_H_CAPABILITIES);
-  if (ps_clear_capabilities() < 0)
+  if ((c->creds_inherited ? ps_verify_inherited(PS_INH_CAPS, c->uid, c->gid)
+                          : ps_clear_capabilities()) < 0)
     return PS_H_CAPABILITIES;
 
   PS_HOOK(PS_H_NO_NEW_PRIVS);

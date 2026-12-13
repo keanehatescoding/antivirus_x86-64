@@ -90,6 +90,10 @@ echo "### test_privsep_worker.sh (worker hardening, seccomp and IPC loop, #103) 
 "$REPO_ROOT/tests/test_privsep_worker.sh" || FAIL=1
 
 echo
+echo "### test_privsep_worker_inherit.sh (creds_inherited hardening mode, #103 q7) ###"
+"$REPO_ROOT/tests/test_privsep_worker_inherit.sh" || FAIL=1
+
+echo
 echo "### test_privsep_spawner.sh (spawner, control channel and reaping, #103) ###"
 # Same root handling as test_privsep_worker.sh: the real-kernel tests print
 # SKIP, never PASS, without root.
