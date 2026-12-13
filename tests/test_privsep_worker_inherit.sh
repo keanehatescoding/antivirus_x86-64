@@ -41,7 +41,8 @@ static int PASS, FAIL;
 #define CHECK(c, l) do { if (c) { printf("  PASS: %s\n", l); PASS++; } \
     else { printf("  FAIL: %s\n", l); FAIL++; } } while (0)
 
-enum pre { PRE_NONE, PRE_BOUNDING, PRE_CREDS_ONLY, PRE_ALL };
+enum pre { PRE_NONE, PRE_BOUNDING, PRE_CREDS_ONLY, PRE_ALL,
+           PRE_ALL_BUT_INHERITABLE };
 
 /* Fork a child, bring it to state `pre`, run ps_worker_harden() with the
  * given flag and return its result (step number) through the exit status. */
@@ -56,9 +57,20 @@ static int run(enum pre pre, bool inherited) {
             .log_fd = -1, .expect_ppid = me, .data_bytes = 1ull << 30,
             .cpu_seconds = 60, .nofile = 16, .creds_inherited = inherited};
 
-        if (pre == PRE_BOUNDING || pre == PRE_ALL)
+        if (pre == PRE_ALL_BUT_INHERITABLE) {
+            /* CAP_CHOWN (0) inheritable: survives the uid change below. */
+            struct __user_cap_header_struct h = {
+                .version = _LINUX_CAPABILITY_VERSION_3, .pid = 0};
+            struct __user_cap_data_struct d[2];
+
+            if (syscall(SYS_capget, &h, d) < 0) _exit(103);
+            d[0].inheritable |= 1u;
+            if (syscall(SYS_capset, &h, d) < 0) _exit(104);
+        }
+        if (pre == PRE_BOUNDING || pre == PRE_ALL || pre == PRE_ALL_BUT_INHERITABLE)
             if (ps_drop_bounding_set() < 0) _exit(100);
-        if (pre == PRE_CREDS_ONLY || pre == PRE_ALL)
+        if (pre == PRE_CREDS_ONLY || pre == PRE_ALL ||
+            pre == PRE_ALL_BUT_INHERITABLE)
             if (ps_drop_credentials(UID_W, UID_W) < 0) _exit(101);
         if (pre == PRE_ALL)
             if (ps_clear_capabilities() < 0) _exit(102);
@@ -79,6 +91,8 @@ int main(void) {
           "bounding set dropped but still root: fails at the credentials step");
     CHECK(run(PRE_CREDS_ONLY, true) == PS_H_BOUNDING_SET,
           "credentials dropped, bounding set full: fails at the bounding set step");
+    CHECK(run(PRE_ALL_BUT_INHERITABLE, true) == PS_H_CAPABILITIES,
+          "an inheritable capability left behind: fails at the capabilities step");
     CHECK(run(PRE_NONE, false) == 0, "default mode still hardens a root process");
     CHECK(run(PRE_ALL, false) != 0,
           "default mode on an already-dropped process fails (unchanged)");

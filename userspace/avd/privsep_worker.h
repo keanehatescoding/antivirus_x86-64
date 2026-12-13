@@ -327,9 +327,25 @@ static inline int ps_verify_inherited(enum ps_inherit_check which, uid_t uid,
     }
     return 0;
   }
-  /* PS_INH_CAPS: ps_clear_capabilities() already only reads back after a
-   * clear; clearing again is harmless and keeps one implementation. */
-  return ps_clear_capabilities();
+  /* PS_INH_CAPS: read only. Clearing first (ps_clear_capabilities()) would
+   * hide an incomplete drop: a credential change empties the permitted and
+   * effective sets but leaves the inheritable one, so a spawner that kept an
+   * inheritable bit would pass this check after the clear removed it. */
+  {
+    struct __user_cap_header_struct hdr = {
+        .version = _LINUX_CAPABILITY_VERSION_3, .pid = 0};
+    struct __user_cap_data_struct data[2];
+
+    memset(data, 0xff, sizeof(data));
+    if (syscall(SYS_capget, &hdr, data) < 0)
+      return -1;
+    for (int i = 0; i < 2; i++)
+      if (data[i].effective || data[i].permitted || data[i].inheritable) {
+        errno = EPERM;
+        return -1;
+      }
+    return 0;
+  }
 }
 
 /* ------------------------------------------------------------------------
