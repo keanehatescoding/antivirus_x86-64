@@ -802,8 +802,9 @@ static int lockdown_no_ppid(void) { return ps_spawner_lockdown(0, &UNPRIV); }
 /* Which step refuses when CAP_SETPCAP is gone. Emptying the bounding set needs
  * it, so with anything still in the set (the usual case) the bounding-set step
  * fails and nothing has been changed. Started with the set already empty
- * there is nothing to drop and the whole sequence succeeds: the lockdown needs
- * CAP_SETUID and CAP_SETGID for the credential change, not CAP_SETPCAP. */
+ * there is nothing to drop, so the next step decides: the credential change
+ * needs CAP_SETUID and CAP_SETGID (not CAP_SETPCAP), and without them the
+ * lockdown stops there. */
 static int step_refusing_without_setpcap(void) {
     for (int cap = 0;; cap++) {
         int r = prctl(PR_CAPBSET_READ, cap, 0, 0, 0);
@@ -811,7 +812,7 @@ static int step_refusing_without_setpcap(void) {
         if (r < 0) break; /* EINVAL: past the last capability */
         if (r == 1) return PS_L_BOUNDING_SET;
     }
-    return 0;
+    return (have_cap(CAP_SETUID) && have_cap(CAP_SETGID)) ? 0 : PS_L_CREDENTIALS;
 }
 
 static void test_refuses(void) {
@@ -825,7 +826,7 @@ static void test_refuses(void) {
     CHECK(rc == want,
           want == PS_L_BOUNDING_SET
               ? "without CAP_SETPCAP it fails at the bounding-set step, not later"
-              : "with an empty bounding set CAP_SETPCAP is not needed");
+              : "with an empty bounding set CAP_SETPCAP is not needed (the credential step decides)");
 
     if (!can_lock_down()) {
         SKIPT("a wrong or missing parent pid is refused (needs root)");
