@@ -227,9 +227,9 @@ children_of() {
 }
 
 # With privilege separation on, check from /proc what the design promises:
-# the main process is root cut to six capabilities, and the spawner is root but cut to four capabilities (CAP_KILL, CAP_SETGID,
-# CAP_SETUID, CAP_SETPCAP = bits 5-8 = 0x1e0) under NO_NEW_PRIVS and a
-# seccomp filter, and every worker is the hyprav-scan user with an empty
+# the main process is root cut to six capabilities, and the spawner runs as
+# the hyprav-scan user with an empty capability set (#103 question 7) under
+# NO_NEW_PRIVS and a seccomp filter, and every worker is the hyprav-scan user with an empty
 # capability set, NO_NEW_PRIVS and a seccomp filter. avd runs the same
 # check on each worker it hands work to; this is the independent view.
 # Call it with avd running and after some scans have happened.
@@ -254,16 +254,17 @@ check_privsep() {
     fi
     uid="$(id -u hyprav-scan)"; gid="$(id -g hyprav-scan)"
 
-    if [ "$(proc_field "$spid" Uid)" = "0 0 0 0" ] && \
-       [ "$(proc_field "$spid" CapEff)" = "00000000000001e0" ] && \
-       [ "$(proc_field "$spid" CapPrm)" = "00000000000001e0" ] && \
-       [ "$(proc_field "$spid" CapBnd)" = "00000000000001e0" ] && \
+    if [ "$(proc_field "$spid" Uid)" = "$uid $uid $uid $uid" ] && \
+       [ "$(proc_field "$spid" Gid)" = "$gid $gid $gid $gid" ] && \
+       [ "$(proc_field "$spid" CapEff)" = "0000000000000000" ] && \
+       [ "$(proc_field "$spid" CapPrm)" = "0000000000000000" ] && \
+       [ "$(proc_field "$spid" CapBnd)" = "0000000000000000" ] && \
        [ "$(proc_field "$spid" NoNewPrivs)" = "1" ] && \
        [ "$(proc_field "$spid" Seccomp)" = "2" ] && \
        [ "$(proc_field "$spid" Seccomp_filters)" = "2" ]; then
-        pass "spawner is root cut to four capabilities, NO_NEW_PRIVS, seccomp (unit's + its own)"
+        pass "spawner runs as hyprav-scan with no capabilities, NO_NEW_PRIVS, seccomp (unit's + its own)"
     else
-        fail "spawner not locked down: Uid='$(proc_field "$spid" Uid)' CapEff='$(proc_field "$spid" CapEff)' CapPrm='$(proc_field "$spid" CapPrm)' CapBnd='$(proc_field "$spid" CapBnd)' NoNewPrivs='$(proc_field "$spid" NoNewPrivs)' Seccomp='$(proc_field "$spid" Seccomp)' Seccomp_filters='$(proc_field "$spid" Seccomp_filters)'"
+        fail "spawner not locked down: Uid='$(proc_field "$spid" Uid)' Gid='$(proc_field "$spid" Gid)' CapEff='$(proc_field "$spid" CapEff)' CapPrm='$(proc_field "$spid" CapPrm)' CapBnd='$(proc_field "$spid" CapBnd)' NoNewPrivs='$(proc_field "$spid" NoNewPrivs)' Seccomp='$(proc_field "$spid" Seccomp)' Seccomp_filters='$(proc_field "$spid" Seccomp_filters)'"
     fi
 
     # The main process: still root, but cut to the six capabilities it uses

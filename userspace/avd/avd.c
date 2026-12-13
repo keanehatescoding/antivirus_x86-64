@@ -2791,6 +2791,8 @@ static int privsep_start(uid_t uid, gid_t gid) {
   cfg.harden.nofile = AVD_PRIVSEP_NOFILE;
   cfg.scan = privsep_worker_scan;
   cfg.startup_timeout_ms = AVD_PRIVSEP_STARTUP_MS;
+  /* The spawner runs as the workers' uid with no capabilities (#103 q7). */
+  cfg.unprivileged = true;
 
   /* fork() would otherwise copy unflushed stdio into the spawner, and from
    * there into every worker. */

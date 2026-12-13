@@ -843,8 +843,13 @@ static inline void ps_client_stop(struct ps_client *c) {
     usleep(10 * 1000);
   }
   if (!gone && c->spawner_pid > 0) {
-    kill(c->spawner_pid, SIGKILL);
-    waitpid(c->spawner_pid, &st, 0);
+    /* A spawner that dropped to the workers' uid cannot be signalled by a
+     * parent without CAP_KILL (which it deliberately lacks): kill() fails
+     * with EPERM. Then do not block on it - it still has its parent-death
+     * signal and dies with this process - and only wait when the signal
+     * was really sent. */
+    if (kill(c->spawner_pid, SIGKILL) == 0)
+      waitpid(c->spawner_pid, &st, 0);
   }
 }
 
