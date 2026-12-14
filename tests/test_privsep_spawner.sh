@@ -396,8 +396,8 @@ static int stop_spawner(int ctl, pid_t sp) {
     if (sp <= 0) return st;
     if (!reap_within(sp, &st, 5000)) {
         printf("    (spawner %d did not exit after its channel closed; killing)\n", (int)sp);
-        kill(sp, SIGKILL);
-        waitpid(sp, &st, 0);
+        if (kill(sp, SIGKILL) == 0) /* a failed kill must not lead to a blocking wait */
+            waitpid(sp, &st, 0);
     }
     /* Orphaned workers come to us (subreaper); they were SIGKILLed. */
     for (int i = 0; i < 100; i++) {
@@ -1091,8 +1091,8 @@ static void test_shutdown(void) {
         CHECK(gone && WIFEXITED(st) && WEXITSTATUS(st) == 0,
               "when main closes the channel the spawner exits 0");
         if (!gone) {
-            kill(sp, SIGKILL);
-            waitpid(sp, &st, 0);
+            if (kill(sp, SIGKILL) == 0) /* a failed kill must not lead to a blocking wait */
+                waitpid(sp, &st, 0);
         }
     }
     all = true;
@@ -1131,8 +1131,8 @@ static void test_shutdown(void) {
             if (!reaped) reaped = reap_within(s2, &st2, 5000);
             CHECK(reaped, "a half-closed channel shuts the spawner down within 5 s");
             if (!reaped) {
-                kill(s2, SIGKILL);
-                waitpid(s2, &st2, 0);
+                if (kill(s2, SIGKILL) == 0) /* a failed kill must not lead to a blocking wait */
+                    waitpid(s2, &st2, 0);
             }
             CHECK(reaped && WIFEXITED(st2) && WEXITSTATUS(st2) == 0,
                   "and shuts it down in order (exit 0)");
@@ -1142,8 +1142,8 @@ static void test_shutdown(void) {
 
                 CHECK(reaped_w, "its worker is reaped within 5 s of the half-close");
                 if (!reaped_w) {
-                    kill(w2, SIGKILL);
-                    waitpid(w2, &ws, 0);
+                    if (kill(w2, SIGKILL) == 0) /* a failed kill must not lead to a blocking wait */
+                        waitpid(w2, &ws, 0);
                 }
                 CHECK(reaped_w && WIFSIGNALED(ws) && WTERMSIG(ws) == SIGKILL,
                       "killing its worker first");
@@ -1189,8 +1189,8 @@ static void test_shutdown(void) {
             CHECK(gone && WIFSIGNALED(ws) && WTERMSIG(ws) == SIGKILL,
                   "the spawner does not outlive main: PR_SET_PDEATHSIG kills it");
             if (!gone) {
-                kill(spawner, SIGKILL);
-                waitpid(spawner, &ws, 0);
+                if (kill(spawner, SIGKILL) == 0) /* a failed kill must not lead to a blocking wait */
+                    waitpid(spawner, &ws, 0);
             }
         }
     }
@@ -1486,8 +1486,8 @@ static void test_real_orphan(void) {
         return;
     }
     wp = REPLY[r].pid;
-    kill(sp, SIGKILL);
-    waitpid(sp, NULL, 0); /* SIGKILLed just above: cannot block */
+    if (kill(sp, SIGKILL) == 0) /* a failed kill must not lead to a blocking wait */
+        waitpid(sp, NULL, 0); /* only after a successful kill: cannot block */
     /* As a subreaper the worker now comes to us. It set PR_SET_PDEATHSIG only
      * after its credential change (the kernel clears it on a uid change), so
      * this is the end-to-end check of that ordering. */
@@ -1497,8 +1497,8 @@ static void test_real_orphan(void) {
         CHECK(gone && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL,
               "SIGKILL on the spawner takes its hardened worker down with SIGKILL");
         if (!gone) {
-            kill(wp, SIGKILL);
-            waitpid(wp, &st, 0);
+            if (kill(wp, SIGKILL) == 0) /* a failed kill must not lead to a blocking wait */
+                waitpid(wp, &st, 0);
         }
     }
     close(ctl);

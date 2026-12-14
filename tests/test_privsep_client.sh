@@ -595,8 +595,8 @@ static void test_late_ready_and_hang(void) {
         struct ps_verdict v;
         const char *why;
 
-        kill(SP, SIGKILL);
-        waitpid(SP, NULL, 0);
+        if (kill(SP, SIGKILL) == 0) /* a failed kill must not lead to a blocking wait */
+            waitpid(SP, NULL, 0);
         CHECK(log_wait("spawner lost", 3000), "the reader notices the channel closing");
         {
             int64_t end = ps_now_ms() + 3000;
@@ -1092,7 +1092,7 @@ static void test_proc_ladder(void) {
         bool rejected;
 
         if (L[i].level == 3 && self_has_seccomp()) {
-            if (pid > 0) { kill(pid, SIGKILL); waitpid(pid, NULL, 0); }
+            if (pid > 0) { if (kill(pid, SIGKILL) == 0) waitpid(pid, NULL, 0); }
             close(rd);
             SKIPT("the no-seccomp-yet rung: this process already runs under a seccomp filter");
             continue;
@@ -1101,8 +1101,8 @@ static void test_proc_ladder(void) {
         rejected = !ps_verify_worker(pid, WORKER_UID, WORKER_UID, getpid(), why, sizeof(why));
         snprintf(label, sizeof(label), "%s is rejected, naming %s", L[i].what, L[i].want);
         CHECK(rejected && strstr(why, L[i].want), label);
-        kill(pid, SIGKILL);
-        waitpid(pid, NULL, 0);
+        if (kill(pid, SIGKILL) == 0) /* a failed kill must not lead to a blocking wait */
+            waitpid(pid, NULL, 0);
         close(rd);
     }
     {
@@ -1121,8 +1121,8 @@ static void test_proc_ladder(void) {
         CHECK(!ps_verify_worker(pid, WORKER_UID, WORKER_UID, getpid() + 1, why, sizeof(why)) &&
                   strstr(why, "PPid"),
               "nor with a different expected parent");
-        kill(pid, SIGKILL);
-        waitpid(pid, NULL, 0);
+        if (kill(pid, SIGKILL) == 0) /* a failed kill must not lead to a blocking wait */
+            waitpid(pid, NULL, 0);
         {
             int64_t end = ps_now_ms() + 100;
             while (ps_now_ms() < end) usleep(1000);
