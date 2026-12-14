@@ -54,11 +54,12 @@ Environment=AVD_PRIVSEP=1
 # set is the union of what the main process uses (CAP_NET_ADMIN for the
 # genl ops, CAP_SYS_ADMIN for fanotify, CAP_DAC_READ_SEARCH,
 # CAP_DAC_OVERRIDE, CAP_FOWNER and CAP_CHOWN for scanning, quarantine and
-# restore) and what the privilege-separation spawner needs (CAP_SETUID,
-# CAP_SETGID, CAP_SETPCAP, CAP_KILL). It applies with or without
-# AVD_PRIVSEP=1; with it, both processes then cut their own sets further
+# restore) and what avd needs to start the privilege-separation spawner
+# (CAP_SETUID, CAP_SETGID, CAP_SETPCAP; the spawner drops to the workers'
+# uid and empties its sets itself, so it needs no CAP_KILL). It applies
+# with or without AVD_PRIVSEP=1; with it, both processes then cut their own sets further
 # (see docs/privilege-separation.md, "Stage 2"). The spawner's lockdown
-# fails if any of its four is missing here, so keep the union. avd never
+# fails if any of those three is missing here, so keep the union. avd never
 # exec()s anything, so NoNewPrivileges= costs nothing.
 #
 # SystemCallFilter= is avd's only syscall filter without AVD_PRIVSEP and the
@@ -85,17 +86,17 @@ Environment=AVD_PRIVSEP=1
 # tests/avd_unit_caps.sh reads these settings back out of this file to run
 # the end-to-end tests under them; keep each on one line, the allowlist
 # first and only "~" lines after it.
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_FOWNER CAP_CHOWN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_KILL
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_FOWNER CAP_CHOWN CAP_SETUID CAP_SETGID CAP_SETPCAP
 # Observed on systemd 258 (Fedora 43), 259 (Ubuntu 26.04) and 262 (Arch):
 # with these SystemCallFilter=/SystemCallArchitectures= lines and
 # NoNewPrivileges=yes, a root service starts with CAP_SETUID absent from its
-# permitted set (0x20116f rather than 0x2011ef). The spawner then cannot
-# raise it in capset(), fails lockdown step 2, and avd exits without
-# scanning. Declaring the spawner's four capabilities here makes avd start
+# permitted set (0x20116f rather than 0x2011ef, measured while CAP_KILL was
+# still listed). The spawner then cannot raise it in capset(), fails lockdown step 2, and avd exits without
+# scanning. Declaring the three capabilities here makes avd start
 # on those systems without changing NoNewPrivileges=; the workers still
 # narrow their own sets. /proc/<pid>/status captures and validation results
 # are in PR #254. See #103 and docs/privilege-separation.md.
-AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_KILL
+AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_SETPCAP
 NoNewPrivileges=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service seccomp fanotify_init fanotify_mark

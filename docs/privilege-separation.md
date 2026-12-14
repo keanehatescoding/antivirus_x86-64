@@ -19,7 +19,7 @@ it is a manual run, not a CI job, and it passes, as does
 the control socket). Stage 2 step 2 (the main process drops
 capabilities once the spawner exists, `privsep_parent.h`) is built and tested,
 and `packaging/avd.service` now sets `CapabilityBoundingSet=` (the union,
-`0x2011ef`) and `NoNewPrivileges=yes` for every start. Stage 2 step 3, the
+`0x2011cf`) and `NoNewPrivileges=yes` for every start. Stage 2 step 3, the
 main process's own seccomp filter, is built and enforcing with `AVD_PRIVSEP=1`
 (`AVD_PRIVSEP_SECCOMP=log` for log-only), and the unit now sets
 `SystemCallFilter=` and `SystemCallArchitectures=native` for every start,
@@ -841,19 +841,19 @@ each step. `tests/test_fanotify_exec.sh --privsep` also reads `CapEff`, `CapPrm`
 
 `packaging/avd.service` sets, for every start, privilege separation on or not:
 
-- `CapabilityBoundingSet=` to the union of the two sets, `0x2011ef`: the
-  parent's six plus `CAP_SETUID`, `CAP_SETGID`, `CAP_SETPCAP` and `CAP_KILL`.
+- `CapabilityBoundingSet=` to the union of the two sets, `0x2011cf`: the
+  parent's six plus `CAP_SETUID`, `CAP_SETGID` and `CAP_SETPCAP`.
   The first three are what avd needs to start the spawner, which then drops
   them itself (it drops credentials and empties its bounding set), and with
-  `AVD_PRIVSEP=1` the parent drops all four afterwards. `CAP_KILL` is no longer
-  used by anything and can leave the unit once that has been validated under
-  systemd. Without `AVD_PRIVSEP=1`, avd runs with these ten instead of all
+  `AVD_PRIVSEP=1` the parent drops all three afterwards. The unit no longer
+  lists `CAP_KILL`: nothing has used it since the spawner runs as the workers'
+  uid. Without `AVD_PRIVSEP=1`, avd runs with these ten instead of all
   of them.
-- `AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_KILL`. With the
+- `AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_SETPCAP`. With the
   unit's `SystemCallFilter=`/`SystemCallArchitectures=` and
   `NoNewPrivileges=yes`, a root service was observed starting on systemd 258
   (Fedora 43), 259 (Ubuntu 26.04) and 262 (Arch) with `CAP_SETUID` absent
-  from `CapPrm` (`0x20116f` rather than `0x2011ef`). The spawner then cannot
+  from `CapPrm` (`0x20116f` rather than `0x2011ef`, as measured while the unit still listed `CAP_KILL`). The spawner then cannot
   raise it in `capset()`, fails lockdown step 2, and avd exits instead of
   scanning. Declaring the capabilities as ambient makes avd
   start on those systems without changing `NoNewPrivileges=`. The workers
