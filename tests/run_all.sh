@@ -44,6 +44,12 @@ echo "### test_dir_trust.sh (avd's per-directory trust gate, group-write on root
 "$REPO_ROOT/tests/test_dir_trust.sh" || FAIL=1
 
 echo
+echo "### test_sliding_window.sh (recreate window is arrival-order independent, #286) ###"
+# Extracts sliding_window_note() from av/behavior.c into a userspace
+# harness; no module, no VM, no root.
+"$REPO_ROOT/tests/test_sliding_window.sh" || FAIL=1
+
+echo
 echo "### test_quarantine_dirfd.sh (quarantine created through the pinned dirfd, #231) ###"
 # Same no-root-needed reasoning as test_sha256.sh above - pure
 # source-level greps, no module, no VM.
