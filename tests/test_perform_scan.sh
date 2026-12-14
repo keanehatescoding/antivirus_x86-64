@@ -403,8 +403,8 @@ int main(int argc, char **argv) {
     if (sf)
       fclose(sf);
   }
-  /* And the spawner that made it (Stage 1f): still root, but cut to four
-   * capabilities, with NoNewPrivs and its own seccomp filter. */
+  /* And the spawner that made it: the workers' uid with no capabilities,
+   * NoNewPrivs and its own seccomp filter. */
   if (privsep_enabled) {
     char sp[64], line[256];
     FILE *sf;
@@ -652,17 +652,16 @@ else
     # A spawner that cannot lock itself down must stop avd at startup, before
     # it reports privilege separation as on, not later when the channel closes.
     # Natural failure injection, no test hook in the binary: start the harness
-    # with CAP_KILL gone from the bounding set. The spawner needs it, and its
-    # lockdown's first step refuses to run without it. Not CAP_SETPCAP: the
-    # main process's own lockdown (privsep_parent.h) needs that one too and
-    # runs first, so avd would stop there instead, before the spawner's
-    # lockdown is reached. The main process does not keep CAP_KILL, so its
-    # lockdown passes without it. Needs setpriv.
+    # with CAP_SETGID gone from the bounding set. The spawner needs it to drop
+    # to the workers' gid, so its credential step (6) refuses. Not CAP_SETPCAP:
+    # the main process's own lockdown (privsep_parent.h) needs that one too,
+    # and not CAP_KILL: nothing needs it any more. The main process does not
+    # keep CAP_SETGID, so its lockdown passes without it. Needs setpriv.
     echo "spawner lockdown failure at startup:"
     if command -v setpriv >/dev/null 2>&1 &&
-       setpriv --bounding-set=-kill true 2>/dev/null; then
+       setpriv --bounding-set=-setgid true 2>/dev/null; then
         mkdir -p "$BUILD_DIR/work-lockfail"
-        setpriv --bounding-set=-kill env HARNESS_PRIVSEP=1 "$BUILD_DIR/harness" \
+        setpriv --bounding-set=-setgid env HARNESS_PRIVSEP=1 "$BUILD_DIR/harness" \
             "$BUILD_DIR/work-lockfail" "$BUILD_DIR/clean-sample.txt" \
             > "$BUILD_DIR/out-lockfail.txt" 2> "$BUILD_DIR/err-lockfail.txt"
         rc=$?
@@ -675,7 +674,7 @@ else
         # spawner that skipped its lockdown also gets that, when its first worker
         # fails hardening without CAP_SETPCAP (checked by skipping the lockdown).
         # avd now reaps the spawner and logs its wait status, so require the
-        # cause as well: the first lockdown step (the bounding set) failed.
+        # cause as well: the credential step (6) failed.
         diag="$(grep -m1 'avd: privsep: privsep spawner lost.*lockdown step 1 failed' "$BUILD_DIR/err-lockfail.txt")"
         if [ "$rc" -ne 0 ] && [ -n "$diag" ]; then
             pass "avd stops when the spawner cannot lock itself down (exit $rc)"

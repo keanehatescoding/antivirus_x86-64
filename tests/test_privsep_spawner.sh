@@ -1347,7 +1347,7 @@ static bool have_cap(int cap) {
 
 static bool can_spawn_hardened(void) {
     return geteuid() == 0 && have_cap(CAP_SETUID) && have_cap(CAP_SETGID) &&
-           have_cap(CAP_SETPCAP) && have_cap(CAP_KILL);
+           have_cap(CAP_SETPCAP);
 }
 
 static bool status_field(pid_t pid, const char *key, char *out, size_t cap) {
@@ -1389,7 +1389,7 @@ static void test_real_spawn(void) {
 
     printf("\nreal workers under the real kernel (root):\n");
     if (!can_spawn_hardened()) {
-        SKIPT("needs root with CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL");
+        SKIPT("needs root with CAP_SETUID, CAP_SETGID, and CAP_SETPCAP");
         return;
     }
     ps_test_fail_step = 0;
@@ -1436,7 +1436,7 @@ static void test_real_failures(void) {
 
     printf("\nreal hardening failure at each step (root):\n");
     if (!can_spawn_hardened()) {
-        SKIPT("needs root with CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL");
+        SKIPT("needs root with CAP_SETUID, CAP_SETGID, and CAP_SETPCAP");
         return;
     }
     for (int k = 1; k < PS_H_STEP_COUNT; k++) {
@@ -1467,7 +1467,7 @@ static void test_real_orphan(void) {
 
     printf("\nreal workers when the spawner dies (root):\n");
     if (!can_spawn_hardened()) {
-        SKIPT("needs root with CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL");
+        SKIPT("needs root with CAP_SETUID, CAP_SETGID, and CAP_SETPCAP");
         return;
     }
     ps_test_fail_step = 0;
@@ -1513,7 +1513,7 @@ static void test_real_churn(void) {
 
     printf("\nreal workers: churn (root):\n");
     if (!can_spawn_hardened()) {
-        SKIPT("needs root with CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL");
+        SKIPT("needs root with CAP_SETUID, CAP_SETGID, and CAP_SETPCAP");
         return;
     }
     ps_test_fail_step = 0;
