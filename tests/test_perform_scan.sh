@@ -590,16 +590,17 @@ else
     else
         fail "the worker was not confined as expected ($(grep '^WORKER' "$OUT" | tr '\n\t' '; '))"
     fi
-    # The spawner keeps exactly CAP_KILL, CAP_SETGID, CAP_SETUID and
-    # CAP_SETPCAP (bits 5-8 = 0x1e0), in every set that matters.
-    if grep -qP '^SPAWNER Uid:\t0\t0\t0\t0$' "$OUT" &&
-       grep -qP '^SPAWNER CapEff:\t0+1e0$' "$OUT" &&
-       grep -qP '^SPAWNER CapPrm:\t0+1e0$' "$OUT" &&
-       grep -qP '^SPAWNER CapBnd:\t0+1e0$' "$OUT" &&
+    # The spawner runs as the workers' uid and gid with every capability set
+    # empty (#103 question 7).
+    if grep -qP '^SPAWNER Uid:\t65534\t65534\t65534\t65534$' "$OUT" &&
+       grep -qP '^SPAWNER Gid:\t65534\t65534\t65534\t65534$' "$OUT" &&
+       grep -qP '^SPAWNER CapEff:\t0+$' "$OUT" &&
+       grep -qP '^SPAWNER CapPrm:\t0+$' "$OUT" &&
+       grep -qP '^SPAWNER CapBnd:\t0+$' "$OUT" &&
        grep -qP '^SPAWNER CapAmb:\t0+$' "$OUT" &&
        grep -qP '^SPAWNER NoNewPrivs:\t1$' "$OUT" &&
        grep -qP '^SPAWNER Seccomp:\t2$' "$OUT"; then
-        pass "the spawner kept only SETUID, SETGID, SETPCAP and KILL, with NoNewPrivs and a seccomp filter"
+        pass "the spawner runs as the workers' user with no capabilities, NoNewPrivs and a seccomp filter"
     else
         fail "the spawner was not locked down as expected ($(grep '^SPAWNER' "$OUT" | tr '\n\t' '; '))"
     fi

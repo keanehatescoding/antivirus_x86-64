@@ -145,10 +145,8 @@ static bool want_plain(int nr) {
     case SYS_poll: case SYS_wait4: case SYS_getpid: case SYS_getppid:
     case SYS_recvmsg: case SYS_sendmsg: case SYS_set_robust_list:
     case SYS_close_range:
-    case SYS_setgroups: case SYS_setresgid: case SYS_setresuid:
-    case SYS_setuid: case SYS_setgid:
     case SYS_getresuid: case SYS_getresgid: case SYS_getgroups:
-    case SYS_capget: case SYS_capset:
+    case SYS_capget:
         return true;
     default:
         return false;
@@ -161,7 +159,7 @@ static bool want_prctl(uint32_t opt, uint64_t a1) {
     if (opt == 1) return a1 == 9;
     return opt == 2 /* PR_GET_PDEATHSIG */ ||
            opt == 22 /* PR_SET_SECCOMP */ || opt == 23 /* PR_CAPBSET_READ */ ||
-           opt == 24 /* PR_CAPBSET_DROP */ || opt == 38 /* PR_SET_NO_NEW_PRIVS */ ||
+           opt == 38 /* PR_SET_NO_NEW_PRIVS */ ||
            opt == 39 /* PR_GET_NO_NEW_PRIVS */;
 }
 
@@ -177,7 +175,7 @@ static void test_build(void) {
     int bad = 0;
 
     printf("\nthe spawner's seccomp program:\n");
-    n = ps_seccomp_build_spawner(&a, false);
+    n = ps_seccomp_build_spawner(&a);
     memcpy(SP, a.prog, sizeof(SP));
     SPN = n;
     printf("  (%zu instructions of %d)\n", n, PS_ASM_MAX);
@@ -192,8 +190,6 @@ static void test_build(void) {
     CHECK(SP[n - 1].code == (BPF_RET | BPF_K) &&
               SP[n - 1].k == SECCOMP_RET_KILL_PROCESS,
           "the last instruction is KILL_PROCESS, so nothing falls off into ALLOW");
-    CHECK(PS_SPAWNER_CAPS == 0x1e0ull,
-          "the capabilities kept are exactly SETUID, SETGID, SETPCAP and KILL");
 }
 
 static void test_exhaustive(void) {
@@ -220,7 +216,7 @@ static void test_exhaustive(void) {
         if (sp_ok(nr, 0, 0, 0) != want) bad++;
     }
     CHECK(bad == 0, "with zero arguments exactly the allowlist is allowed, for 0..1023");
-    CHECK(plain == 39, "all thirty-nine unconditional entries are exercised");
+    CHECK(plain == 33, "all thirty-three unconditional entries are exercised");
 
     /* The unconditional ones stay allowed whatever the arguments. */
     bad = 0;
@@ -270,7 +266,9 @@ static void test_exhaustive(void) {
             SYS_ioctl, SYS_pipe, SYS_dup2, SYS_dup3, SYS_fcntl, SYS_getdents64,
             SYS_readlink, SYS_stat, SYS_lstat, SYS_access, SYS_shutdown,
             SYS_signalfd, SYS_signalfd4, SYS_setreuid, SYS_setregid,
-            SYS_setfsuid, SYS_setfsgid, SYS_setresuid + 1000, SYS_personality,
+            SYS_setfsuid, SYS_setfsgid, SYS_setresuid + 1000,
+            SYS_setgroups, SYS_setresgid, SYS_setresuid, SYS_setuid, SYS_setgid,
+            SYS_capset, SYS_personality,
             SYS_init_module, SYS_finit_module, SYS_kexec_load, SYS_reboot,
             SYS_settimeofday, SYS_clock_settime, SYS_sethostname, SYS_syslog,
             SYS_acct, SYS_swapon, SYS_setrlimit, SYS_getrlimit, SYS_getuid,
@@ -313,7 +311,7 @@ static void test_arguments(void) {
               !sp_ok(SYS_newfstatat, 5, 0, AT_SYMLINK_NOFOLLOW),
           "newfstatat without AT_EMPTY_PATH is killed");
 
-    /* prctl: exactly seven options, everything else killed. */
+    /* prctl: exactly six options, everything else killed. */
     bad = 0;
     for (uint32_t opt = 0; opt < 4096; opt++) {
         static const uint64_t a1s_prctl[] = {0, 1, 2, 9, 15, 64, 9ull | (1ull << 32),
@@ -330,10 +328,10 @@ static void test_arguments(void) {
         for (size_t i = 0; i < sizeof(odd) / sizeof(odd[0]); i++)
             if (sp_ok(SYS_prctl, odd[i], 0, 0) != want_prctl(odd[i], 0)) bad++;
     }
-    CHECK(bad == 0, "prctl is allowed for exactly the seven options in use");
+    CHECK(bad == 0, "prctl is allowed for exactly the six options in use");
     CHECK(sp_ok(SYS_prctl, 38, 1, 0) && sp_ok(SYS_prctl, 22, 2, 0) &&
-              sp_ok(SYS_prctl, 24, 20, 0),
-          "the options hardening uses pass: NO_NEW_PRIVS, SET_SECCOMP, CAPBSET_DROP");
+              sp_ok(SYS_prctl, 23, 20, 0) && !sp_ok(SYS_prctl, 24, 20, 0),
+          "NO_NEW_PRIVS, SET_SECCOMP and CAPBSET_READ pass; CAPBSET_DROP is killed");
 
     /* The parent-death signal can be set to SIGKILL (hardening does) and to
      * nothing else: clearing it would let a compromised spawner outlive avd. */
@@ -510,7 +508,7 @@ static int filter_child(enum act a) {
         long r;
 
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) _exit(90);
-        if (ps_seccomp_install_spawner(false) < 0) _exit(90);
+        if (ps_seccomp_install_spawner() < 0) _exit(90);
 
         switch (a) {
         case A_BASIC: {
@@ -545,7 +543,6 @@ static int filter_child(enum act a) {
             close(sv[0]);
             close(sv[1]);
             if (sigprocmask(SIG_BLOCK, NULL, &m) < 0) _exit(10);
-            (void)!setuid(0); /* hardening probes it; must be callable (it fails for a non-root caller) */
             _exit(0);
         }
         case A_FORK: {
@@ -735,83 +732,13 @@ static int stop_spawner(int ctl, pid_t sp) {
     return st;
 }
 
-static void test_spawner_state(void) {
-    struct ps_spawner_cfg cfg = base_cfg();
-    struct ps_ctl_msg r;
-    struct ps_verdict v;
-    char want[32];
-    int ctl = -1, w = -1;
-    pid_t sp = 0;
-    bool started;
-
-    printf("\na real spawner, read back from /proc (root):\n");
-    if (!can_lock_down()) {
-        SKIPT("needs root with CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL");
-        return;
-    }
-    ps_test_fail_step = 0;
-    ps_test_lock_fail_step = 0;
-    started = ps_spawner_start(&cfg, &ctl, &sp) == 0;
-    CHECK(started, "the spawner starts");
-    if (!started) return; /* ctl and sp are not set on failure */
-    /* A reply proves the spawner is past its lockdown and in its loop. */
-    CHECK(spawn_one(ctl, 1, &r, &w), "a locked-down spawner still spawns a hardened worker");
-    if (w < 0) { stop_spawner(ctl, sp); return; }
-
-    snprintf(want, sizeof(want), "%016llx", (unsigned long long)PS_SPAWNER_CAPS);
-    CHECK(field_is(sp, "Uid:", "0\t0\t0\t0"), "it still runs as root (it has to change uids)");
-    CHECK(field_is(sp, "CapEff:", want) && field_is(sp, "CapPrm:", want),
-          "effective and permitted: SETUID, SETGID, SETPCAP, KILL and nothing else");
-    CHECK(field_is(sp, "CapInh:", "0000000000000000") &&
-              field_is(sp, "CapAmb:", "0000000000000000"),
-          "inheritable and ambient are empty");
-    CHECK(field_is(sp, "CapBnd:", want), "the bounding set is cut to the same four");
-    CHECK(field_is(sp, "NoNewPrivs:", "1") && field_is(sp, "Seccomp:", "2"),
-          "NoNewPrivs is 1 and a seccomp filter is installed");
-
-    /* And the worker it made is still fully hardened under the stacked
-     * filters: nothing it inherited loosened anything. */
-    {
-        char ids[64];
-
-        snprintf(ids, sizeof(ids), "%d\t%d\t%d\t%d", WORKER_UID, WORKER_UID, WORKER_UID, WORKER_UID);
-        CHECK(field_is(r.pid, "Uid:", ids) && field_is(r.pid, "Gid:", ids),
-              "the worker runs as the dedicated user");
-        CHECK(field_is(r.pid, "CapEff:", "0000000000000000") &&
-                  field_is(r.pid, "CapPrm:", "0000000000000000") &&
-                  field_is(r.pid, "CapBnd:", "0000000000000000"),
-              "the worker's capability sets are all empty");
-        CHECK(field_is(r.pid, "NoNewPrivs:", "1") && field_is(r.pid, "Seccomp:", "2"),
-              "the worker has NoNewPrivs and a filter");
-    }
-    CHECK(roundtrip(w, 77, "EVIL bytes", &v) && v.verdict == PS_VERDICT_MALICIOUS &&
-              strcmp(v.rule_name, "Test:evil") == 0,
-          "the worker convicts under both filters");
-    CHECK(roundtrip(w, 78, "clean", &v) && v.verdict == PS_VERDICT_CLEAN && !v.inconclusive,
-          "and clears under both filters");
-    /* Close the channel first, with the worker's socket still open. The other
-     * order lets the worker exit on EOF while the spawner reports it on a
-     * channel main closes a moment later; a failed send ends the spawner with
-     * status 1 by design, which would make this check racy, not wrong. */
-    {
-        int st = stop_spawner(ctl, sp);
-
-        close(w);
-        if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0))
-            printf("    spawner status: %s %d\n", WIFSIGNALED(st) ? "signal" : "exit",
-                   WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st));
-        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0,
-              "closing the channel ends the locked-down spawner in an orderly way");
-    }
-}
-
 static void test_failure_injection(void) {
     struct ps_spawner_cfg cfg = base_cfg();
     bool all = true;
 
     printf("\nlockdown failure at each step (root):\n");
     if (!can_lock_down()) {
-        SKIPT("needs root with CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL");
+        SKIPT("needs root with CAP_SETUID, CAP_SETGID and CAP_SETPCAP");
         return;
     }
     for (int k = 1; k < PS_L_STEP_COUNT; k++) {
@@ -819,8 +746,6 @@ static void test_failure_injection(void) {
         int ctl, fd = -1, st = 0;
         pid_t sp;
         bool good;
-
-        if (k == PS_L_CREDENTIALS) continue; /* unprivileged mode only: test_privsep_spawner_unpriv.sh */
 
         ps_test_lock_fail_step = k; /* inherited by the spawner */
         if (ps_spawner_start(&cfg, &ctl, &sp) != 0) { all = false; continue; }
@@ -867,46 +792,27 @@ static int in_child(int (*fn)(void), uint64_t drop_effective) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : 200 + WTERMSIG(st);
 }
 
-static int lockdown_right_ppid(void) { return ps_spawner_lockdown(getppid(), NULL); }
+static const struct ps_spawner_id UNPRIV = {.uid = WORKER_UID, .gid = WORKER_UID};
 
-/* Lock down for real, then do what a compromised spawner could: change the
- * effective gid, which the filter allows (workers do it under the same filter).
- * Under the filter only exit_group and a few others work, so the answer goes
- * out as the exit status: 10 = the signal was set and the credential change
- * cleared it, 11 = it survived, anything else = the setup went wrong. */
-static int pdeathsig_after_credential_change(void) {
-    int before = -1, after = -1;
+static int lockdown_right_ppid(void) { return ps_spawner_lockdown(getppid(), &UNPRIV); }
 
-    if (ps_spawner_lockdown(getppid(), NULL) != 0) return 1;
-    if (prctl(PR_GET_PDEATHSIG, &before, 0, 0, 0) < 0) return 2;
-    if (before != SIGKILL) return 3;
-    if (syscall(SYS_setresgid, WORKER_UID, WORKER_UID, WORKER_UID) < 0) return 4;
-    if (prctl(PR_GET_PDEATHSIG, &after, 0, 0, 0) < 0) return 5;
-    return after == 0 ? 10 : 11;
-}
-static int lockdown_wrong_ppid(void) { return ps_spawner_lockdown(getppid() + 4242, NULL); }
-static int lockdown_no_ppid(void) { return ps_spawner_lockdown(0, NULL); }
+static int lockdown_wrong_ppid(void) { return ps_spawner_lockdown(getppid() + 4242, &UNPRIV); }
+static int lockdown_no_ppid(void) { return ps_spawner_lockdown(0, &UNPRIV); }
 
-/* Which step refuses first when CAP_SETPCAP is gone. Emptying the bounding set
- * needs it, so with anything beyond the four kept capabilities still in the
- * set (the usual case) the bounding-set step fails. Started with the set
- * already cut to exactly the four (under the packaged unit's
- * CapabilityBoundingSet=, say) that step has nothing to drop and passes, and
- * the next one fails instead, because the permitted set cannot hold what
- * was just given up. Either way nothing has been changed yet. */
+/* Which step refuses when CAP_SETPCAP is gone. Emptying the bounding set needs
+ * it, so with anything still in the set (the usual case) the bounding-set step
+ * fails and nothing has been changed. Started with the set already empty
+ * there is nothing to drop, so the next step decides: the credential change
+ * needs CAP_SETUID and CAP_SETGID (not CAP_SETPCAP), and without them the
+ * lockdown stops there. */
 static int step_refusing_without_setpcap(void) {
-    bool extra = false, missing = false;
-
     for (int cap = 0;; cap++) {
         int r = prctl(PR_CAPBSET_READ, cap, 0, 0, 0);
-        bool keep;
 
         if (r < 0) break; /* EINVAL: past the last capability */
-        keep = cap < 64 && ((PS_SPAWNER_CAPS >> cap) & 1u);
-        if (r == 1 && !keep) extra = true;
-        if (r == 0 && keep) missing = true;
+        if (r == 1) return PS_L_BOUNDING_SET;
     }
-    return (!extra && !missing) ? PS_L_CAPABILITIES : PS_L_BOUNDING_SET;
+    return (have_cap(CAP_SETUID) && have_cap(CAP_SETGID)) ? 0 : PS_L_CREDENTIALS;
 }
 
 static void test_refuses(void) {
@@ -920,7 +826,7 @@ static void test_refuses(void) {
     CHECK(rc == want,
           want == PS_L_BOUNDING_SET
               ? "without CAP_SETPCAP it fails at the bounding-set step, not later"
-              : "without CAP_SETPCAP it fails at the capabilities step (the bounding set was already cut)");
+              : "with an empty bounding set CAP_SETPCAP is not needed (the credential step decides)");
 
     if (!can_lock_down()) {
         SKIPT("a wrong or missing parent pid is refused (needs root)");
@@ -935,29 +841,6 @@ static void test_refuses(void) {
     CHECK(rc == 0, "with the real parent pid the whole sequence succeeds");
 }
 
-/* KNOWN GAP, deliberately recorded (docs/privilege-separation.md, "Residual
- * risk: a compromised spawner can outlive avd"). The spawner keeps CAP_SETGID
- * and its filter has to allow the credential calls its workers make, so it can
- * still clear its own parent-death signal. This asserts the gap is there. When
- * the spawner stops holding those capabilities and the calls leave its filter,
- * this check will fail: flip it to expect 11 and update that section. */
-static void test_known_gap(void) {
-    int rc;
-
-    printf("\nknown gap: the parent-death signal and credential changes (root):\n");
-    if (!can_lock_down()) {
-        SKIPT("needs root with CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL");
-        return;
-    }
-    rc = in_child(pdeathsig_after_credential_change, 0);
-    /* 1-3 are setup errors. 4, 5 or a SIGSYS death (231) mean the credential
-     * change itself no longer works, i.e. the gap may have been closed. */
-    CHECK(rc != 1 && rc != 2 && rc != 3,
-          "the lockdown ran and the parent-death signal was SIGKILL before the credential change");
-    CHECK(rc == 10,
-          "KNOWN GAP: setresgid() after the lockdown clears the parent-death signal (see the docs)");
-}
-
 static void test_dies_with_parent(void) {
     struct ps_spawner_cfg cfg = base_cfg();
     int p[2], st = 0;
@@ -966,7 +849,7 @@ static void test_dies_with_parent(void) {
 
     printf("\nthe locked-down spawner dies with avd (root):\n");
     if (!can_lock_down()) {
-        SKIPT("needs root with CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL");
+        SKIPT("needs root with CAP_SETUID, CAP_SETGID and CAP_SETPCAP");
         return;
     }
     if (pipe(p) < 0) { CHECK(false, "pipe"); return; }
@@ -1017,7 +900,6 @@ static void test_dies_with_parent(void) {
 
 /* ---- Unprivileged mode (#103 q7): the spawner runs as the workers' uid ---- */
 
-static const struct ps_spawner_unpriv UNPRIV = {.uid = WORKER_UID, .gid = WORKER_UID};
 
 /* After the lockdown: what the process is. 0 = uid/gid dropped, no capabilities,
  * NoNewPrivs and the parent-death signal intact. */
@@ -1103,7 +985,7 @@ static void test_unprivileged_mode(void) {
 
     printf("\nunprivileged spawner: the workers' uid, no capabilities (root):\n");
     if (!can_lock_down()) {
-        SKIPT("needs root with CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL");
+        SKIPT("needs root with CAP_SETUID, CAP_SETGID and CAP_SETPCAP");
         return;
     }
 
@@ -1123,7 +1005,6 @@ static void test_unprivileged_mode(void) {
     CHECK(rc == 0, "what a worker's checks and the spawner's loop need still works (getres*, getgroups, bounding read, fork, kill of a same-uid child)");
 
     /* A real spawner in this mode. */
-    cfg.unprivileged = true;
     ps_test_fail_step = 0;
     ps_test_lock_fail_step = 0;
     if (ps_spawner_start(&cfg, &ctl, &sp) != 0) {
@@ -1185,9 +1066,7 @@ int main(void) {
     printf("privsep lockdown: the spawner against the real kernel\n");
     test_filter_kernel();
     test_refuses();
-    test_spawner_state();
     test_failure_injection();
-    test_known_gap();
     test_unprivileged_mode();
     test_dies_with_parent();
     SUMMARY("privsep_lockdown (kernel)");
