@@ -675,7 +675,7 @@ else
         # fails hardening without CAP_SETPCAP (checked by skipping the lockdown).
         # avd now reaps the spawner and logs its wait status, so require the
         # cause as well: the credential step (6) failed.
-        diag="$(grep -m1 'avd: privsep: privsep spawner lost.*lockdown step 1 failed' "$BUILD_DIR/err-lockfail.txt")"
+        diag="$(grep -m1 'avd: privsep: privsep spawner lost.*lockdown step 6 failed' "$BUILD_DIR/err-lockfail.txt")"
         if [ "$rc" -ne 0 ] && [ -n "$diag" ]; then
             pass "avd stops when the spawner cannot lock itself down (exit $rc)"
             echo "        avd said: $diag"

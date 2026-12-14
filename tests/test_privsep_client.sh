@@ -993,7 +993,8 @@ static bool have_cap(int cap) {
 }
 static bool can_harden(void) {
     return geteuid() == 0 && have_cap(CAP_SETUID) && have_cap(CAP_SETGID) &&
-           have_cap(CAP_SETPCAP);
+           have_cap(CAP_SETPCAP) &&
+           have_cap(CAP_KILL); /* the test, not the spawner: it kills a uid-65534 spawner */
 }
 
 /* A child hardened up to `level`, then parked. 0: nothing. 1: credentials.
@@ -1081,7 +1082,7 @@ static void test_proc_ladder(void) {
 
     printf("\n/proc check against partly hardened processes (root):\n");
     if (!can_harden()) {
-        SKIPT("needs root with CAP_SETUID, CAP_SETGID, and CAP_SETPCAP");
+        SKIPT("needs root with CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL (the test kills a spawner running as another uid)");
         return;
     }
     for (size_t i = 0; i < sizeof(L) / sizeof(L[0]); i++) {
@@ -1145,7 +1146,7 @@ static void test_real_worker(void) {
 
     printf("\nreal workers through the client (root):\n");
     if (!can_harden()) {
-        SKIPT("needs root with CAP_SETUID, CAP_SETGID, and CAP_SETPCAP");
+        SKIPT("needs root with CAP_SETUID, CAP_SETGID, CAP_SETPCAP and CAP_KILL (the test kills a spawner running as another uid)");
         return;
     }
     log_clear();
