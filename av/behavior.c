@@ -477,36 +477,75 @@ static unsigned int sliding_window_note(u64 hash, unsigned long now,
                                         unsigned int *filled,
                                         bool refresh_on_repeat) {
   unsigned int in_window = 0;
-  unsigned int i;
+  unsigned int i, j;
   unsigned long anchor = now;
   unsigned long window_jiffies = msecs_to_jiffies(window_ms);
   bool seen = false;
 
   /* Work items complete out of order (WQ_UNBOUND, and behavior_lock
    * does not order them), so a later event can already be in the ring
-   * when an earlier one is noted. Anchor the trailing window at the
-   * newest event time in the ring: subtracting a FUTURE timestamp from
-   * `now` underflows to a huge age and silently drops a qualifying
-   * event, which is how a burst of exactly the threshold could top out
-   * one short forever. Genuinely old events are still rejected below. */
+   * when an earlier one is noted. `anchor` is the newest event time in
+   * the ring: it decides which events are genuinely stale (below) and
+   * which slots have expired. Subtracting a FUTURE timestamp from `now`
+   * would underflow to a huge age, hence the anchor. */
   for (i = 0; i < *filled; i++) {
     if (time_after(jiffies_arr[i], anchor))
       anchor = jiffies_arr[i];
   }
 
+  /* Is this hash already counted near `now`? Any entry within one
+   * window of it, before or after, shares a window with it. */
   for (i = 0; i < *filled; i++) {
-    if (anchor - jiffies_arr[i] <= window_jiffies) {
-      in_window++;
-      if (hashes[i] == hash) {
-        seen = true;
-        /* A repeated recreate in the window keeps the entry alive;
-         * work items can complete out of order, so never move its
-         * timestamp backward. Reporting 0 still avoids double
-         * counting the same entry. */
-        if (refresh_on_repeat && time_before(jiffies_arr[i], now))
-          jiffies_arr[i] = now;
-      }
+    if (hashes[i] != hash)
+      continue;
+    if (!time_before(jiffies_arr[i], now - window_jiffies) &&
+        !time_after(jiffies_arr[i], now + window_jiffies)) {
+      seen = true;
+      /* A repeated recreate in the window keeps the entry alive; work
+       * items can complete out of order, so never move its timestamp
+       * backward. Reporting 0 still avoids double counting the same
+       * entry. */
+      if (refresh_on_repeat && time_before(jiffies_arr[i], now))
+        jiffies_arr[i] = now;
     }
+  }
+
+  /* Count the densest window that contains `now`. In observation order
+   * every other entry is at or before `now`, so the window that ends at
+   * `now` is the best one. A late arrival (`now` older than some entries
+   * already in the ring) can also belong to a window that ends at one of
+   * those later entries, and must be judged there: 49 recreates at t=0
+   * and one at t=2.1 are not a burst, but the same 49 plus a late one at
+   * t=1.9 are, and arrival order must not change that (#286). Each
+   * candidate window ends at `now` or at a later entry within one window
+   * of it, and counts what lies in (end - window, end]; this is a
+   * distinct-identity count in a real window, never the whole backlog. */
+  for (i = 0; i <= *filled && !seen; i++) {
+    unsigned long end = i < *filled ? jiffies_arr[i] : now;
+    unsigned int n = 0;
+
+    if (i < *filled &&
+        (time_before(end, now) || time_after(end, now + window_jiffies)))
+      continue;
+    for (j = 0; j < *filled; j++) {
+      unsigned int k;
+      bool dup = false;
+
+      if (time_before(jiffies_arr[j], end - window_jiffies) ||
+          time_after(jiffies_arr[j], end))
+        continue;
+      /* One identity can hold two slots (observations more than a
+       * window apart, then a delayed repeat refreshes the older one
+       * into the newer one's window): count it once. */
+      for (k = 0; k < j && !dup; k++)
+        dup = hashes[k] == hashes[j] &&
+              !time_before(jiffies_arr[k], end - window_jiffies) &&
+              !time_after(jiffies_arr[k], end);
+      if (!dup)
+        n++;
+    }
+    if (n > in_window)
+      in_window = n;
   }
 
   if (seen)
