@@ -10,7 +10,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SRC="$ROOT/av/behavior.c"
+SRC="${SW_SRC:-$ROOT/av/behavior.c}"
 WORK="$(mktemp -d)" || exit 1
 trap 'rm -rf "$WORK"' EXIT
 
@@ -121,6 +121,22 @@ int main(void) {
   r = (struct ring){0};
   for (i = 1; i <= CAP; i++) v = note(&r, i, i, true);
   check("full ring in-order", v, CAP);
+
+  /* A later candidate window is the densest one: 49 identities at
+   * t=1900, then a late distinct one at t=0 (window ending at 1900
+   * holds all 50; the window ending at 0 holds only itself). */
+  r = (struct ring){0};
+  for (i = 1; i <= 49; i++) note(&r, i, 1900, true);
+  check("later candidate window provides the maximum",
+        note(&r, 100, 0, true), 50);
+
+  /* Eviction must skip a live entry at the cursor when an expired slot
+   * exists: id 1 is live at t=1000, the rest expired at t=0. */
+  r = (struct ring){0};
+  note(&r, 1, 1000, true);
+  for (i = 2; i <= CAP; i++) note(&r, i, 0, true);
+  note(&r, 51, 2100, true);
+  check("live cursor entry survives eviction", note(&r, 1, 2200, true), 0);
 
   printf("%d checks, %d failed\n", runs, fails);
   return fails != 0;
