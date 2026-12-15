@@ -519,7 +519,7 @@ static unsigned int sliding_window_note(u64 hash, unsigned long now,
    * t=1.9 are, and arrival order must not change that (#286). Each
    * candidate window ends at `now` or at a later entry within one window
    * of it, and counts what lies in (end - window, end]; this is a
-   * distinct-entry count in a real window, never the whole backlog. */
+   * distinct-identity count in a real window, never the whole backlog. */
   for (i = 0; i <= *filled && !seen; i++) {
     unsigned long end = i < *filled ? jiffies_arr[i] : now;
     unsigned int n = 0;
@@ -528,8 +528,20 @@ static unsigned int sliding_window_note(u64 hash, unsigned long now,
         (time_before(end, now) || time_after(end, now + window_jiffies)))
       continue;
     for (j = 0; j < *filled; j++) {
-      if (!time_before(jiffies_arr[j], end - window_jiffies) &&
-          !time_after(jiffies_arr[j], end))
+      unsigned int k;
+      bool dup = false;
+
+      if (time_before(jiffies_arr[j], end - window_jiffies) ||
+          time_after(jiffies_arr[j], end))
+        continue;
+      /* One identity can hold two slots (observations more than a
+       * window apart, then a delayed repeat refreshes the older one
+       * into the newer one's window): count it once. */
+      for (k = 0; k < j && !dup; k++)
+        dup = hashes[k] == hashes[j] &&
+              !time_before(jiffies_arr[k], end - window_jiffies) &&
+              !time_after(jiffies_arr[k], end);
+      if (!dup)
         n++;
     }
     if (n > in_window)

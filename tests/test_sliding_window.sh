@@ -107,6 +107,16 @@ int main(void) {
   note(&r, 1, 1500, false);
   check("unrefreshed entry expired at 3s", note(&r, 2, 3000, false), 1);
 
+  /* CodeRabbit on #307: A at 100 and 2201 hold two slots; a delayed A at
+   * 2000 refreshes the older into the newer's window. Still one identity:
+   * with 48 others at 2201 the distinct count is 49, not 50. */
+  r = (struct ring){0};
+  note(&r, 1, 100, true);
+  note(&r, 1, 2201, true);
+  note(&r, 1, 2000, true);
+  for (i = 2; i <= 48; i++) note(&r, i, 2201, true);
+  check("duplicate identity slots counted once", note(&r, 49, 2201, true), 49);
+
   /* Ring wrap with a full window of live entries stays bounded. */
   r = (struct ring){0};
   for (i = 1; i <= CAP; i++) v = note(&r, i, i, true);
