@@ -134,7 +134,8 @@ static uint32_t run(int nr, uint64_t a0, uint64_t a1, uint64_t a2) {
  * strace of avd's own threads across the socket and fanotify suites, plus the
  * neighbours glibc may pick instead (readv/writev, *at forms, ppoll, statx,
  * accept4, the time and id getters, and stat/lstat, which glibc before 2.33
- * uses), plus brk/mremap/rseq/sched_yield. */
+ * uses), plus brk/mremap/rseq/sched_yield, plus lgetxattr for the directory
+ * trust check's ACL probe. */
 static bool want_plain(int nr) {
     switch (nr) {
     case SYS_read: case SYS_write: case SYS_readv: case SYS_writev:
@@ -142,6 +143,7 @@ static bool want_plain(int nr) {
     case SYS_fcntl: case SYS_fstat: case SYS_newfstatat: case SYS_statx:
     case SYS_stat: case SYS_lstat:
     case SYS_getdents64: case SYS_readlink: case SYS_readlinkat:
+    case SYS_lgetxattr:
     case SYS_open: case SYS_openat: case SYS_mkdir: case SYS_mkdirat:
     case SYS_chmod: case SYS_fchmod: case SYS_fchmodat: case SYS_fchown:
     case SYS_linkat: case SYS_rename: case SYS_renameat: case SYS_renameat2:
@@ -371,6 +373,7 @@ cat > "$BUILD_DIR/kern.c" <<'EOF'
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 static const char *sock_path;
@@ -746,6 +749,13 @@ static int c_ordinary(void) {
     if (unlink(tmpl) != 0) return 5;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 6;
     if (getrandom(buf, sizeof(buf), 0) != sizeof(buf)) return 7;
+    /* The directory trust check's ACL probe. A missing attribute (ENODATA)
+     * or no xattr support (ENOTSUP) is a normal answer; being killed is
+     * the failure this guards against. */
+    errno = 0;
+    if (lgetxattr(sock_path, "system.posix_acl_access", NULL, 0) < 0 &&
+        errno != ENODATA && errno != ENOTSUP && errno != ENOENT)
+        return 9;
     {
         void *big = malloc(8 << 20); /* mmap, then munmap on free */
 
