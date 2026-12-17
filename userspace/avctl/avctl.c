@@ -2018,6 +2018,19 @@ static int do_quarantine_list(void)
         wire_unescape(id);
         wire_unescape(path);
         wire_unescape(rule);
+        /* Display only: a decoded name may hold newlines/control bytes
+         * (legal in a Linux filename), which would otherwise print as
+         * extra lines or terminal escapes inside the table and defeat
+         * the row boundaries the wire escaping just preserved. Ids are
+         * already free of them (avd neutralises them when naming the
+         * quarantine entry), so what is shown for an id is what restore
+         * and delete accept. */
+        for (char *c = path; *c; c++)
+            if ((unsigned char)*c < 0x20 || *c == 0x7f)
+                *c = '?';
+        for (char *c = rule; *c; c++)
+            if ((unsigned char)*c < 0x20 || *c == 0x7f)
+                *c = '?';
         (void)sha; /* not shown in the table - avctl quarantine list is a
                    * human-facing summary; the GUI reads the same
                    * response and shows the full sha256 itself */

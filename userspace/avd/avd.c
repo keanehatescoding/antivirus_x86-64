@@ -1420,6 +1420,14 @@ static int read_quarantine_meta(const char *meta_path,
    * whose start the filename's author controls - would then be parsed as
    * a fresh "KEY=value" line (field injection into the sidecar). */
   char line[PATH_MAX * WIRE_ESCAPE_MAX_EXPANSION + 64];
+  /* The two free-text fields are held raw until the whole file has been
+   * read: whether to percent-decode them depends on the ENCODING= marker,
+   * which is not guaranteed to precede them in a hand-edited or legacy
+   * file. Sized for the escaped maximum, then decoded into the (smaller)
+   * struct fields. */
+  char raw_path[PATH_MAX * WIRE_ESCAPE_MAX_EXPANSION + 1] = "";
+  char raw_rule[AV_RULE_NAME_MAXLEN * WIRE_ESCAPE_MAX_EXPANSION + 4] = "";
+  int encoded = 0;
 
   if (!f)
     return -1;
@@ -1447,19 +1455,16 @@ static int read_quarantine_meta(const char *meta_path,
      * struct fields trips -Wformat-truncation. Same pattern already
      * used by load_fuzzy_corpus()/load_tlsh_corpus() above for the
      * identical reason. */
-    /* Unescape BEFORE truncating into the field: the escaped form is
-     * up to 3x the raw value, so truncating first could split a "%XX"
-     * triplet and leave literal escape junk at the tail. Pre-escape
-     * sidecars (plain paths, no '%') decode to themselves, so old
-     * metadata keeps working - except a pre-existing path containing a
-     * literal "%XX" hex-looking sequence, which now decodes (see
-     * docs/avd-socket-protocol.md). */
-    if (!strncmp(line, "ORIGINAL_PATH=", 14)) {
-      char *val = line + 14;
-      wire_unescape(val);
-      snprintf(out->original_path, sizeof(out->original_path), "%.*s",
-               (int)sizeof(out->original_path) - 1, val);
-    }
+    /* Only sidecars carrying "ENCODING=pct1" hold percent-escaped
+     * values (see write_quarantine_meta()); an unmarked, legacy sidecar
+     * stores the raw path, which may legitimately contain a literal
+     * "%41" and must stay literal - decoding it would point a privileged
+     * restore at a different destination. */
+    if (!strncmp(line, "ENCODING=", 9))
+      encoded = !strcmp(line + 9, "pct1");
+    else if (!strncmp(line, "ORIGINAL_PATH=", 14))
+      snprintf(raw_path, sizeof(raw_path), "%.*s",
+               (int)sizeof(raw_path) - 1, line + 14);
     else if (!strncmp(line, "ORIGINAL_MODE=", 14))
       out->original_mode = (mode_t)strtoul(line + 14, NULL, 8);
     else if (!strncmp(line, "ORIGINAL_UID=", 13))
@@ -1468,17 +1473,26 @@ static int read_quarantine_meta(const char *meta_path,
       out->original_gid = (gid_t)strtoul(line + 13, NULL, 10);
     else if (!strncmp(line, "TIMESTAMP=", 10))
       out->timestamp = (time_t)strtoll(line + 10, NULL, 10);
-    else if (!strncmp(line, "RULE_NAME=", 10)) {
-      char *val = line + 10;
-      wire_unescape(val);
-      snprintf(out->rule_name, sizeof(out->rule_name), "%.*s",
-               (int)sizeof(out->rule_name) - 1, val);
-    }
+    else if (!strncmp(line, "RULE_NAME=", 10))
+      snprintf(raw_rule, sizeof(raw_rule), "%.*s",
+               (int)sizeof(raw_rule) - 1, line + 10);
     else if (!strncmp(line, "SHA256=", 7))
       snprintf(out->sha256_hex, sizeof(out->sha256_hex), "%.*s",
                (int)sizeof(out->sha256_hex) - 1, line + 7);
   }
   fclose(f);
+
+  /* Decode BEFORE truncating into the struct field: the escaped form is
+   * up to 3x the raw value, so truncating first could split a "%XX"
+   * triplet and leave literal escape junk at the tail. */
+  if (encoded) {
+    wire_unescape(raw_path);
+    wire_unescape(raw_rule);
+  }
+  snprintf(out->original_path, sizeof(out->original_path), "%.*s",
+           (int)sizeof(out->original_path) - 1, raw_path);
+  snprintf(out->rule_name, sizeof(out->rule_name), "%.*s",
+           (int)sizeof(out->rule_name) - 1, raw_rule);
 
   if (out->original_path[0] == '\0')
     return -1;
@@ -1573,7 +1587,8 @@ static int write_quarantine_meta(int qdirfd, const char *name,
     return -1;
   }
 
-  if (fprintf(f, "ORIGINAL_MODE=%o\n", orig_st ? (orig_st->st_mode & 07777) : 0600) < 0 ||
+  if (fprintf(f, "ENCODING=pct1\n") < 0 ||
+      fprintf(f, "ORIGINAL_MODE=%o\n", orig_st ? (orig_st->st_mode & 07777) : 0600) < 0 ||
       fprintf(f, "ORIGINAL_UID=%d\n", orig_st ? (int)orig_st->st_uid : 0) < 0 ||
       fprintf(f, "ORIGINAL_GID=%d\n", orig_st ? (int)orig_st->st_gid : 0) < 0 ||
       fprintf(f, "TIMESTAMP=%lld\n", (long long)time(NULL)) < 0 ||
@@ -2045,6 +2060,7 @@ static void quarantine_file(int fd, const char *path, const char *rule_name,
    * is the same entry as a full path, for log messages only. */
   char dest[PATH_MAX];
   char name[PATH_MAX];
+  char safe_base[PATH_MAX];
   const char *base;
   struct timespec ts;
   struct stat fd_st;
@@ -2070,6 +2086,22 @@ static void quarantine_file(int fd, const char *path, const char *rule_name,
 
   base = strrchr(path, '/');
   base = base ? base + 1 : path;
+  /* The basename becomes part of the quarantine id, which clients send
+   * back as "QUARANTINE RESTORE/DELETE <id>" on a newline-framed
+   * request line - so an id holding a control byte (tab/newline, legal
+   * in a Linux filename) could be listed but never acted on. Neutralise
+   * control bytes in the id; the true path lives in the sidecar's
+   * ORIGINAL_PATH, so nothing is lost. */
+  {
+    size_t bi;
+    size_t bl = strnlen(base, sizeof(safe_base) - 1);
+
+    for (bi = 0; bi < bl; bi++) {
+      unsigned char c = (unsigned char)base[bi];
+      safe_base[bi] = (c < 0x20 || c == 0x7f) ? '_' : (char)c;
+    }
+    safe_base[bl] = '\0';
+  }
 
   /* <pid>_<nanotime>_<base> rather than <epoch>_<base>: two files
    * with the same basename quarantined within the same wall-clock
@@ -2085,7 +2117,7 @@ static void quarantine_file(int fd, const char *path, const char *rule_name,
    * dirfd-relative name and the full display path are checked. */
   {
     int nn = snprintf(name, sizeof(name), "%d_%ld%09ld_%s.quarantined",
-                      (int)getpid(), (long)ts.tv_sec, ts.tv_nsec, base);
+                      (int)getpid(), (long)ts.tv_sec, ts.tv_nsec, safe_base);
     int dn;
 
     if (nn < 0 || (size_t)nn >= sizeof(name)) {

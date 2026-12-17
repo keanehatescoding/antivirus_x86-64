@@ -101,7 +101,7 @@ int main(int argc, char **argv) {
   }
   if (f)
     fclose(f);
-  check(nlines == 7, "sidecar has exactly 7 lines (no injected lines)");
+  check(nlines == 8, "sidecar has exactly 8 lines (no injected lines)");
   check(rawbad == 0, "no raw tab/CR inside any sidecar line");
 
   check(read_quarantine_meta(path, &m) == 0, "sidecar reads back");
@@ -137,6 +137,30 @@ int main(int argc, char **argv) {
             !strcmp(m.original_path, "/var/tmp/plain file.bin") &&
             !strcmp(m.rule_name, "old_rule"),
         "legacy unescaped sidecar reads back unchanged");
+
+  /* A legacy sidecar (no ENCODING marker) holding a literal "%41" must
+   * stay literal: decoding it would point a privileged restore at a
+   * different destination. */
+  snprintf(path, sizeof(path), "%s/legacy_pct.meta", dir);
+  f = fopen(path, "w");
+  fputs("ORIGINAL_MODE=600\nORIGINAL_UID=0\nORIGINAL_GID=0\n"
+        "TIMESTAMP=1\nRULE_NAME=r%41\nSHA256=aa\n"
+        "ORIGINAL_PATH=/tmp/report%41.bin\n", f);
+  fclose(f);
+  check(read_quarantine_meta(path, &m) == 0 &&
+            !strcmp(m.original_path, "/tmp/report%41.bin") &&
+            !strcmp(m.rule_name, "r%41"),
+        "unmarked legacy sidecar keeps a literal %41 literal");
+
+  /* The same bytes in a NEW sidecar round-trip through %25. */
+  check(write_quarantine_meta(qfd, "e4.quarantined", &st,
+                              "/tmp/report%41.bin", "r%41", "ab") == 0,
+        "new sidecar with a literal %41 path is written");
+  snprintf(path, sizeof(path), "%s/e4.quarantined.meta", dir);
+  check(read_quarantine_meta(path, &m) == 0 &&
+            !strcmp(m.original_path, "/tmp/report%41.bin") &&
+            !strcmp(m.rule_name, "r%41"),
+        "marked sidecar round-trips a literal %41 via %25");
 
   /* Path made only of escapable bytes: 3x expansion must still fit. */
   {
@@ -178,3 +202,14 @@ if ! gcc -std=gnu11 -Wall -Wextra -Werror -O1 -I"$REPO_ROOT/userspace/avd" \
     exit 1
 fi
 "$BUILD_DIR/harness" "$BUILD_DIR/q"
+
+# quarantine_file() must neutralise control bytes in the basename it puts
+# in the quarantine id (the id travels on a newline-framed request line,
+# so a raw newline would make the entry listable but never actionable).
+if grep -q 'safe_base\[bi\] = (c < 0x20 || c == 0x7f)' "$AVD" &&
+   grep -q 'ts.tv_nsec, safe_base);' "$AVD"; then
+    echo "  PASS: quarantine id is built from a control-byte-free basename"
+else
+    echo "  FAIL: quarantine id no longer sanitises the basename"
+    exit 1
+fi

@@ -102,16 +102,17 @@ percent-decode each field; decoding before splitting would reintroduce
 the raw tabs/newlines the split relies on not seeing. A `%` not
 followed by two hex digits decodes to a literal `%` (lenient by
 design: a malformed field degrades to display text rather than failing
-the whole listing). One accepted caveat: a path that itself contains a
-literal hex-looking `%XX` sequence decodes to that byte on the way
-out of the quarantine sidecar, because the sidecar stores the same
-escaped form (older, unescaped sidecars still read back unchanged).
+the whole listing). Sidecars written by this version start with an `ENCODING=pct1` line and
+store `ORIGINAL_PATH`/`RULE_NAME` in the same escaped form; only sidecars
+carrying that marker are decoded, so an older sidecar whose path holds a
+literal `%41` still restores to exactly that path. The quarantine id
+embeds the file's basename with control bytes replaced by `_`, so every
+listed id can be sent back in `QUARANTINE RESTORE`/`DELETE`.
 Canonical encoder/decoder: `wire_escape()`/`wire_unescape()` in
 `userspace/avd/wire_escape.h` (C, shared by avd and avctl); the GUI
 mirrors the decode side in `av_gui/avd_client.py:unescape_field()`.
-The sidecar written next to each quarantined file uses the same
-encoding for `ORIGINAL_PATH`/`RULE_NAME`, so a file whose name holds a
-newline stays restorable instead of losing its metadata.
+A file whose name holds a newline therefore stays restorable instead of
+losing its metadata.
 
 ## Commands
 
