@@ -140,7 +140,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   case 2: {
     /* Expected output built first, from the documented rule: a backslash
      * plus exactly three octal digits (first 0-3) is one byte; anything
-     * else, including a malformed escape, stays literal. */
+     * else, including a malformed escape, stays literal. A \000 escape
+     * would decode to a NUL and truncate the C string, so the parser keeps
+     * it literal too - the oracle must match that. */
     char expected[MAX_LINE + 1];
     size_t i = 0, e = 0;
 
@@ -148,9 +150,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       if (i + 3 < len && line[i] == '\\' && line[i + 1] >= '0' &&
           line[i + 1] <= '3' && line[i + 2] >= '0' && line[i + 2] <= '7' &&
           line[i + 3] >= '0' && line[i + 3] <= '7') {
-        expected[e++] = (char)(((line[i + 1] - '0') << 6) |
-                               ((line[i + 2] - '0') << 3) | (line[i + 3] - '0'));
-        i += 4;
+        char c = (char)(((line[i + 1] - '0') << 6) |
+                        ((line[i + 2] - '0') << 3) | (line[i + 3] - '0'));
+
+        if (c == '\0') {
+          /* Keep the escape literal so the string is not truncated. */
+          expected[e++] = line[i++];
+        } else {
+          expected[e++] = c;
+          i += 4;
+        }
       } else {
         expected[e++] = line[i++];
       }
