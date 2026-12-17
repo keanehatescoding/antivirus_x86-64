@@ -89,6 +89,10 @@ int main(void) {
     CHECK(r.ret == 0 && !strcmp(r.mp, "/bad\\9xx"),
           "malformed escape is left literal, not decoded");
 
+    r = mi_parse("46 25 8:4 / /mnt\\000foo rw - ext4 /dev/sdb4 rw");
+    CHECK(r.ret == 0 && !strcmp(r.mp, "/mnt\\000foo"),
+          "NUL octal escape is left literal (would truncate the C string)");
+
     CHECK(mi_parse("").ret == -1, "empty line rejected");
     CHECK(mi_parse("36 35 98:0 /mnt1 /mnt2 rw master:1 ext3 /dev/root rw").ret == -1,
           "missing separator rejected");
