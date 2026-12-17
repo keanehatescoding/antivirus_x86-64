@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+#
+# tests/test_quarantine_meta_escape.sh - behavioral test for the
+# percent-escaping of attacker-influenced filenames in avd's quarantine
+# sidecar (write_quarantine_meta()/read_quarantine_meta()) and in the
+# tab/newline-framed control rows built from it (issue #59).
+#
+# A Linux filename may legally contain '\t' and '\n'. Before the fix a
+# newline made write_quarantine_meta() refuse the sidecar (the file was
+# then unrestorable), and a raw path in a QUARANTINE LIST / VERDICTS row
+# let one crafted name shift fields or inject a whole extra row. This
+# builds the two sidecar functions from avd.c into a harness and checks:
+#   - a hostile path round-trips through write -> read byte-for-byte
+#   - the sidecar file is exactly 7 lines, none of them forged
+#   - the escaped form contains no raw tab/newline/CR
+#   - a legacy (unescaped) sidecar still reads back unchanged
+# No root, no module, no VM.
+#   tests/test_quarantine_meta_escape.sh
+#
+set -u
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+AVD="$REPO_ROOT/userspace/avd/avd.c"
+BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/av_test_qmeta.XXXXXX")" || exit 1
+# shellcheck disable=SC2317,SC2329
+cleanup() { rm -rf "$BUILD_DIR"; }
+trap cleanup EXIT
+
+: > "$BUILD_DIR/func.inc"
+for sym in 'struct quarantine_meta {' 'static int read_quarantine_meta(' \
+           'static int write_quarantine_meta('; do
+    case "$sym" in
+        'struct quarantine_meta {') end='^};' ;;
+        *) end='^}' ;;
+    esac
+    awk -v pat="^$sym" -v end="$end" \
+        'index($0, substr(pat,2))==1 {b=1} b{print} b && $0 ~ end {exit}' \
+        "$AVD" >> "$BUILD_DIR/func.inc"
+    echo >> "$BUILD_DIR/func.inc"
+done
+for need in 'struct quarantine_meta {' 'read_quarantine_meta(' 'write_quarantine_meta(' wire_escape; do
+    if ! grep -qF "$need" "$BUILD_DIR/func.inc"; then
+        echo "FAIL: could not extract '$need' from $AVD"
+        exit 1
+    fi
+done
+
+cat > "$BUILD_DIR/harness.c" <<'EOF'
+/* Built and run by tests/test_quarantine_meta_escape.sh only. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "wire_escape.h"
+#define AV_RULE_NAME_MAXLEN 63
+#include "func.inc"
+
+static int fails;
+static void check(int ok, const char *what) {
+  printf("  %s: %s\n", ok ? "PASS" : "FAIL", what);
+  if (!ok)
+    fails++;
+}
+
+int main(int argc, char **argv) {
+  const char *dir = argv[1];
+  const char *hostile = "/tmp/a\tb\nc\rd%41e/x\x01y";
+  const char *rule = "R\tule\nX";
+  char path[PATH_MAX], line[PATH_MAX];
+  struct quarantine_meta m;
+  struct stat st = {.st_mode = 0100640, .st_uid = 1234, .st_gid = 5678};
+  int qfd, nlines = 0, rawbad = 0;
+  FILE *f;
+
+  if (argc < 2)
+    return 2;
+  qfd = open(dir, O_RDONLY | O_DIRECTORY);
+  if (qfd < 0)
+    return 2;
+
+  check(write_quarantine_meta(qfd, "e1.quarantined", &st, hostile, rule,
+                              "deadbeef") == 0,
+        "sidecar for a path with tab/newline/CR/%XX is written");
+
+  snprintf(path, sizeof(path), "%s/e1.quarantined.meta", dir);
+  f = fopen(path, "r");
+  while (f && fgets(line, sizeof(line), f)) {
+    nlines++;
+    if (!strchr(line, '\n') || strchr(line, '\r') ||
+        memchr(line, '\t', strlen(line)))
+      rawbad++;
+  }
+  if (f)
+    fclose(f);
+  check(nlines == 7, "sidecar has exactly 7 lines (no injected lines)");
+  check(rawbad == 0, "no raw tab/CR inside any sidecar line");
+
+  check(read_quarantine_meta(path, &m) == 0, "sidecar reads back");
+  check(strcmp(m.original_path, hostile) == 0,
+        "original_path round-trips byte-for-byte");
+  check(strcmp(m.rule_name, rule) == 0, "rule_name round-trips");
+  check(m.original_uid == 1234 && m.original_gid == 5678,
+        "uid/gid unaffected");
+  check(strcmp(m.sha256_hex, "deadbeef") == 0, "sha256 unaffected");
+
+  /* Row emission invariant: the escaped fields contain no framing byte. */
+  {
+    char ep[PATH_MAX * 3 + 1], er[256];
+    check(wire_escape(m.original_path, ep, sizeof(ep)) == 0 &&
+              wire_escape(m.rule_name, er, sizeof(er)) == 0 &&
+              !strpbrk(ep, "\t\n\r") && !strpbrk(er, "\t\n\r"),
+          "escaped fields carry no tab/newline/CR");
+  }
+
+  /* A sha256 containing a newline is still refused. */
+  check(write_quarantine_meta(qfd, "e2.quarantined", &st, "/p", "r",
+                              "ab\ncd") != 0,
+        "newline in sha256 still refuses the sidecar");
+
+  /* Legacy sidecar (written before escaping existed): plain path. */
+  snprintf(path, sizeof(path), "%s/legacy.meta", dir);
+  f = fopen(path, "w");
+  fputs("ORIGINAL_MODE=600\nORIGINAL_UID=0\nORIGINAL_GID=0\n"
+        "TIMESTAMP=1\nRULE_NAME=old_rule\nSHA256=aa\n"
+        "ORIGINAL_PATH=/var/tmp/plain file.bin\n", f);
+  fclose(f);
+  check(read_quarantine_meta(path, &m) == 0 &&
+            !strcmp(m.original_path, "/var/tmp/plain file.bin") &&
+            !strcmp(m.rule_name, "old_rule"),
+        "legacy unescaped sidecar reads back unchanged");
+
+  /* Path made only of escapable bytes: 3x expansion must still fit. */
+  {
+    char big[PATH_MAX];
+    memset(big, '\t', sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+    check(write_quarantine_meta(qfd, "e3.quarantined", &st, big, "r", "ab") == 0,
+          "PATH_MAX-1 tabs (worst-case 3x expansion) still writes");
+    snprintf(path, sizeof(path), "%s/e3.quarantined.meta", dir);
+    check(read_quarantine_meta(path, &m) == 0 &&
+              strlen(m.original_path) == sizeof(big) - 1 &&
+              m.original_path[0] == '\t',
+          "worst-case path reads back whole");
+  }
+
+  /* A line longer than any escaped path can be must not be split and
+   * its tail parsed as a new KEY= line (field injection). */
+  snprintf(path, sizeof(path), "%s/long.meta", dir);
+  f = fopen(path, "w");
+  fputs("ORIGINAL_UID=0\nORIGINAL_PATH=/x", f);
+  for (int i = 0; i < PATH_MAX * 3 + 200; i++)
+    fputc('a', f);
+  fputs("\nORIGINAL_UID=0\n", f);
+  fclose(f);
+  check(read_quarantine_meta(path, &m) != 0,
+        "over-long sidecar line is refused, not split into fragments");
+
+  close(qfd);
+  printf("quarantine meta escape: %s\n", fails ? "FAILED" : "all passed");
+  return fails ? 1 : 0;
+}
+EOF
+
+mkdir -p "$BUILD_DIR/q"
+if ! gcc -std=gnu11 -Wall -Wextra -Werror -O1 -I"$REPO_ROOT/userspace/avd" \
+        -I"$BUILD_DIR" -o "$BUILD_DIR/harness" "$BUILD_DIR/harness.c" 2> "$BUILD_DIR/cc.log"; then
+    echo "FAIL: harness did not compile"
+    cat "$BUILD_DIR/cc.log"
+    exit 1
+fi
+"$BUILD_DIR/harness" "$BUILD_DIR/q"

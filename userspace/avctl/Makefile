@@ -33,7 +33,7 @@ POLKIT_ACTIONDIR ?= /usr/share/polkit-1/actions
 
 # Makefile prerequisite: a flags-only Makefile edit must invalidate the
 # binary, or incremental builds keep installing the stale artifact.
-avctl: avctl.c Makefile
+avctl: avctl.c ../avd/wire_escape.h Makefile
 	$(CC) $(CFLAGS) $(LDFLAGS) -o avctl avctl.c
 
 clean:

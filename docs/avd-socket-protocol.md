@@ -89,12 +89,29 @@ COUNT <n>\n
 END\n
 ```
 
-Row fields are **tab-separated**. Known limitation, same class as
-`avctl save`/`load`'s documented one (see `do_save()` in `avctl.c`):
-a field value containing a literal tab or newline (a path or rule name
-could, in principle, on Linux) will misparse. Not addressed here for
-the same reason it wasn't addressed there - narrow, real-world-rare,
-and would need a heavier framing format to fully close.
+Row fields are **tab-separated**, and every free-text field (paths,
+quarantine ids, rule names) of `VERDICTS RECENT` and `QUARANTINE LIST`
+is **percent-escaped** on emit (issue #59): `%` encodes as `%25`, and
+every byte below `0x20` (covers `\t`/`\n`/`\r`) plus `0x7F` encodes as
+`%XX` (uppercase hex). Everything else - including `/`, UTF-8, and
+non-UTF-8 high bytes - passes through literally, so ordinary rows are
+byte-identical to before. Without this, a Linux filename containing a
+tab or newline could shift fields or inject whole forged rows.
+Clients must split rows on `\n` and fields on `\t` FIRST, then
+percent-decode each field; decoding before splitting would reintroduce
+the raw tabs/newlines the split relies on not seeing. A `%` not
+followed by two hex digits decodes to a literal `%` (lenient by
+design: a malformed field degrades to display text rather than failing
+the whole listing). One accepted caveat: a path that itself contains a
+literal hex-looking `%XX` sequence decodes to that byte on the way
+out of the quarantine sidecar, because the sidecar stores the same
+escaped form (older, unescaped sidecars still read back unchanged).
+Canonical encoder/decoder: `wire_escape()`/`wire_unescape()` in
+`userspace/avd/wire_escape.h` (C, shared by avd and avctl); the GUI
+mirrors the decode side in `av_gui/avd_client.py:unescape_field()`.
+The sidecar written next to each quarantined file uses the same
+encoding for `ORIGINAL_PATH`/`RULE_NAME`, so a file whose name holds a
+newline stays restorable instead of losing its metadata.
 
 ## Commands
 

@@ -120,6 +120,7 @@
 #include "privsep_proto.h"
 #include "sha256.h"
 #include "tlsh_shim.h"
+#include "wire_escape.h"
 
 #ifndef AT_EMPTY_PATH
 #define AT_EMPTY_PATH 0x1000 /* glibc's plain <fcntl.h> doesn't define this
@@ -149,9 +150,15 @@
 #define AVD_SOCK_LINE_MAX (PATH_MAX + 256)
 /* Bounds one QUARANTINE LIST / VERDICTS row: two PATH_MAX-sized fields at
  * most (id + original_path) plus the small fixed fields alongside them
- * (timestamps, 64-char sha256, rule name, tabs/NUL). Named so the
- * PATH_MAX*2 headroom is a documented bound, not a magic buffer size. */
-#define AVD_ROW_MAX (PATH_MAX * 2 + 256)
+ * (timestamps, 64-char sha256, rule name, tabs/NUL) - times
+ * WIRE_ESCAPE_MAX_EXPANSION, because both path-sized fields are
+ * percent-escaped on emit (see wire_escape.h: a hostile basename can
+ * force every byte to triple). Named so the
+ * headroom is a documented bound, not a magic buffer size. */
+#define AVD_ROW_MAX (PATH_MAX * 2 * WIRE_ESCAPE_MAX_EXPANSION + 256)
+/* Bounds one escaped path-sized field on the wire: a full PATH_MAX
+ * path, every byte escaped. */
+#define AVD_ESCAPED_PATH_MAX (PATH_MAX * WIRE_ESCAPE_MAX_EXPANSION)
 /* Caps how many control-socket connections avd will service at once -
  * the socket is 0666 (see start_control_socket()'s comment), so
  * without this any local user could open connections without limit,
@@ -1407,7 +1414,12 @@ static void record_verdict_history(uint32_t pid, uid_t uid, const char *path,
 static int read_quarantine_meta(const char *meta_path,
                                 struct quarantine_meta *out) {
   FILE *f = fopen(meta_path, "r");
-  char line[PATH_MAX + 64];
+  /* Sized for the percent-escaped ORIGINAL_PATH (up to 3x PATH_MAX, see
+   * wire_escape.h) plus the "KEY=" prefix and newline. A smaller buffer
+   * would let fgets() split one long line in two, and the second half -
+   * whose start the filename's author controls - would then be parsed as
+   * a fresh "KEY=value" line (field injection into the sidecar). */
+  char line[PATH_MAX * WIRE_ESCAPE_MAX_EXPANSION + 64];
 
   if (!f)
     return -1;
@@ -1419,8 +1431,15 @@ static int read_quarantine_meta(const char *meta_path,
   while (fgets(line, sizeof(line), f)) {
     size_t len = strlen(line);
 
-    if (len > 0 && line[len - 1] == '\n')
+    if (len > 0 && line[len - 1] == '\n') {
       line[--len] = '\0';
+    } else if (!feof(f)) {
+      /* Over-long line even for the escaped maximum: not something
+       * write_quarantine_meta() produces. Refuse the whole sidecar
+       * rather than parse a fragment as if it were a line. */
+      fclose(f);
+      return -1;
+    }
 
     /* "%.*s" with an explicit precision, not a bare "%s" - `line` is a
      * PATH_MAX+64 stack buffer whose actual content length gcc can't
@@ -1428,9 +1447,19 @@ static int read_quarantine_meta(const char *meta_path,
      * struct fields trips -Wformat-truncation. Same pattern already
      * used by load_fuzzy_corpus()/load_tlsh_corpus() above for the
      * identical reason. */
-    if (!strncmp(line, "ORIGINAL_PATH=", 14))
+    /* Unescape BEFORE truncating into the field: the escaped form is
+     * up to 3x the raw value, so truncating first could split a "%XX"
+     * triplet and leave literal escape junk at the tail. Pre-escape
+     * sidecars (plain paths, no '%') decode to themselves, so old
+     * metadata keeps working - except a pre-existing path containing a
+     * literal "%XX" hex-looking sequence, which now decodes (see
+     * docs/avd-socket-protocol.md). */
+    if (!strncmp(line, "ORIGINAL_PATH=", 14)) {
+      char *val = line + 14;
+      wire_unescape(val);
       snprintf(out->original_path, sizeof(out->original_path), "%.*s",
-               (int)sizeof(out->original_path) - 1, line + 14);
+               (int)sizeof(out->original_path) - 1, val);
+    }
     else if (!strncmp(line, "ORIGINAL_MODE=", 14))
       out->original_mode = (mode_t)strtoul(line + 14, NULL, 8);
     else if (!strncmp(line, "ORIGINAL_UID=", 13))
@@ -1439,9 +1468,12 @@ static int read_quarantine_meta(const char *meta_path,
       out->original_gid = (gid_t)strtoul(line + 13, NULL, 10);
     else if (!strncmp(line, "TIMESTAMP=", 10))
       out->timestamp = (time_t)strtoll(line + 10, NULL, 10);
-    else if (!strncmp(line, "RULE_NAME=", 10))
+    else if (!strncmp(line, "RULE_NAME=", 10)) {
+      char *val = line + 10;
+      wire_unescape(val);
       snprintf(out->rule_name, sizeof(out->rule_name), "%.*s",
-               (int)sizeof(out->rule_name) - 1, line + 10);
+               (int)sizeof(out->rule_name) - 1, val);
+    }
     else if (!strncmp(line, "SHA256=", 7))
       snprintf(out->sha256_hex, sizeof(out->sha256_hex), "%.*s",
                (int)sizeof(out->sha256_hex) - 1, line + 7);
@@ -1481,6 +1513,10 @@ static int write_quarantine_meta(int qdirfd, const char *name,
    * -Wformat-truncation to prove this can't overflow (same margin
    * avctl.c's do_save() uses for its own "%s.tmp" append). */
   char meta_name[PATH_MAX + 8];
+  char esc_path[sizeof(((struct quarantine_meta *)0)->original_path) *
+                WIRE_ESCAPE_MAX_EXPANSION + 1];
+  char esc_rule[sizeof(((struct quarantine_meta *)0)->rule_name) *
+                WIRE_ESCAPE_MAX_EXPANSION + 1];
   FILE *f;
   int mfd;
   int mn;
@@ -1514,16 +1550,24 @@ static int write_quarantine_meta(int qdirfd, const char *name,
     return -1;
   }
 
-  /* The sidecar is a line-oriented key=value file. A newline or carriage
-   * return in any string field would corrupt the record: fgets() in
-   * read_quarantine_meta() would split it, truncating ORIGINAL_PATH (and
-   * therefore restoring to the wrong location) or mangling the other
-   * fields. Linux filenames may contain newlines, so reject rather than
-   * write a malformed sidecar; the caller keeps the quarantine itself and
-   * logs that restore via avctl will not be possible. */
-  if ((orig_path && strpbrk(orig_path, "\r\n")) ||
-      (rule_name && strpbrk(rule_name, "\r\n")) ||
-      (sha256_hex && strpbrk(sha256_hex, "\r\n"))) {
+  /* The sidecar is a line-oriented key=value file, and its fields later
+   * feed the tab/newline-framed control rows. A newline in orig_path
+   * would make fgets() in read_quarantine_meta() truncate ORIGINAL_PATH
+   * (restoring to the wrong location), and a tab/newline would break
+   * the rows built from it (#59). Linux filenames may contain both, so
+   * the two free-text fields are percent-escaped (see wire_escape.h)
+   * instead of rejected: such a file stays restorable. The buffers are
+   * 3x (WIRE_ESCAPE_MAX_EXPANSION), so escaping cannot truncate; a -1
+   * still fails the sidecar write rather than record a half-escaped
+   * path. sha256 is hex, never escaped, so a stray CR/LF there is
+   * still refused. */
+  if (sha256_hex && strpbrk(sha256_hex, "\r\n")) {
+    fclose(f);
+    unlinkat(qdirfd, meta_name, 0);
+    return -1;
+  }
+  if (wire_escape(orig_path ? orig_path : "", esc_path, sizeof(esc_path)) != 0 ||
+      wire_escape(rule_name ? rule_name : "", esc_rule, sizeof(esc_rule)) != 0) {
     fclose(f);
     unlinkat(qdirfd, meta_name, 0);
     return -1;
@@ -1533,9 +1577,9 @@ static int write_quarantine_meta(int qdirfd, const char *name,
       fprintf(f, "ORIGINAL_UID=%d\n", orig_st ? (int)orig_st->st_uid : 0) < 0 ||
       fprintf(f, "ORIGINAL_GID=%d\n", orig_st ? (int)orig_st->st_gid : 0) < 0 ||
       fprintf(f, "TIMESTAMP=%lld\n", (long long)time(NULL)) < 0 ||
-      fprintf(f, "RULE_NAME=%s\n", rule_name ? rule_name : "") < 0 ||
+      fprintf(f, "RULE_NAME=%s\n", esc_rule) < 0 ||
       fprintf(f, "SHA256=%s\n", sha256_hex ? sha256_hex : "") < 0 ||
-      fprintf(f, "ORIGINAL_PATH=%s\n", orig_path) < 0) {
+      fprintf(f, "ORIGINAL_PATH=%s\n", esc_path) < 0) {
     /* fclose() to avoid leaking mfd, then drop the partial sidecar so
      * a later restore never reads a truncated meta file as valid. */
     fclose(f);
@@ -4751,17 +4795,44 @@ static void cmd_verdicts_recent(int fd, size_t n, uid_t peer_uid,
   snprintf(hdr, sizeof(hdr), "COUNT %zu\n", take);
   write_all(fd, hdr, strlen(hdr));
   for (i = 0, take = 0; i < avail && take < n; i++) {
-    char row[PATH_MAX + 256];
+    /* Escaped on emit (#59): snap[i].path is an attacker-influenced
+     * filename and may legally contain '\t'/'\n', which would shift
+     * fields or inject rows into this tab/newline-framed response.
+     * rule_name is internal (a YARA identifier) but escaped the same
+     * way so every variable-text field shares one invariant: no raw
+     * tab/newline ever reaches the wire. Buffers are 3x by
+     * construction (WIRE_ESCAPE_MAX_EXPANSION), so escape failure is
+     * impossible - the "?" fallback below only keeps COUNT/END
+     * framing exact if that ever stops being true. */
+    char row[AVD_ESCAPED_PATH_MAX + 512];
+    char esc_path[AVD_ESCAPED_PATH_MAX];
+    char esc_rule[sizeof(snap[i].rule_name) * WIRE_ESCAPE_MAX_EXPANSION + 1];
+    int rn;
 
     if (!verdict_visible_to(&snap[i], peer_uid, is_root))
       continue;
     take++;
 
-    snprintf(row, sizeof(row), "%llu\t%ld\t%u\t%s\t%s\t%s\t%s\t%d\t%d\n",
-             (unsigned long long)snap[i].id, (long)snap[i].timestamp,
-             snap[i].pid, snap[i].path, snap[i].sha256_hex,
-             snap[i].verdict == AV_VERDICT_MALICIOUS ? "MALICIOUS" : "CLEAN",
-             snap[i].rule_name, snap[i].score, snap[i].on_demand ? 1 : 0);
+    if (wire_escape(snap[i].path, esc_path, sizeof(esc_path)) != 0 ||
+        wire_escape(snap[i].rule_name, esc_rule, sizeof(esc_rule)) != 0) {
+      snprintf(row, sizeof(row), "%llu\t%ld\t%u\t?\t%s\t?\t?\t%d\t%d\n",
+               (unsigned long long)snap[i].id, (long)snap[i].timestamp,
+               snap[i].pid, snap[i].sha256_hex,
+               snap[i].score, snap[i].on_demand ? 1 : 0);
+    } else {
+      rn = snprintf(row, sizeof(row),
+                    "%llu\t%ld\t%u\t%s\t%s\t%s\t%s\t%d\t%d\n",
+                    (unsigned long long)snap[i].id, (long)snap[i].timestamp,
+                    snap[i].pid, esc_path, snap[i].sha256_hex,
+                    snap[i].verdict == AV_VERDICT_MALICIOUS ? "MALICIOUS" : "CLEAN",
+                    esc_rule, snap[i].score, snap[i].on_demand ? 1 : 0);
+      if (rn < 0 || (size_t)rn >= sizeof(row))
+        snprintf(row, sizeof(row),
+                 "%llu\t%ld\t%u\t?\t%s\t?\t?\t%d\t%d\n",
+                 (unsigned long long)snap[i].id, (long)snap[i].timestamp,
+                 snap[i].pid, snap[i].sha256_hex,
+                 snap[i].score, snap[i].on_demand ? 1 : 0);
+    }
     /* Stop at the first failed write rather than pressing on through
      * the rest of `take` rows - SO_SNDTIMEO (see control_conn_main())
      * bounds each individual write_all() call, not this whole loop,
@@ -4854,15 +4925,41 @@ static void cmd_quarantine_list(int fd, uid_t peer_uid, bool is_root) {
 
     snprintf(id, sizeof(id), "%.*s", (int)(namelen - suflen),
              namelist[i]->d_name);
+    /* Escaped on emit (#59): `id` pastes the original basename straight
+     * into the on-disk quarantine name (see quarantine_file()), and
+     * original_path is the full attacker-chosen path - either may
+     * legally contain '\t'/'\n'. Same invariant as
+     * cmd_verdicts_recent(): no raw tab/newline reaches the wire, so a
+     * crafted filename can neither hide its own row from avctl (which
+     * skips unparseable rows) nor forge a plausible-looking one after
+     * it. Escape failures are impossible by construction (3x buffers),
+     * so the "?" fallbacks below only keep COUNT/END framing exact if
+     * that ever stops being true. */
     {
+      char esc_id[sizeof(id) * WIRE_ESCAPE_MAX_EXPANSION + 1];
+      int id_ok = wire_escape(id, esc_id, sizeof(esc_id));
       int mret = snprintf(meta_path, sizeof(meta_path), "%s/%s.meta",
                           quarantine_dir, namelist[i]->d_name);
-      if (mret >= 0 && (size_t)mret < sizeof(meta_path) &&
-          read_quarantine_meta(meta_path, &meta) == 0)
-        snprintf(row, sizeof(row), "%s\t%s\t%ld\t%s\t%s\n", id,
-                 meta.original_path, (long)meta.timestamp, meta.rule_name,
-                 meta.sha256_hex);
-      else
+
+      if (id_ok != 0) {
+        snprintf(row, sizeof(row), "?\t?\t0\t?\t?\n");
+      } else if (mret >= 0 && (size_t)mret < sizeof(meta_path) &&
+                 read_quarantine_meta(meta_path, &meta) == 0) {
+        char esc_path[AVD_ESCAPED_PATH_MAX];
+        char esc_rule[sizeof(meta.rule_name) * WIRE_ESCAPE_MAX_EXPANSION + 1];
+        int rn;
+
+        if (wire_escape(meta.original_path, esc_path, sizeof(esc_path)) != 0 ||
+            wire_escape(meta.rule_name, esc_rule, sizeof(esc_rule)) != 0) {
+          snprintf(row, sizeof(row), "%s\t?\t0\t?\t?\n", esc_id);
+        } else {
+          rn = snprintf(row, sizeof(row), "%s\t%s\t%ld\t%s\t%s\n", esc_id,
+                        esc_path, (long)meta.timestamp, esc_rule,
+                        meta.sha256_hex);
+          if (rn < 0 || (size_t)rn >= sizeof(row))
+            snprintf(row, sizeof(row), "%s\t?\t0\t?\t?\n", esc_id);
+        }
+      } else
         /* No metadata - quarantined before this feature existed, the
          * sidecar write/read failed, or the path could not be formed
          * safely (truncation would make a different file's metadata
@@ -4870,7 +4967,7 @@ static void cmd_quarantine_list(int fd, uid_t peer_uid, bool is_root) {
          * disk) rather than hiding it, just without the extra fields.
          * Only reachable here when is_root, since a missing/unreadable
          * meta makes visible[i] false for anyone else above. */
-        snprintf(row, sizeof(row), "%s\t?\t0\t?\t?\n", id);
+        snprintf(row, sizeof(row), "%s\t?\t0\t?\t?\n", esc_id);
     }
 
     /* Stop at the first failed write, same reasoning as
