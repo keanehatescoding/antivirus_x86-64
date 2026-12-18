@@ -1404,6 +1404,19 @@ static void record_verdict_history(uint32_t pid, uid_t uid, const char *path,
   pthread_mutex_unlock(&verdict_history_lock);
 }
 
+/* Sidecar names. New sidecars are written as "<entry>.meta2" and hold
+ * percent-escaped ORIGINAL_PATH/RULE_NAME (plus an ENCODING=pct1 line).
+ * The suffix differs from the legacy ".meta" on purpose: an older avd,
+ * started on a store that already holds new-format records (a rollback),
+ * looks for "<entry>.meta", finds nothing, and treats the entry as having
+ * no metadata - root-only in listings, refused for restore - instead of
+ * misreading escaped text as a restore destination or splitting an
+ * over-long line into forged KEY= records. Legacy ".meta" files are still
+ * read (never percent-decoded) so entries quarantined before this change
+ * keep working. */
+#define QUARANTINE_META_SUFFIX ".meta2"
+#define QUARANTINE_META_LEGACY_SUFFIX ".meta"
+
 /*
  * Parses one quarantine sidecar file (see write_quarantine_meta()) into
  * `out`. Returns 0 on success, -1 if the file couldn't be opened or had
@@ -1500,6 +1513,39 @@ static int read_quarantine_meta(const char *meta_path,
   return 0;
 }
 
+/* Reads the sidecar belonging to the quarantine entry at `entry_path`
+ * ("<dir>/<id>.quarantined"): the new ".meta2" if present, otherwise the
+ * legacy ".meta". A ".meta2" that exists but is unreadable or corrupt
+ * does NOT fall back to ".meta" - fail closed, same as a missing sidecar.
+ * Truncation of the composed name also fails closed. */
+static int read_quarantine_meta_for(const char *entry_path,
+                                    struct quarantine_meta *out) {
+  char p[PATH_MAX * 2 + 16];
+  int n = snprintf(p, sizeof(p), "%s" QUARANTINE_META_SUFFIX, entry_path);
+
+  if (n < 0 || (size_t)n >= sizeof(p))
+    return -1;
+  if (access(p, F_OK) == 0)
+    return read_quarantine_meta(p, out);
+  n = snprintf(p, sizeof(p), "%s" QUARANTINE_META_LEGACY_SUFFIX, entry_path);
+  if (n < 0 || (size_t)n >= sizeof(p))
+    return -1;
+  return read_quarantine_meta(p, out);
+}
+
+/* Removes both sidecar spellings for the quarantine entry at `entry_path`
+ * (best effort): the current ".meta2" and a legacy ".meta". */
+static void unlink_quarantine_meta(const char *entry_path) {
+  char p[PATH_MAX * 2 + 16];
+
+  if (snprintf(p, sizeof(p), "%s" QUARANTINE_META_SUFFIX, entry_path) <
+      (int)sizeof(p))
+    unlink(p);
+  if (snprintf(p, sizeof(p), "%s" QUARANTINE_META_LEGACY_SUFFIX, entry_path) <
+      (int)sizeof(p))
+    unlink(p);
+}
+
 /*
  * Writes the sidecar `<dest>.meta` next to a quarantined file, called
  * from quarantine_file() before that function chmod's the quarantine
@@ -1543,7 +1589,7 @@ static int write_quarantine_meta(int qdirfd, const char *name,
    * caller if that ever stops holding. */
   if (strchr(name, '/') != NULL)
     return -1;
-  mn = snprintf(meta_name, sizeof(meta_name), "%s.meta", name);
+  mn = snprintf(meta_name, sizeof(meta_name), "%s" QUARANTINE_META_SUFFIX, name);
   if (mn < 0 || (size_t)mn >= sizeof(meta_name))
     return -1;
   /* O_EXCL|O_NOFOLLOW, not fopen("w"): name itself is an
@@ -4921,7 +4967,7 @@ static void cmd_quarantine_list(int fd, uid_t peer_uid, bool is_root) {
     struct quarantine_meta meta;
     int mret;
 
-    mret = snprintf(meta_path, sizeof(meta_path), "%s/%s.meta", quarantine_dir,
+    mret = snprintf(meta_path, sizeof(meta_path), "%s/%s", quarantine_dir,
                     namelist[i]->d_name);
     if (mret < 0 || (size_t)mret >= sizeof(meta_path)) {
       /* Fail closed: a truncated path could point at the wrong
@@ -4930,7 +4976,7 @@ static void cmd_quarantine_list(int fd, uid_t peer_uid, bool is_root) {
        * root still sees it, but without metadata (see row loop). */
       visible[i] = is_root;
     } else {
-      visible[i] = is_root || (read_quarantine_meta(meta_path, &meta) == 0 &&
+      visible[i] = is_root || (read_quarantine_meta_for(meta_path, &meta) == 0 &&
                                meta.original_uid == peer_uid);
     }
     if (visible[i])
@@ -4970,13 +5016,13 @@ static void cmd_quarantine_list(int fd, uid_t peer_uid, bool is_root) {
     {
       char esc_id[sizeof(id) * WIRE_ESCAPE_MAX_EXPANSION + 1];
       int id_ok = wire_escape(id, esc_id, sizeof(esc_id));
-      int mret = snprintf(meta_path, sizeof(meta_path), "%s/%s.meta",
+      int mret = snprintf(meta_path, sizeof(meta_path), "%s/%s",
                           quarantine_dir, namelist[i]->d_name);
 
       if (id_ok != 0) {
         snprintf(row, sizeof(row), "?\t?\t0\t?\t?\n");
       } else if (mret >= 0 && (size_t)mret < sizeof(meta_path) &&
-                 read_quarantine_meta(meta_path, &meta) == 0) {
+                 read_quarantine_meta_for(meta_path, &meta) == 0) {
         char esc_path[AVD_ESCAPED_PATH_MAX];
         char esc_rule[sizeof(meta.rule_name) * WIRE_ESCAPE_MAX_EXPANSION + 1];
         int rn;
@@ -5049,14 +5095,14 @@ static void cmd_quarantine_restore(int fd, const char *id) {
       send_err(fd, "internal path error");
       return;
     }
-    mn = snprintf(meta_path, sizeof(meta_path), "%s.meta", dest);
+    mn = snprintf(meta_path, sizeof(meta_path), "%s" QUARANTINE_META_SUFFIX, dest);
     if (mn < 0 || (size_t)mn >= sizeof(meta_path)) {
       send_err(fd, "internal path error");
       return;
     }
   }
 
-  if (read_quarantine_meta(meta_path, &meta) != 0) {
+  if (read_quarantine_meta_for(dest, &meta) != 0) {
     send_err(fd, "no metadata for this id (quarantined before this feature "
                 "existed, or corrupt) - cannot determine where to restore it");
     return;
@@ -5143,7 +5189,7 @@ static void cmd_quarantine_restore(int fd, const char *id) {
     close(qfd);
   }
 
-  unlink(meta_path);
+  unlink_quarantine_meta(dest);
   printf("avd: RESTORED \"%s\" -> \"%s\"\n", dest, meta.original_path);
   write_all(fd, "OK\n", 3);
 }
@@ -5164,7 +5210,7 @@ static void cmd_quarantine_delete(int fd, const char *id) {
       send_err(fd, "internal path error");
       return;
     }
-    mn = snprintf(meta_path, sizeof(meta_path), "%s.meta", dest);
+    mn = snprintf(meta_path, sizeof(meta_path), "%s" QUARANTINE_META_SUFFIX, dest);
     if (mn < 0 || (size_t)mn >= sizeof(meta_path)) {
       send_err(fd, "internal path error");
       return;
@@ -5175,7 +5221,7 @@ static void cmd_quarantine_delete(int fd, const char *id) {
     send_err(fd, "delete failed");
     return;
   }
-  unlink(meta_path); /* best effort - dest is already gone either way */
+  unlink_quarantine_meta(dest); /* best effort - dest is already gone either way */
   printf("avd: DELETED quarantined file \"%s\"\n", dest);
   write_all(fd, "OK\n", 3);
 }

@@ -102,10 +102,22 @@ percent-decode each field; decoding before splitting would reintroduce
 the raw tabs/newlines the split relies on not seeing. A `%` not
 followed by two hex digits decodes to a literal `%` (lenient by
 design: a malformed field degrades to display text rather than failing
-the whole listing). Sidecars written by this version start with an `ENCODING=pct1` line and
-store `ORIGINAL_PATH`/`RULE_NAME` in the same escaped form; only sidecars
-carrying that marker are decoded, so an older sidecar whose path holds a
-literal `%41` still restores to exactly that path. The quarantine id
+the whole listing). Sidecars written by this version are named `<entry>.meta2` (not `.meta`),
+start with an `ENCODING=pct1` line, and store `ORIGINAL_PATH`/`RULE_NAME`
+in the same escaped form; only marked sidecars are decoded, and legacy
+`<entry>.meta` files are still read literally, so an older sidecar whose
+path holds a literal `%41` still restores to exactly that path. The new
+name is deliberate rollback protection: an older avd started on a store
+holding new-format records finds no `.meta`, treats those entries as having
+no metadata (root-only in listings, restore refused) and so cannot misread
+escaped text as a destination or owner.
+
+**Upgrade order:** the control protocol carries no version marker, so
+restart avd *before* installing new avctl/av-gui builds (an old client
+against a new daemon, or the reverse, can misread a quarantine id that
+contains a `%`). A quarantine entry from before this change whose basename
+contains a newline is listed but cannot be named in a restore/delete
+request (request lines are newline-framed); it needs manual cleanup. The quarantine id
 embeds the file's basename with control bytes replaced by `_`, so every
 listed id can be sent back in `QUARANTINE RESTORE`/`DELETE`.
 Canonical encoder/decoder: `wire_escape()`/`wire_unescape()` in

@@ -81,6 +81,10 @@ page for the arm64 note and why it isn't supported). `make CC=clang LLVM=1` buil
 # daemon (root, scans/quarantines files)
 cd userspace/avd && make && sudo make install
 sudo systemctl enable --now avd.service
+# upgrading an already-running install: restart the daemon BEFORE installing
+# new avctl / av-gui builds (the control protocol has no version marker; a new
+# client against an old daemon, or the reverse, can misread quarantine ids)
+# sudo systemctl restart avd.service
 
 # CLI (manages signatures/trust/protected-paths/policy, talks to avd)
 cd ../avctl && make && sudo make install

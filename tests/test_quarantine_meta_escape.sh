@@ -27,7 +27,9 @@ cleanup() { rm -rf "$BUILD_DIR"; }
 trap cleanup EXIT
 
 : > "$BUILD_DIR/func.inc"
+grep -E '^#define QUARANTINE_META(_LEGACY)?_SUFFIX ' "$AVD" >> "$BUILD_DIR/func.inc"
 for sym in 'struct quarantine_meta {' 'static int read_quarantine_meta(' \
+           'static int read_quarantine_meta_for(' \
            'static int write_quarantine_meta('; do
     case "$sym" in
         'struct quarantine_meta {') end='^};' ;;
@@ -38,7 +40,7 @@ for sym in 'struct quarantine_meta {' 'static int read_quarantine_meta(' \
         "$AVD" >> "$BUILD_DIR/func.inc"
     echo >> "$BUILD_DIR/func.inc"
 done
-for need in 'struct quarantine_meta {' 'read_quarantine_meta(' 'write_quarantine_meta(' wire_escape; do
+for need in 'struct quarantine_meta {' 'read_quarantine_meta(' 'read_quarantine_meta_for(' 'write_quarantine_meta(' 'QUARANTINE_META_SUFFIX' wire_escape; do
     if ! grep -qF "$need" "$BUILD_DIR/func.inc"; then
         echo "FAIL: could not extract '$need' from $AVD"
         exit 1
@@ -91,7 +93,7 @@ int main(int argc, char **argv) {
                               "deadbeef") == 0,
         "sidecar for a path with tab/newline/CR/%XX is written");
 
-  snprintf(path, sizeof(path), "%s/e1.quarantined.meta", dir);
+  snprintf(path, sizeof(path), "%s/e1.quarantined.meta2", dir);
   f = fopen(path, "r");
   while (f && fgets(line, sizeof(line), f)) {
     nlines++;
@@ -156,7 +158,7 @@ int main(int argc, char **argv) {
   check(write_quarantine_meta(qfd, "e4.quarantined", &st,
                               "/tmp/report%41.bin", "r%41", "ab") == 0,
         "new sidecar with a literal %41 path is written");
-  snprintf(path, sizeof(path), "%s/e4.quarantined.meta", dir);
+  snprintf(path, sizeof(path), "%s/e4.quarantined.meta2", dir);
   check(read_quarantine_meta(path, &m) == 0 &&
             !strcmp(m.original_path, "/tmp/report%41.bin") &&
             !strcmp(m.rule_name, "r%41"),
@@ -169,11 +171,43 @@ int main(int argc, char **argv) {
     big[sizeof(big) - 1] = '\0';
     check(write_quarantine_meta(qfd, "e3.quarantined", &st, big, "r", "ab") == 0,
           "PATH_MAX-1 tabs (worst-case 3x expansion) still writes");
-    snprintf(path, sizeof(path), "%s/e3.quarantined.meta", dir);
+    snprintf(path, sizeof(path), "%s/e3.quarantined.meta2", dir);
     check(read_quarantine_meta(path, &m) == 0 &&
               strlen(m.original_path) == sizeof(big) - 1 &&
               m.original_path[0] == '\t',
           "worst-case path reads back whole");
+  }
+
+  /* Rollback safety: an older avd only looks for "<entry>.meta"; the new
+   * writer must not create that name, so such a daemon sees no metadata
+   * (root-only, restore refused) instead of misreading escaped text. */
+  snprintf(path, sizeof(path), "%s/e1.quarantined.meta", dir);
+  check(access(path, F_OK) != 0, "new sidecar does not create a legacy .meta name");
+
+  /* read_quarantine_meta_for(): prefers .meta2, falls back to legacy
+   * .meta (kept literal), and does not fall back from a corrupt .meta2. */
+  {
+    char entry[PATH_MAX];
+    snprintf(entry, sizeof(entry), "%s/e1.quarantined", dir);
+    check(read_quarantine_meta_for(entry, &m) == 0 &&
+              strcmp(m.original_path, hostile) == 0,
+          "pair reader finds the .meta2 sidecar");
+    snprintf(entry, sizeof(entry), "%s/legacy_pct", dir);
+    snprintf(path, sizeof(path), "%s/legacy_pct.meta", dir);
+    check(read_quarantine_meta_for(entry, &m) == 0 &&
+              !strcmp(m.original_path, "/tmp/report%41.bin"),
+          "pair reader falls back to legacy .meta, literal");
+    snprintf(entry, sizeof(entry), "%s/e5", dir);
+    snprintf(path, sizeof(path), "%s/e5.meta2", dir);
+    f = fopen(path, "w");
+    fputs("ENCODING=pct1\nORIGINAL_UID=0\n", f); /* no ORIGINAL_PATH */
+    fclose(f);
+    snprintf(path, sizeof(path), "%s/e5.meta", dir);
+    f = fopen(path, "w");
+    fputs("ORIGINAL_PATH=/should/not/be/used\n", f);
+    fclose(f);
+    check(read_quarantine_meta_for(entry, &m) != 0,
+          "corrupt .meta2 fails closed, no fallback to .meta");
   }
 
   /* A line longer than any escaped path can be must not be split and
@@ -201,7 +235,7 @@ if ! gcc -std=gnu11 -Wall -Wextra -Werror -O1 -I"$REPO_ROOT/userspace/avd" \
     cat "$BUILD_DIR/cc.log"
     exit 1
 fi
-"$BUILD_DIR/harness" "$BUILD_DIR/q"
+"$BUILD_DIR/harness" "$BUILD_DIR/q" || exit 1
 
 # quarantine_file() must neutralise control bytes in the basename it puts
 # in the quarantine id (the id travels on a newline-framed request line,
