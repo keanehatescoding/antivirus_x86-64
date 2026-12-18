@@ -226,6 +226,27 @@ int main(int argc, char **argv) {
     }
   }
 
+  /* A legacy entry whose ".quarantined" name is 250 bytes: its ".meta"
+   * fits NAME_MAX but ".meta2" does not (ENAMETOOLONG). Lookup must still
+   * find the legacy sidecar. */
+  {
+    char entry[PATH_MAX], longname[251];
+    memset(longname, 'a', 250);
+    longname[250] = '\0';
+    snprintf(entry, sizeof(entry), "%s/%s", dir, longname);
+    snprintf(path, sizeof(path), "%s/%s.meta", dir, longname);
+    f = fopen(path, "w");
+    if (f) {
+      fputs("ORIGINAL_MODE=600\nORIGINAL_UID=0\nORIGINAL_GID=0\n"
+            "TIMESTAMP=1\nRULE_NAME=r\nSHA256=aa\n"
+            "ORIGINAL_PATH=/tmp/long-legacy\n", f);
+      fclose(f);
+      check(read_quarantine_meta_for(entry, &m) == 0 &&
+                !strcmp(m.original_path, "/tmp/long-legacy"),
+            "250-byte legacy entry (.meta2 ENAMETOOLONG) still finds .meta");
+    }
+  }
+
   /* A line longer than any escaped path can be must not be split and
    * its tail parsed as a new KEY= line (field injection). */
   snprintf(path, sizeof(path), "%s/long.meta", dir);
@@ -268,7 +289,7 @@ fi
 # fits one NAME_MAX component, and the sidecar lookup only falls back to
 # legacy ".meta" on a definite ENOENT for ".meta2".
 if grep -q 'strlen(QUARANTINE_META_SUFFIX);' "$AVD" &&
-   grep -q 'if (errno != ENOENT)' "$AVD"; then
+   grep -q 'errno != ENOENT && errno != ENAMETOOLONG' "$AVD"; then
     echo "  PASS: id basename capped for .meta2; legacy fallback only on ENOENT"
 else
     echo "  FAIL: basename cap / ENOENT-only fallback missing"

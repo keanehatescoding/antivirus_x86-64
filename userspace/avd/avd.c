@@ -1534,7 +1534,13 @@ static int read_quarantine_meta_for(const char *entry_path,
 
     if (lstat(p, &st) == 0)
       return read_quarantine_meta(p, out);
-    if (errno != ENOENT)
+    /* ENAMETOOLONG is a definite "absent" too: a ".meta2" name beyond
+     * the filename limit cannot exist as a directory entry, and an older
+     * entry whose ".quarantined" name is 250..254 bytes still has a
+     * ".meta" that fits (the producer allowed it before ".meta2"). Any
+     * other error (ELOOP, EACCES, EIO...) is an entry we cannot rule out:
+     * fail closed. */
+    if (errno != ENOENT && errno != ENAMETOOLONG)
       return -1;
   }
   n = snprintf(p, sizeof(p), "%s" QUARANTINE_META_LEGACY_SUFFIX, entry_path);

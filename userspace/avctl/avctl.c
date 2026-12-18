@@ -2025,6 +2025,9 @@ static int do_quarantine_list(void)
          * already free of them (avd neutralises them when naming the
          * quarantine entry), so what is shown for an id is what restore
          * and delete accept. */
+        for (char *c = id; *c; c++)
+            if ((unsigned char)*c < 0x20 || *c == 0x7f)
+                *c = '?';
         for (char *c = path; *c; c++)
             if ((unsigned char)*c < 0x20 || *c == 0x7f)
                 *c = '?';
