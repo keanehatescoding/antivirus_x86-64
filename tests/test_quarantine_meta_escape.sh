@@ -210,6 +210,22 @@ int main(int argc, char **argv) {
           "corrupt .meta2 fails closed, no fallback to .meta");
   }
 
+  /* A .meta2 that exists but cannot be resolved (ELOOP) must fail closed,
+   * not fall back to a stale legacy .meta. */
+  {
+    char entry[PATH_MAX], link[PATH_MAX];
+    snprintf(entry, sizeof(entry), "%s/e6", dir);
+    snprintf(link, sizeof(link), "%s/e6.meta2", dir);
+    if (symlink("e6.meta2", link) == 0) {
+      snprintf(path, sizeof(path), "%s/e6.meta", dir);
+      f = fopen(path, "w");
+      fputs("ORIGINAL_PATH=/stale/legacy\n", f);
+      fclose(f);
+      check(read_quarantine_meta_for(entry, &m) != 0,
+            "unresolvable .meta2 (ELOOP) fails closed, no legacy fallback");
+    }
+  }
+
   /* A line longer than any escaped path can be must not be split and
    * its tail parsed as a new KEY= line (field injection). */
   snprintf(path, sizeof(path), "%s/long.meta", dir);
@@ -245,5 +261,16 @@ if grep -q 'safe_base\[bi\] = (c < 0x20 || c == 0x7f)' "$AVD" &&
     echo "  PASS: quarantine id is built from a control-byte-free basename"
 else
     echo "  FAIL: quarantine id no longer sanitises the basename"
+    exit 1
+fi
+
+# The basename in the id is capped so the longer ".meta2" suffix still
+# fits one NAME_MAX component, and the sidecar lookup only falls back to
+# legacy ".meta" on a definite ENOENT for ".meta2".
+if grep -q 'strlen(QUARANTINE_META_SUFFIX);' "$AVD" &&
+   grep -q 'if (errno != ENOENT)' "$AVD"; then
+    echo "  PASS: id basename capped for .meta2; legacy fallback only on ENOENT"
+else
+    echo "  FAIL: basename cap / ENOENT-only fallback missing"
     exit 1
 fi

@@ -1525,8 +1525,18 @@ static int read_quarantine_meta_for(const char *entry_path,
 
   if (n < 0 || (size_t)n >= sizeof(p))
     return -1;
-  if (access(p, F_OK) == 0)
-    return read_quarantine_meta(p, out);
+  {
+    /* lstat(), not access(): access() also fails for an entry that exists
+     * but cannot be resolved (a self-referential symlink gives ELOOP),
+     * and that must NOT be mistaken for "no .meta2" - only a definite
+     * ENOENT selects the legacy name. */
+    struct stat st;
+
+    if (lstat(p, &st) == 0)
+      return read_quarantine_meta(p, out);
+    if (errno != ENOENT)
+      return -1;
+  }
   n = snprintf(p, sizeof(p), "%s" QUARANTINE_META_LEGACY_SUFFIX, entry_path);
   if (n < 0 || (size_t)n >= sizeof(p))
     return -1;
@@ -2142,6 +2152,21 @@ static void quarantine_file(int fd, const char *path, const char *rule_name,
     size_t bi;
     size_t bl = strnlen(base, sizeof(safe_base) - 1);
 
+    /* Cap the basename so "<pid>_<nanotime>_<base>.quarantined.meta2"
+     * still fits one filename component (NAME_MAX): the sidecar suffix
+     * is longer than the old ".meta", so an uncapped long basename would
+     * quarantine fine but fail ENAMETOOLONG on the sidecar and leave the
+     * entry unrestorable. The full original path is kept in the sidecar. */
+    {
+      /* "<pid>_<sec><nsec9>_": pid (<=10 digits) + '_' + sec (<=20) +
+       * 9 nsec digits + '_' is under 48 bytes with room to spare. */
+      const size_t prefix_max = 48;
+      size_t room = NAME_MAX - prefix_max - strlen(".quarantined") -
+                    strlen(QUARANTINE_META_SUFFIX);
+
+      if (bl > room)
+        bl = room;
+    }
     for (bi = 0; bi < bl; bi++) {
       unsigned char c = (unsigned char)base[bi];
       safe_base[bi] = (c < 0x20 || c == 0x7f) ? '_' : (char)c;
