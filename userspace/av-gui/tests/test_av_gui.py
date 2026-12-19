@@ -109,6 +109,16 @@ class ForDisplayTest(unittest.TestCase):
             "/tmp/normal-file.txt",
         )
 
+    def test_neutralize_controls(self):
+        """Decoded newline/tab/DEL become '?' for table cells only (#315)."""
+        raw = "/tmp/a\nb\tc\x7fd"
+        self.assertEqual(
+            path_validation.for_display(raw, neutralize_controls=True),
+            "/tmp/a?b?c?d",
+        )
+        # Default keeps controls (toasts may carry intentional newlines).
+        self.assertEqual(path_validation.for_display(raw), raw)
+
     def test_invalid_byte_0x80(self):
         """A lone 0x80 byte survives as a visible, GTK-safe escape."""
         raw = b"/tmp/\x80 evil"

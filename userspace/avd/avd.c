@@ -5221,7 +5221,16 @@ static void cmd_quarantine_restore(int fd, const char *id) {
   }
 
   unlink_quarantine_meta(dest);
-  printf("avd: RESTORED \"%s\" -> \"%s\"\n", dest, meta.original_path);
+  {
+    /* Log-only escaping: original_path may hold CR/LF (legal in a
+     * Linux filename), which would render as forged extra lines in a
+     * line-oriented collector. The restore destination above used the
+     * raw path; only what is printed is escaped. */
+    char esc_orig[PATH_MAX * WIRE_ESCAPE_MAX_EXPANSION];
+    if (wire_escape(meta.original_path, esc_orig, sizeof(esc_orig)) != 0)
+      snprintf(esc_orig, sizeof(esc_orig), "?");
+    printf("avd: RESTORED \"%s\" -> \"%s\"\n", dest, esc_orig);
+  }
   write_all(fd, "OK\n", 3);
 }
 

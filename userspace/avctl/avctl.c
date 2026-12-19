@@ -1988,7 +1988,8 @@ static int do_quarantine_list(void)
 
         if (!work) {
             fprintf(stderr, "avctl: out of memory\n");
-            break;
+            free(resp);
+            return 1;
         }
 
         /* Explicit tab split (not sscanf): "\t" in a scanf format
