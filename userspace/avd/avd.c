@@ -2183,8 +2183,17 @@ static void quarantine_file(int fd, const char *path, const char *rule_name,
       size_t room = NAME_MAX - prefix_max - strlen(".quarantined") -
                     strlen(QUARANTINE_META_SUFFIX);
 
-      if (bl > room)
+      if (bl > room) {
         bl = room;
+        /* Do not end the id inside a multibyte UTF-8 sequence: base[bl]
+         * is the first dropped byte, so while it is a continuation byte
+         * the cut is mid-character. avctl echoes the id and the GUI
+         * validates that output as UTF-8, so a split character would
+         * report a failure for an action that succeeded. Only lowers
+         * bl, so the .meta2 reserve still holds. */
+        while (bl > 0 && ((unsigned char)base[bl] & 0xC0) == 0x80)
+          bl--;
+      }
     }
     for (bi = 0; bi < bl; bi++) {
       unsigned char c = (unsigned char)base[bi];

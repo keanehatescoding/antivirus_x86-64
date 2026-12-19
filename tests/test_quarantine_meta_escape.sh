@@ -313,6 +313,34 @@ else
     exit 1
 fi
 
+# The cap must not end the id inside a multibyte UTF-8 character (avctl
+# echoes the id and the GUI validates that output as UTF-8). Run the real
+# back-off loop, extracted from avd.c, over a name of 2-byte characters.
+CUT_SRC="$BUILD_DIR/cut.c"
+{
+    echo '#include <stdio.h>'
+    echo '#include <string.h>'
+    echo 'int main(void) {'
+    echo '  char base[512]; size_t bl, room = 189, i;'
+    echo '  for (i = 0; i < 200; i += 2) { base[i] = (char)0xC3; base[i+1] = (char)0xA9; }'
+    echo '  base[200] = 0; bl = strlen(base);'
+    echo '  if (bl > room) {'
+    awk '/bl = room;/ && !done {f=1} f {print} /bl--;/ && f {done=1; exit}' "$AVD" | sed 's/^/  /'
+    echo '  }'
+    echo '  if (bl == 0 || bl > room) return 2;'
+    echo '  /* cut must leave only whole characters: bl even for 2-byte chars */'
+    echo '  return (bl % 2 == 0 && ((unsigned char)base[bl] & 0xC0) != 0x80) ? 0 : 1;'
+    echo '}'
+} > "$CUT_SRC"
+if gcc -Wall -o "$BUILD_DIR/cut" "$CUT_SRC" 2>"$BUILD_DIR/cut.log" &&
+   "$BUILD_DIR/cut"; then
+    echo "  PASS: id basename cap backs off to a UTF-8 character boundary"
+else
+    echo "  FAIL: id basename cap can split a multibyte character"
+    cat "$BUILD_DIR/cut.log" 2>/dev/null
+    exit 1
+fi
+
 # The basename in the id is capped so the longer ".meta2" suffix still
 # fits one NAME_MAX component, and the sidecar lookup only falls back to
 # legacy ".meta" on a definite ENOENT for ".meta2".
