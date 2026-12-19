@@ -1977,44 +1977,62 @@ static int do_quarantine_list(void)
         /* 3x-sized for the percent-escaped wire form (see
          * wire_escape.h): id pastes an attacker-chosen basename (up to
          * NAME_MAX raw bytes) and path a full PATH_MAX one - the
-         * sscanf widths below must fit the ESCAPED lengths, not the
+         * buffer sizes below must fit the ESCAPED lengths, not the
          * raw ones, or a hostile name truncates mid-triplet and the
          * unescape after the split leaves literal "%" junk. sha/ts
          * stay small: hex/digits never escape. */
         char id[768] = "", path[PATH_MAX * 3] = "", rule[256] = "", sha[128] = "";
-        /* Field widths built from the sizeof()s above, not hardcoded
-         * numbers - scanf field widths can't take a runtime '*'
-         * argument the way printf precision can, so the format string
-         * itself is built at runtime instead. This keeps the widths
-         * tied to the actual buffer sizes even if PATH_MAX (or these
-         * arrays) ever changes, rather than magic numbers that could
-         * silently drift out of sync with them. */
-        char fmt[96];
         long ts = 0;
-        int fmt_len;
+        char *work = strdup(line), *f[5], *p = work, *tab;
+        int nf = 0, ok = 1;
 
-        fmt_len = snprintf(fmt, sizeof(fmt),
-                            "%%%zu[^\t]\t%%%zu[^\t]\t%%ld\t%%%zu[^\t]\t%%%zu[^\t\n]",
-                            sizeof(id) - 1, sizeof(path) - 1,
-                            sizeof(rule) - 1, sizeof(sha) - 1);
-        if (fmt_len < 0 || (size_t)fmt_len >= sizeof(fmt))
-            continue; /* shouldn't happen - fmt is generously sized */
+        if (!work) {
+            fprintf(stderr, "avctl: out of memory\n");
+            break;
+        }
 
-        /* Same class as do_scan()'s check above: a short match would
-         * otherwise print a row of empty/zero fields indistinguishable
-         * from a real entry. Skip the malformed row with a warning
-         * rather than rendering it. */
-        if (sscanf(line, fmt, id, path, &ts, rule, sha) != 5) {
+        /* Explicit tab split (not sscanf): "\t" in a scanf format
+         * matches any run of whitespace, which would eat a leading
+         * space of the path and make an empty trailing SHA256= field
+         * fail the match. Each field keeps its exact bytes here. A
+         * field longer than its buffer, or a short row, is malformed
+         * - same skip-with-warning as do_scan()'s check above. */
+        while (nf < 4 && (tab = strchr(p, '\t')) != NULL) {
+            *tab = '\0';
+            f[nf++] = p;
+            p = tab + 1;
+        }
+        f[nf++] = p; /* last field runs to end of line */
+        if (nf != 5) {
+            ok = 0;
+        } else {
+            char *end = NULL;
+
+            if (strlen(f[0]) >= sizeof(id) || strlen(f[1]) >= sizeof(path) ||
+                strlen(f[3]) >= sizeof(rule) || strlen(f[4]) >= sizeof(sha))
+                ok = 0;
+            errno = 0;
+            ts = strtol(f[2], &end, 10);
+            if (f[2][0] == '\0' || *end != '\0' || errno != 0)
+                ok = 0;
+        }
+        if (!ok) {
+            free(work);
             fprintf(stderr,
                     "avctl: warning: skipping malformed quarantine row\n");
             continue;
         }
+        strcpy(id, f[0]);
+        strcpy(path, f[1]);
+        strcpy(rule, f[3]);
+        strcpy(sha, f[4]);
+        free(work);
         /* Percent-decoding AFTER the tab-split (#59): avd escapes
          * id/path/rule on emit, so the split above always sees the
          * true field boundaries even for hostile filenames - decoding
          * first would reintroduce the raw tabs/newlines the split
          * relies on not seeing. In-place decode only ever shrinks,
-         * so the sscanf-sized buffers stay valid. */
+         * so the buffers sized above stay valid. */
         wire_unescape(id);
         wire_unescape(path);
         wire_unescape(rule);
