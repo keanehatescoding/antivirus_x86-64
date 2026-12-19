@@ -67,17 +67,19 @@ def for_display(text, neutralize_controls=False):
     backslashreplace - lossless and distinguishable, unlike "replace"'s
     single U+FFFD - while leaving normal strings byte-identical.
 
-    neutralize_controls=True also replaces C0 bytes and DEL with "?" (a
-    decoded filename may legally hold newlines/tabs, which would break a
-    single-line table cell). Use it for table cells holding paths/rules;
-    leave it off for toasts, which may carry intentional newlines. Never
-    apply it to ids sent back to avd.
+    neutralize_controls=True also renders C0 bytes and DEL as visible
+    \\xNN escapes - the same convention as above, so a control byte never
+    looks like a literal "?" (a decoded filename may legally hold
+    newlines/tabs, which would break a single-line table cell). Use it
+    for table cells holding paths/rules; leave it off for toasts, which
+    may carry intentional newlines. Never apply it to ids sent back to avd.
     """
     if not isinstance(text, str):
         text = str(text)
     if neutralize_controls:
         text = "".join(
-            "?" if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in text
+            "\\x%02x" % ord(c) if (ord(c) < 0x20 or ord(c) == 0x7F) else c
+            for c in text
         )
     try:
         return text.encode("utf-8", "surrogateescape").decode(

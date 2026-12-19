@@ -1441,6 +1441,7 @@ static int read_quarantine_meta(const char *meta_path,
   char raw_path[PATH_MAX * WIRE_ESCAPE_MAX_EXPANSION + 1] = "";
   char raw_rule[AV_RULE_NAME_MAXLEN * WIRE_ESCAPE_MAX_EXPANSION + 4] = "";
   int encoded = 0;
+  int unterminated = 0; /* last line had no trailing newline */
 
   if (!f)
     return -1;
@@ -1460,6 +1461,13 @@ static int read_quarantine_meta(const char *meta_path,
        * rather than parse a fragment as if it were a line. */
       fclose(f);
       return -1;
+    } else {
+      /* Final line without a newline. write_quarantine_meta() ends
+       * every line with one, so for a marked sidecar this means the
+       * write was cut short (crash/ENOSPC) and the value may be a
+       * truncated prefix - rejected after the loop. Legacy sidecars
+       * keep their old lenient handling. */
+      unterminated = 1;
     }
 
     /* "%.*s" with an explicit precision, not a bare "%s" - `line` is a
@@ -1494,6 +1502,11 @@ static int read_quarantine_meta(const char *meta_path,
                (int)sizeof(out->sha256_hex) - 1, line + 7);
   }
   fclose(f);
+
+  /* A truncated pct1 record could name a shortened restore destination
+   * that RENAME_NOREPLACE would not catch. Fail closed. */
+  if (encoded && unterminated)
+    return -1;
 
   /* Decode BEFORE truncating into the struct field: the escaped form is
    * up to 3x the raw value, so truncating first could split a "%XX"

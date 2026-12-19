@@ -247,6 +247,34 @@ int main(int argc, char **argv) {
     }
   }
 
+  /* A marked (pct1) sidecar whose last line lost its newline was cut
+   * short mid-write: the path may be a truncated prefix, so it must be
+   * refused. A legacy (unmarked) sidecar keeps the lenient handling. */
+  {
+    snprintf(path, sizeof(path), "%s/trunc.meta2", dir);
+    f = fopen(path, "w");
+    fputs("ENCODING=pct1\nORIGINAL_UID=0\nORIGINAL_PATH=/tmp/very/long/pa", f);
+    fclose(f);
+    check(read_quarantine_meta(path, &m) != 0,
+          "unterminated pct1 sidecar is refused (truncated write)");
+
+    snprintf(path, sizeof(path), "%s/trunc-ok.meta2", dir);
+    f = fopen(path, "w");
+    fputs("ENCODING=pct1\nORIGINAL_UID=0\nORIGINAL_PATH=/tmp/ok\n", f);
+    fclose(f);
+    check(read_quarantine_meta(path, &m) == 0 &&
+              !strcmp(m.original_path, "/tmp/ok"),
+          "terminated pct1 sidecar is still accepted");
+
+    snprintf(path, sizeof(path), "%s/trunc-legacy.meta", dir);
+    f = fopen(path, "w");
+    fputs("ORIGINAL_UID=0\nORIGINAL_PATH=/tmp/legacy-no-newline", f);
+    fclose(f);
+    check(read_quarantine_meta(path, &m) == 0 &&
+              !strcmp(m.original_path, "/tmp/legacy-no-newline"),
+          "unterminated legacy sidecar keeps lenient handling");
+  }
+
   /* A line longer than any escaped path can be must not be split and
    * its tail parsed as a new KEY= line (field injection). */
   snprintf(path, sizeof(path), "%s/long.meta", dir);

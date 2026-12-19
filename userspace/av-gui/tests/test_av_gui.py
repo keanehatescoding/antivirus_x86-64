@@ -110,11 +110,16 @@ class ForDisplayTest(unittest.TestCase):
         )
 
     def test_neutralize_controls(self):
-        """Decoded newline/tab/DEL become '?' for table cells only (#315)."""
+        """Decoded newline/tab/DEL render as visible \\xNN escapes in table cells only (#315)."""
         raw = "/tmp/a\nb\tc\x7fd"
         self.assertEqual(
             path_validation.for_display(raw, neutralize_controls=True),
-            "/tmp/a?b?c?d",
+            "/tmp/a\\x0ab\\x09c\\x7fd",
+        )
+        # A control byte must not look like a literal "?" filename char.
+        self.assertNotEqual(
+            path_validation.for_display("/tmp/a\nb", neutralize_controls=True),
+            path_validation.for_display("/tmp/a?b", neutralize_controls=True),
         )
         # Default keeps controls (toasts may carry intentional newlines).
         self.assertEqual(path_validation.for_display(raw), raw)
