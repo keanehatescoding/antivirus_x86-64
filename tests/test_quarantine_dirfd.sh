@@ -57,8 +57,8 @@ expect "$QCOPY" 'openat(dirfd, name,' \
     "copy_fd_to_at() creates the copy relative to the dirfd"
 expect "$QMETA" 'openat(qdirfd, meta_name,' \
     "write_quarantine_meta() creates the sidecar relative to the dirfd"
-expect "$QMETA" 'strpbrk(orig_path, "\r\n")' \
-    "write_quarantine_meta() rejects newline-corrupted ORIGINAL_PATH"
+expect "$QMETA" 'wire_escape(orig_path ? orig_path : "", esc_path' \
+    "write_quarantine_meta() percent-escapes ORIGINAL_PATH (newlines survive)"
 expect "$QREAD" 'strtoul(line + 14, &end, 8)' \
     "read_quarantine_meta() validates ORIGINAL_MODE with endptr"
 expect "$QREAD" 'v <= 07777' \

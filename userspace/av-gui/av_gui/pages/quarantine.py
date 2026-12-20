@@ -45,7 +45,7 @@ class Page:
         for e in entries:
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             for text in (e.get("original_path", "?"), e.get("rule_name") or "-", e.get("sha256") or "-"):
-                lbl = Gtk.Label(label=path_validation.for_display(text), xalign=0)
+                lbl = Gtk.Label(label=path_validation.for_display(text, neutralize_controls=True), xalign=0)
                 lbl.set_hexpand(True)
                 lbl.set_ellipsize(3)  # Pango.EllipsizeMode.END
                 row.append(lbl)

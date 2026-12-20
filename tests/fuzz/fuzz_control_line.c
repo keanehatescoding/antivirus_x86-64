@@ -324,6 +324,18 @@ static void check_peer_reply(const char *line, bool seeded) {
   }
 }
 
+/* DELETE of an id that names nothing is an error, not OK: under
+ * client/daemon version skew a mis-decoded id is valid but absent, and an
+ * OK would claim a payload was deleted that is still quarantined. Only
+ * the seeded entry itself deletes successfully. */
+static void require_delete_reply(const char *arg, const char *id,
+                                 bool seeded) {
+  if (seeded && !strcmp(arg, id))
+    REQUIRE(!strcmp(reply, "OK\n"));
+  else
+    REQUIRE(starts(reply, "ERR no such quarantine entry"));
+}
+
 /* What the root peer must get back for a RESTORE/DELETE of `arg`. */
 static void check_root_reply(const char *arg, const char *id, bool seeded,
                              bool is_restore) {
@@ -340,18 +352,20 @@ static void check_root_reply(const char *arg, const char *id, bool seeded,
   else if (strlen(arg) + sizeof(".quarantined.meta") > NAME_MAX) {
     /* The metadata name no longer fits one path component, so RESTORE
      * cannot read it. DELETE only needs "<id>.quarantined": if that fits
-     * and is absent, ENOENT is success; if not, unlink fails. Checked
-     * rootless too: neither path needs to reopen a mode-000 file. */
+     * and is absent, there is no entry and no sidecar either, so it is
+     * "no such quarantine entry"; if the name itself is too long, unlink
+     * fails. Checked rootless too: neither path needs to reopen a
+     * mode-000 file. */
     if (is_restore || strlen(arg) + sizeof(".quarantined") - 1 > NAME_MAX)
       REQUIRE(starts(reply, "ERR "));
     else
-      REQUIRE(!strcmp(reply, "OK\n"));
+      require_delete_reply(arg, id, seeded);
   } else if (geteuid() != 0) {
     /* Rootless: RESTORE cannot reopen mode-000 files, so only its seeded
      * success check is skipped. DELETE just unlinks inside the private
-     * quarantine directory, and a missing id has no metadata either way. */
+     * quarantine directory, and a missing id has no entry or sidecar. */
     if (!is_restore)
-      REQUIRE(!strcmp(reply, "OK\n"));
+      require_delete_reply(arg, id, seeded);
     else if (!(seeded && !strcmp(arg, id)))
       REQUIRE(starts(reply, "ERR no metadata for this id"));
     return;
@@ -364,8 +378,8 @@ static void check_root_reply(const char *arg, const char *id, bool seeded,
      * metadata. */
     REQUIRE(starts(reply, "ERR no metadata for this id"));
   else
-    /* DELETE is idempotent: a missing entry (ENOENT) is not an error. */
-    REQUIRE(!strcmp(reply, "OK\n"));
+    /* DELETE of a missing entry with no leftover sidecar is an error. */
+    require_delete_reply(arg, id, seeded);
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {

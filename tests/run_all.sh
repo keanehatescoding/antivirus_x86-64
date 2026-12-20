@@ -44,6 +44,20 @@ echo "### test_dir_trust.sh (avd's per-directory trust gate, group-write on root
 "$REPO_ROOT/tests/test_dir_trust.sh" || FAIL=1
 
 echo
+echo "### test_wire_escape.sh (control-protocol percent-escaping, #59) ###"
+# Pure userspace, no root, no module, no VM: builds a small C harness
+# around userspace/avd/wire_escape.h and pins the GUI's Python mirror
+# decoder (avd_client.unescape_field) against the same vectors, so the
+# two implementations cannot drift apart silently.
+"$REPO_ROOT/tests/test_wire_escape.sh" || FAIL=1
+
+echo
+echo "### test_quarantine_meta_escape.sh (hostile filenames survive the quarantine sidecar, #59) ###"
+# Builds avd's read/write_quarantine_meta() into a harness; no root, no
+# module, no VM.
+"$REPO_ROOT/tests/test_quarantine_meta_escape.sh" || FAIL=1
+
+echo
 echo "### test_sliding_window.sh (recreate window is arrival-order independent, #286) ###"
 # Extracts sliding_window_note() from av/behavior.c into a userspace
 # harness; no module, no VM, no root.
