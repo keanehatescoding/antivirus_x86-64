@@ -155,7 +155,8 @@ static void count_quarantine(const char *dir) {
     size_t l = strlen(e->d_name);
     if (e->d_name[0] == '.')
       continue;
-    if (l > 5 && !strcmp(e->d_name + l - 5, ".meta"))
+    if ((l > 5 && !strcmp(e->d_name + l - 5, ".meta")) ||
+        (l > 6 && !strcmp(e->d_name + l - 6, ".meta2")))
       metas++;
     else
       files++;

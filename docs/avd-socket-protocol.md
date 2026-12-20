@@ -89,12 +89,46 @@ COUNT <n>\n
 END\n
 ```
 
-Row fields are **tab-separated**. Known limitation, same class as
-`avctl save`/`load`'s documented one (see `do_save()` in `avctl.c`):
-a field value containing a literal tab or newline (a path or rule name
-could, in principle, on Linux) will misparse. Not addressed here for
-the same reason it wasn't addressed there - narrow, real-world-rare,
-and would need a heavier framing format to fully close.
+Row fields are **tab-separated**, and every free-text field (paths,
+quarantine ids, rule names) of `VERDICTS RECENT` and `QUARANTINE LIST`
+is **percent-escaped** on emit (issue #59): `%` encodes as `%25`, and
+every byte below `0x20` (covers `\t`/`\n`/`\r`) plus `0x7F` encodes as
+`%XX` (uppercase hex). Everything else - including `/`, UTF-8, and
+non-UTF-8 high bytes - passes through literally, so ordinary rows are
+byte-identical to before. Without this, a Linux filename containing a
+tab or newline could shift fields or inject whole forged rows.
+Clients must split rows on `\n` and fields on `\t` FIRST, then
+percent-decode each field; decoding before splitting would reintroduce
+the raw tabs/newlines the split relies on not seeing. A `%` not
+followed by two hex digits decodes to a literal `%` (lenient by
+design: a malformed field degrades to display text rather than failing
+the whole listing). Sidecars written by this version are named `<entry>.meta2` (not `.meta`),
+start with an `ENCODING=pct1` line, and store `ORIGINAL_PATH`/`RULE_NAME`
+in the same escaped form; only marked sidecars are decoded, and legacy
+`<entry>.meta` files are still read literally, so an older sidecar whose
+path holds a literal `%41` still restores to exactly that path. The new
+name is deliberate rollback protection: an older avd started on a store
+holding new-format records finds no `.meta`, treats those entries as having
+no metadata (root-only in listings, restore refused) and so cannot misread
+escaped text as a destination or owner.
+
+**Upgrade order:** the control protocol carries no version marker, so
+close any running av-gui, restart avd, then install the new avctl/av-gui
+builds and reopen the GUI (an old client against a new daemon, or the
+reverse, can misread a quarantine id that contains a `%`). A GUI left
+open across the upgrade keeps running the old client code: after a
+quarantine refresh it holds escaped ids such as `report%2541` instead of
+decoding them to `report%41`, so Restore and DELETE fail because the
+escaped id names no entry. A quarantine entry from before this change whose basename
+contains a newline is listed but cannot be named in a restore/delete
+request (request lines are newline-framed); it needs manual cleanup. The quarantine id
+embeds the file's basename with control bytes replaced by `_`, so every
+listed id can be sent back in `QUARANTINE RESTORE`/`DELETE`.
+Canonical encoder/decoder: `wire_escape()`/`wire_unescape()` in
+`userspace/avd/wire_escape.h` (C, shared by avd and avctl); the GUI
+mirrors the decode side in `av_gui/avd_client.py:unescape_field()`.
+A file whose name holds a newline therefore stays restorable instead of
+losing its metadata.
 
 ## Commands
 
@@ -105,7 +139,7 @@ and would need a heavier framing format to fully close.
 | `QUARANTINE LIST` | any, filtered | one row per quarantined file *the caller owns*: `id\toriginal_path\ttimestamp\trule_name\tsha256` |
 | `SCAN <absolute-path>` | **root** | 1 row: `verdict(CLEAN/MALICIOUS)\trule_name\tscore\tsha256` |
 | `QUARANTINE RESTORE <id>` | **root** | `OK` only, no rows |
-| `QUARANTINE DELETE <id>` | **root** | `OK` only, no rows |
+| `QUARANTINE DELETE <id>` | **root** | `OK` only, no rows; `ERR no such quarantine entry` if the id names nothing (neither the entry nor a leftover sidecar) |
 
 `<id>` is a quarantined file's basename with the `.quarantined` suffix
 stripped (exactly what `QUARANTINE LIST` returns in its first field) -
