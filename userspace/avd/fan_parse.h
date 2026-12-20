@@ -21,18 +21,28 @@
 
 /* Undo mountinfo's octal escaping (\040 space, \011 tab, \012 newline,
  * \134 backslash) in place. Anything that isn't a well-formed
- * three-digit octal escape is copied through untouched rather than
- * rejected - the kernel only ever emits those four, so a malformed one
- * can only come from a corrupted line, and leaving it literal makes
- * the subsequent fanotify_mark() fail on a nonexistent path (logged,
- * skipped) instead of marking something unexpected. */
+ * three-digit octal escape, or that would decode to a NUL byte, is
+ * copied through untouched rather than decoded - the kernel only ever
+ * emits those four, so a malformed/NUL one can only come from a
+ * corrupted line, and leaving it literal makes the subsequent
+ * fanotify_mark() fail on a nonexistent path (logged, skipped) instead
+ * of marking something unexpected. Decoding \000 would truncate the C
+ * string mid-path and could make a different, shorter mountpoint appear
+ * valid. */
 static inline void fan_unescape_octal(char *s) {
   char *r = s, *w = s;
 
   while (*r) {
     if (r[0] == '\\' && r[1] >= '0' && r[1] <= '3' && r[2] >= '0' &&
         r[2] <= '7' && r[3] >= '0' && r[3] <= '7') {
-      *w++ = (char)(((r[1] - '0') << 6) | ((r[2] - '0') << 3) | (r[3] - '0'));
+      char c = (char)(((r[1] - '0') << 6) | ((r[2] - '0') << 3) | (r[3] - '0'));
+
+      if (c == '\0') {
+        /* Keep the escape literal so the string is not truncated. */
+        *w++ = *r++;
+        continue;
+      }
+      *w++ = c;
       r += 4;
     } else {
       *w++ = *r++;
