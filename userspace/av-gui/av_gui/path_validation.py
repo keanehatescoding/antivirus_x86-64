@@ -77,8 +77,14 @@ def for_display(text, neutralize_controls=False):
     if not isinstance(text, str):
         text = str(text)
     if neutralize_controls:
+        # Backslash is doubled first so the display is injective: a real
+        # control byte (shown as \x0a) and a filename that literally
+        # contains the characters \x0a (shown as \\x0a) never render
+        # the same, which matters before a destructive action.
         text = "".join(
-            "\\x%02x" % ord(c) if (ord(c) < 0x20 or ord(c) == 0x7F) else c
+            "\\\\" if c == "\\"
+            else "\\x%02x" % ord(c) if (ord(c) < 0x20 or ord(c) == 0x7F)
+            else c
             for c in text
         )
     try:

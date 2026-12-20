@@ -121,6 +121,12 @@ class ForDisplayTest(unittest.TestCase):
             path_validation.for_display("/tmp/a\nb", neutralize_controls=True),
             path_validation.for_display("/tmp/a?b", neutralize_controls=True),
         )
+        # A real control byte and a filename that literally spells its
+        # escape must not render identically (wrong-payload delete risk).
+        self.assertNotEqual(
+            path_validation.for_display("/tmp/a\nb", neutralize_controls=True),
+            path_validation.for_display("/tmp/a\\x0ab", neutralize_controls=True),
+        )
         # Default keeps controls (toasts may carry intentional newlines).
         self.assertEqual(path_validation.for_display(raw), raw)
 
