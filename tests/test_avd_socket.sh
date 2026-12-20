@@ -567,6 +567,14 @@ if "$AVCTL" quarantine list 2>/dev/null | grep -q "$TEST_FILE"; then
 else
     pass "quarantine list no longer shows the deleted entry"
 fi
+# Deleting an id that names nothing must fail, not report success (a
+# client with a mismatched id encoding would otherwise be told a payload
+# was deleted while it is still quarantined).
+if [ -n "$QID" ] && "$AVCTL" quarantine delete "$QID" >"$AVCTL_LOG" 2>&1; then
+    fail "deleting an already-deleted id reported success"
+else
+    pass "deleting a missing quarantine id is an error, not OK"
+fi
 rm -f "$TEST_FILE"
 
 section "quarantine and restore a file owned by another uid"

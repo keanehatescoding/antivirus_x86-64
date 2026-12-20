@@ -135,7 +135,7 @@ losing its metadata.
 | `QUARANTINE LIST` | any, filtered | one row per quarantined file *the caller owns*: `id\toriginal_path\ttimestamp\trule_name\tsha256` |
 | `SCAN <absolute-path>` | **root** | 1 row: `verdict(CLEAN/MALICIOUS)\trule_name\tscore\tsha256` |
 | `QUARANTINE RESTORE <id>` | **root** | `OK` only, no rows |
-| `QUARANTINE DELETE <id>` | **root** | `OK` only, no rows |
+| `QUARANTINE DELETE <id>` | **root** | `OK` only, no rows; `ERR no such quarantine entry` if the id names nothing (neither the entry nor a leftover sidecar) |
 
 `<id>` is a quarantined file's basename with the `.quarantined` suffix
 stripped (exactly what `QUARANTINE LIST` returns in its first field) -

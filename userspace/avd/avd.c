@@ -5279,11 +5279,37 @@ static void cmd_quarantine_delete(int fd, const char *id) {
     }
   }
 
-  if (unlink(dest) != 0 && errno != ENOENT) {
-    send_err(fd, "delete failed");
-    return;
+  if (unlink(dest) != 0) {
+    if (errno != ENOENT) {
+      send_err(fd, "delete failed");
+      return;
+    }
+    /* Entry already gone. Report success only if a leftover sidecar
+     * existed to clean up; an id that names nothing at all must fail,
+     * not return OK. Under client/daemon version skew a client can
+     * send a mis-decoded id (an escaped spelling taken literally, or a
+     * literal "%41" decoded) that is valid but absent; an OK would make
+     * the operator believe the selected payload was deleted while it
+     * is still quarantined. */
+    char mp[PATH_MAX * 2 + 16];
+    struct stat mst;
+    int have_meta = 0;
+
+    if (snprintf(mp, sizeof(mp), "%s" QUARANTINE_META_SUFFIX, dest) <
+            (int)sizeof(mp) &&
+        lstat(mp, &mst) == 0)
+      have_meta = 1;
+    if (!have_meta &&
+        snprintf(mp, sizeof(mp), "%s" QUARANTINE_META_LEGACY_SUFFIX, dest) <
+            (int)sizeof(mp) &&
+        lstat(mp, &mst) == 0)
+      have_meta = 1;
+    if (!have_meta) {
+      send_err(fd, "no such quarantine entry");
+      return;
+    }
   }
-  unlink_quarantine_meta(dest); /* best effort - dest is already gone either way */
+  unlink_quarantine_meta(dest); /* best effort */
   printf("avd: DELETED quarantined file \"%s\"\n", dest);
   write_all(fd, "OK\n", 3);
 }
