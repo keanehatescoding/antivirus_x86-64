@@ -113,9 +113,13 @@ no metadata (root-only in listings, restore refused) and so cannot misread
 escaped text as a destination or owner.
 
 **Upgrade order:** the control protocol carries no version marker, so
-restart avd *before* installing new avctl/av-gui builds (an old client
-against a new daemon, or the reverse, can misread a quarantine id that
-contains a `%`). A quarantine entry from before this change whose basename
+close any running av-gui, restart avd, then install the new avctl/av-gui
+builds and reopen the GUI (an old client against a new daemon, or the
+reverse, can misread a quarantine id that contains a `%`). A GUI left
+open across the upgrade keeps running the old client code: after a
+quarantine refresh it holds escaped ids such as `report%2541` instead of
+decoding them to `report%41`, so Restore and DELETE fail because the
+escaped id names no entry. A quarantine entry from before this change whose basename
 contains a newline is listed but cannot be named in a restore/delete
 request (request lines are newline-framed); it needs manual cleanup. The quarantine id
 embeds the file's basename with control bytes replaced by `_`, so every
