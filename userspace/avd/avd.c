@@ -1431,14 +1431,43 @@ static int read_quarantine_meta(const char *meta_path,
     if (!strncmp(line, "ORIGINAL_PATH=", 14))
       snprintf(out->original_path, sizeof(out->original_path), "%.*s",
                (int)sizeof(out->original_path) - 1, line + 14);
-    else if (!strncmp(line, "ORIGINAL_MODE=", 14))
-      out->original_mode = (mode_t)strtoul(line + 14, NULL, 8);
-    else if (!strncmp(line, "ORIGINAL_UID=", 13))
-      out->original_uid = (uid_t)strtoul(line + 13, NULL, 10);
-    else if (!strncmp(line, "ORIGINAL_GID=", 13))
-      out->original_gid = (gid_t)strtoul(line + 13, NULL, 10);
-    else if (!strncmp(line, "TIMESTAMP=", 10))
-      out->timestamp = (time_t)strtoll(line + 10, NULL, 10);
+    else if (!strncmp(line, "ORIGINAL_MODE=", 14)) {
+      char *end;
+      unsigned long v;
+
+      if (line[14] >= '0' && line[14] <= '7') {
+        v = strtoul(line + 14, &end, 8);
+        if (end != line + 14 && *end == '\0' && v <= 07777)
+          out->original_mode = (mode_t)v;
+      }
+    } else if (!strncmp(line, "ORIGINAL_UID=", 13)) {
+      char *end;
+      unsigned long v;
+
+      if (line[13] >= '0' && line[13] <= '9') {
+        v = strtoul(line + 13, &end, 10);
+        if (end != line + 13 && *end == '\0')
+          out->original_uid = (uid_t)v;
+      }
+    } else if (!strncmp(line, "ORIGINAL_GID=", 13)) {
+      char *end;
+      unsigned long v;
+
+      if (line[13] >= '0' && line[13] <= '9') {
+        v = strtoul(line + 13, &end, 10);
+        if (end != line + 13 && *end == '\0')
+          out->original_gid = (gid_t)v;
+      }
+    } else if (!strncmp(line, "TIMESTAMP=", 10)) {
+      char *end;
+      long long v;
+
+      if (line[10] == '-' || (line[10] >= '0' && line[10] <= '9')) {
+        v = strtoll(line + 10, &end, 10);
+        if (end != line + 10 && *end == '\0')
+          out->timestamp = (time_t)v;
+      }
+    }
     else if (!strncmp(line, "RULE_NAME=", 10))
       snprintf(out->rule_name, sizeof(out->rule_name), "%.*s",
                (int)sizeof(out->rule_name) - 1, line + 10);
