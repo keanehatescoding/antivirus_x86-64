@@ -35,6 +35,7 @@ QFILE="$(extract_c_func "$AVD" quarantine_file)"
 QOPEN="$(extract_c_func "$AVD" open_quarantine_dir)"
 QCOPY="$(extract_c_func "$AVD" copy_fd_to_at)"
 QMETA="$(extract_c_func "$AVD" write_quarantine_meta)"
+QREAD="$(extract_c_func "$AVD" read_quarantine_meta)"
 
 expect "$QOPEN" 'dir_hierarchy_trusted("quarantine dir"' \
     "open_quarantine_dir() validates the whole chain"
@@ -58,6 +59,10 @@ expect "$QMETA" 'openat(qdirfd, meta_name,' \
     "write_quarantine_meta() creates the sidecar relative to the dirfd"
 expect "$QMETA" 'wire_escape(orig_path ? orig_path : "", esc_path' \
     "write_quarantine_meta() percent-escapes ORIGINAL_PATH (newlines survive)"
+expect "$QREAD" 'strtoul(line + 14, &end, 8)' \
+    "read_quarantine_meta() validates ORIGINAL_MODE with endptr"
+expect "$QREAD" 'v <= 07777' \
+    "read_quarantine_meta() rejects out-of-range ORIGINAL_MODE"
 
 if grep -qE '(linkat|openat|fchmodat|unlinkat)\([^;]*AT_FDCWD' <<< "$QFILE$QCOPY$QMETA"; then
     fail "quarantine creation still resolves a path via AT_FDCWD"
