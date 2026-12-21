@@ -1418,6 +1418,44 @@ static void record_verdict_history(uint32_t pid, uid_t uid, const char *path,
 #define QUARANTINE_META_LEGACY_SUFFIX ".meta"
 
 /*
+ * One ORIGINAL_UID= / ORIGINAL_GID= value. Before #317 the writer used
+ * "%d" on an (int) cast, so an ID above INT_MAX was stored as its
+ * negative image (3000000000 -> "-1294967296"); it writes "%u" now. Both
+ * forms map back to the same ID. Rejects an empty or non-numeric value,
+ * trailing garbage, anything outside 32 bits, and -1 / 4294967295, which
+ * fchown() would take as "leave unchanged".
+ */
+static bool parse_meta_id(const char *s, unsigned int *out) {
+  _Static_assert(sizeof(uid_t) == sizeof(unsigned int) &&
+                     sizeof(gid_t) == sizeof(unsigned int),
+                 "sidecar IDs are 32-bit");
+  char *end;
+
+  errno = 0;
+  if (s[0] == '-') {
+    long long v;
+
+    if (s[1] < '0' || s[1] > '9')
+      return false;
+    v = strtoll(s, &end, 10);
+    if (errno || *end != '\0' || v < INT_MIN || v > -2)
+      return false;
+    *out = (unsigned int)(int)v;
+    return true;
+  }
+  if (s[0] < '0' || s[0] > '9')
+    return false;
+  {
+    unsigned long long v = strtoull(s, &end, 10);
+
+    if (errno || *end != '\0' || v >= UINT_MAX)
+      return false;
+    *out = (unsigned int)v;
+  }
+  return true;
+}
+
+/*
  * Parses one quarantine sidecar file (see write_quarantine_meta()) into
  * `out`. Returns 0 on success, -1 if the file couldn't be opened or had
  * no ORIGINAL_PATH= line (the one field restore/list genuinely can't
@@ -1496,30 +1534,27 @@ static int read_quarantine_meta(const char *meta_path,
           out->original_mode = (mode_t)v;
       }
     } else if (!strncmp(line, "ORIGINAL_UID=", 13)) {
-      char *end;
-      unsigned long v;
+      /* A rejected ID keeps the zeroed default: only root lists the
+       * entry, and restore leaves it root-owned (what the quarantine
+       * copy already is) rather than guessing an owner. */
+      unsigned int id;
 
-      if (line[13] >= '0' && line[13] <= '9') {
-        v = strtoul(line + 13, &end, 10);
-        if (end != line + 13 && *end == '\0')
-          out->original_uid = (uid_t)v;
-      }
+      if (parse_meta_id(line + 13, &id))
+        out->original_uid = (uid_t)id;
     } else if (!strncmp(line, "ORIGINAL_GID=", 13)) {
-      char *end;
-      unsigned long v;
+      unsigned int id;
 
-      if (line[13] >= '0' && line[13] <= '9') {
-        v = strtoul(line + 13, &end, 10);
-        if (end != line + 13 && *end == '\0')
-          out->original_gid = (gid_t)v;
-      }
+      if (parse_meta_id(line + 13, &id))
+        out->original_gid = (gid_t)id;
     } else if (!strncmp(line, "TIMESTAMP=", 10)) {
       char *end;
       long long v;
 
       if (line[10] == '-' || (line[10] >= '0' && line[10] <= '9')) {
+        errno = 0;
         v = strtoll(line + 10, &end, 10);
-        if (end != line + 10 && *end == '\0')
+        if (!errno && end != line + 10 && *end == '\0' &&
+            (long long)(time_t)v == v)
           out->timestamp = (time_t)v;
       }
     } else if (!strncmp(line, "RULE_NAME=", 10))
@@ -1692,8 +1727,10 @@ static int write_quarantine_meta(int qdirfd, const char *name,
 
   if (fprintf(f, "ENCODING=pct1\n") < 0 ||
       fprintf(f, "ORIGINAL_MODE=%o\n", orig_st ? (orig_st->st_mode & 07777) : 0600) < 0 ||
-      fprintf(f, "ORIGINAL_UID=%d\n", orig_st ? (int)orig_st->st_uid : 0) < 0 ||
-      fprintf(f, "ORIGINAL_GID=%d\n", orig_st ? (int)orig_st->st_gid : 0) < 0 ||
+      fprintf(f, "ORIGINAL_UID=%u\n",
+              orig_st ? (unsigned int)orig_st->st_uid : 0u) < 0 ||
+      fprintf(f, "ORIGINAL_GID=%u\n",
+              orig_st ? (unsigned int)orig_st->st_gid : 0u) < 0 ||
       fprintf(f, "TIMESTAMP=%lld\n", (long long)time(NULL)) < 0 ||
       fprintf(f, "RULE_NAME=%s\n", esc_rule) < 0 ||
       fprintf(f, "SHA256=%s\n", sha256_hex ? sha256_hex : "") < 0 ||

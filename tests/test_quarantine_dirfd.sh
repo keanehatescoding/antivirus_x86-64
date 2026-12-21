@@ -63,8 +63,6 @@ expect "$QREAD" 'strtoul(line + 14, &end, 8)' \
     "read_quarantine_meta() validates ORIGINAL_MODE with endptr"
 expect "$QREAD" 'v <= 07777' \
     "read_quarantine_meta() rejects out-of-range ORIGINAL_MODE"
-expect "$QREAD" 'strtoul(line + 13, &end, 10)' \
-    "read_quarantine_meta() validates ORIGINAL_UID/GID with endptr"
 
 if grep -qE '(linkat|openat|fchmodat|unlinkat)\([^;]*AT_FDCWD' <<< "$QFILE$QCOPY$QMETA"; then
     fail "quarantine creation still resolves a path via AT_FDCWD"
