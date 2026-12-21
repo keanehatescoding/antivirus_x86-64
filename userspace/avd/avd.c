@@ -1589,6 +1589,45 @@ static int read_quarantine_meta(const char *meta_path,
   return 0;
 }
 
+/*
+ * Give a quarantined file, open as `qfd`, back its recorded owner and mode,
+ * before restore makes it reachable again. Owner first, then mode: chown()
+ * clears set-uid on a regular file, and set-gid whenever group-exec is set,
+ * whatever the caller holds (chown_common() always asks for ATTR_KILL_SUID),
+ * so applying the mode first silently lost those bits on every restore.
+ *
+ * A failed fchown() only logs (the file is then restored under avd's own
+ * uid/gid), but the mode is applied without set-uid/set-gid: the file is
+ * root's, and restoring the bits would mint a set-uid-root copy of a file
+ * that was quarantined as malicious. Returns -1 only if fchmod() fails.
+ */
+static int restore_owner_and_mode(int qfd, const struct quarantine_meta *meta,
+                                  const char *dest) {
+  mode_t mode = meta->original_mode & 07777;
+  struct stat st;
+
+  if (fchown(qfd, meta->original_uid, meta->original_gid) != 0) {
+    fprintf(stderr,
+            "avd: quarantine restore: fchown of \"%s\" failed: %s (file "
+            "will be restored under avd's own uid/gid instead, without "
+            "set-uid/set-gid)\n",
+            dest, strerror(errno));
+    mode &= ~(mode_t)(S_ISUID | S_ISGID);
+  }
+  if (fchmod(qfd, mode) != 0)
+    return -1;
+  /* fchmod() reports success but clears set-gid by itself when avd is not
+   * in the file's group and lacks CAP_FSETID, which the shipped unit does
+   * not grant. Say so rather than restore it silently changed. */
+  if (fstat(qfd, &st) == 0 && (st.st_mode & 07777) != mode)
+    fprintf(stderr,
+            "avd: quarantine restore: \"%s\" restored with mode %04o, not "
+            "%04o (set-gid for a group avd is not in needs CAP_FSETID)\n",
+            meta->original_path, (unsigned)(st.st_mode & 07777),
+            (unsigned)mode);
+  return 0;
+}
+
 /* Reads the sidecar belonging to the quarantine entry at `entry_path`
  * ("<dir>/<id>.quarantined"): the new ".meta2" if present, otherwise the
  * legacy ".meta". A ".meta2" that exists but is unreadable or corrupt
@@ -5259,27 +5298,20 @@ static void cmd_quarantine_restore(int fd, const char *id) {
       return;
     }
 
-    if (fchmod(qfd, meta.original_mode) != 0) {
+    /* fchown()/fchmod() on the already-open fd, NOT chown()/chmod() of
+     * meta.original_path after rename() - a path-based call done AFTER
+     * the file is reachable at meta.original_path has a TOCTOU: anything
+     * with write access to that path's parent directory could swap in a
+     * symlink between the rename() succeeding and the call, and chown()
+     * follows symlinks - letting that attacker redirect a root-run chown()
+     * to an arbitrary target of their choosing. On this fd they always act
+     * on the exact inode opened above, before the file is reachable at
+     * meta.original_path at all, so there is nothing left to swap. */
+    if (restore_owner_and_mode(qfd, &meta, dest) != 0) {
       close(qfd);
       send_err(fd, "chmod failed");
       return;
     }
-
-    /* fchown() on the already-open fd, NOT chown(meta.original_path,
-     * ...) after rename() - a path-based chown() done AFTER the file
-     * is reachable at meta.original_path has a TOCTOU: anything with
-     * write access to that path's parent directory could swap in a
-     * symlink between the rename() succeeding and the chown() call,
-     * and chown() follows symlinks - letting that attacker redirect a
-     * root-run chown() to an arbitrary target of their choosing.
-     * fchown() on this fd is immune: it always acts on the exact
-     * inode opened above, and happens before the file is reachable at
-     * meta.original_path at all, so there is nothing left to swap. */
-    if (fchown(qfd, meta.original_uid, meta.original_gid) != 0)
-      fprintf(stderr,
-              "avd: quarantine restore: fchown of \"%s\" failed: %s (file "
-              "will be restored under avd's own uid/gid instead)\n",
-              dest, strerror(errno));
 
     /* RENAME_NOREPLACE: close the lstat()-then-rename() TOCTOU window
      * above. The lstat() check is only advisory - something can occupy
