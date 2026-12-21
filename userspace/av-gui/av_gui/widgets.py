@@ -49,7 +49,7 @@ def make_row(values):
     maps those to visible escapes first, leaving normal values unchanged."""
     row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     for v in values:
-        lbl = Gtk.Label(label=for_display(v), xalign=0)
+        lbl = Gtk.Label(label=for_display(v, neutralize_controls=True), xalign=0)
         lbl.set_hexpand(True)
         lbl.set_ellipsize(Pango.EllipsizeMode.END)
         row.append(lbl)
