@@ -277,14 +277,56 @@ int main(int argc, char **argv) {
      * MB is several times over the worker's whole data limit. */
     if (getenv("HARNESS_BIG"))
       privsep_data_headroom_mb = 64;
+    /* HARNESS_KILL_SPAWNER=1: lose the spawner before any scan. avd must
+     * exit (privsep_on_dead) rather than scan the cases itself as root.
+     * This process cannot send that kill itself: the spawner runs as the
+     * workers' uid (#304) and privsep_start() drops this process's CAP_KILL
+     * (privsep_parent.h, #306), so kill() would fail with EPERM and the
+     * spawner would live on. A helper forked first keeps root's full set
+     * and sends the kill once it is told the spawner's pid. */
+    int killer[2] = {-1, -1};
+    pid_t killer_pid = -1;
+
+    if (getenv("HARNESS_KILL_SPAWNER")) {
+      if (pipe(killer) != 0) {
+        perror("pipe");
+        return 2;
+      }
+      killer_pid = fork();
+      if (killer_pid < 0) {
+        perror("fork");
+        return 2;
+      }
+      if (killer_pid == 0) {
+        pid_t sp;
+
+        close(killer[1]);
+        if (read(killer[0], &sp, sizeof(sp)) != (ssize_t)sizeof(sp) || sp <= 0)
+          _exit(3);
+        _exit(kill(sp, SIGKILL) == 0 ? 0 : 4);
+      }
+      close(killer[0]);
+    }
     if (privsep_start(65534, 65534) != 0) {
       fprintf(stderr, "privsep_start failed\n");
       return 2;
     }
-    /* HARNESS_KILL_SPAWNER=1: lose the spawner before any scan. avd must
-     * exit (privsep_on_dead) rather than scan the cases itself as root. */
-    if (getenv("HARNESS_KILL_SPAWNER")) {
-      kill(privsep_cl.spawner_pid, SIGKILL);
+    if (killer_pid > 0) {
+      pid_t sp = privsep_cl.spawner_pid;
+      int st = 0;
+
+      if (write(killer[1], &sp, sizeof(sp)) != (ssize_t)sizeof(sp)) {
+        perror("write");
+        return 2;
+      }
+      close(killer[1]);
+      if (waitpid(killer_pid, &st, 0) != killer_pid || !WIFEXITED(st) ||
+          WEXITSTATUS(st) != 0) {
+        /* Not avd's failure: the test could not take the spawner away. */
+        fprintf(stderr, "HARNESS: could not kill the spawner (status 0x%x)\n",
+                st);
+        return 2;
+      }
       sleep(2);
     }
     if (getenv("HARNESS_STRESS")) {
@@ -413,7 +455,8 @@ int main(int argc, char **argv) {
     snprintf(sp, sizeof(sp), "/proc/%d/status", (int)privsep_cl.spawner_pid);
     sf = fopen(sp, "r");
     while (sf && fgets(line, sizeof(line), sf))
-      if (!strncmp(line, "Uid:", 4) || !strncmp(line, "CapEff:", 7) ||
+      if (!strncmp(line, "Uid:", 4) || !strncmp(line, "Gid:", 4) ||
+          !strncmp(line, "CapEff:", 7) ||
           !strncmp(line, "CapPrm:", 7) || !strncmp(line, "CapBnd:", 7) ||
           !strncmp(line, "CapAmb:", 7) || !strncmp(line, "NoNewPrivs:", 11) ||
           !strncmp(line, "Seccomp:", 8))
@@ -639,7 +682,9 @@ else
         "$BUILD_DIR/work-spawnerloss" "$BUILD_DIR/clean-sample.txt" \
         > "$BUILD_DIR/out-loss.txt" 2> "$BUILD_DIR/err-loss.txt"
     rc=$?
-    if [ "$rc" -eq 1 ] && grep -q 'the spawner is gone' "$BUILD_DIR/err-loss.txt"; then
+    if grep -q '^HARNESS: could not kill the spawner' "$BUILD_DIR/err-loss.txt"; then
+        fail "the test could not kill the spawner ($(grep '^HARNESS:' "$BUILD_DIR/err-loss.txt"))"
+    elif [ "$rc" -eq 1 ] && grep -q 'the spawner is gone' "$BUILD_DIR/err-loss.txt"; then
         pass "avd exits 1 when the spawner is lost"
     else
         fail "avd did not exit 1 on spawner loss (exit $rc)"
