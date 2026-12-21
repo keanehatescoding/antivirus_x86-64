@@ -14,6 +14,9 @@
 #   - the sidecar file is exactly 7 lines, none of them forged
 #   - the escaped form contains no raw tab/newline/CR
 #   - a legacy (unescaped) sidecar still reads back unchanged
+#   - numeric fields (#316): UID/GID above INT_MAX round-trip, including
+#     the signed form older avd wrote; malformed or out-of-range values
+#     keep the fallback instead of being narrowed or read as 0
 # No root, no module, no VM.
 #   tests/test_quarantine_meta_escape.sh
 #
@@ -28,7 +31,8 @@ trap cleanup EXIT
 
 : > "$BUILD_DIR/func.inc"
 grep -E '^#define QUARANTINE_META(_LEGACY)?_SUFFIX ' "$AVD" >> "$BUILD_DIR/func.inc"
-for sym in 'struct quarantine_meta {' 'static int read_quarantine_meta(' \
+for sym in 'struct quarantine_meta {' 'static bool parse_meta_id(' \
+           'static int read_quarantine_meta(' \
            'static int read_quarantine_meta_for(' \
            'static int write_quarantine_meta('; do
     case "$sym" in
@@ -40,7 +44,7 @@ for sym in 'struct quarantine_meta {' 'static int read_quarantine_meta(' \
         "$AVD" >> "$BUILD_DIR/func.inc"
     echo >> "$BUILD_DIR/func.inc"
 done
-for need in 'struct quarantine_meta {' 'read_quarantine_meta(' 'read_quarantine_meta_for(' 'write_quarantine_meta(' 'QUARANTINE_META_SUFFIX' wire_escape; do
+for need in 'struct quarantine_meta {' 'parse_meta_id(' 'read_quarantine_meta(' 'read_quarantine_meta_for(' 'write_quarantine_meta(' 'QUARANTINE_META_SUFFIX' wire_escape; do
     if ! grep -qF "$need" "$BUILD_DIR/func.inc"; then
         echo "FAIL: could not extract '$need' from $AVD"
         exit 1
@@ -71,6 +75,21 @@ static void check(int ok, const char *what) {
   printf("  %s: %s\n", ok ? "PASS" : "FAIL", what);
   if (!ok)
     fails++;
+}
+
+/* Write a sidecar holding one numeric line plus a path, and read it. */
+static int read_with(const char *dir, const char *numeric,
+                     struct quarantine_meta *m) {
+  char path[PATH_MAX];
+  FILE *f;
+
+  snprintf(path, sizeof(path), "%s/num.meta2", dir);
+  f = fopen(path, "w");
+  if (!f)
+    return -1;
+  fprintf(f, "ENCODING=pct1\n%s\nORIGINAL_PATH=/tmp/n\n", numeric);
+  fclose(f);
+  return read_quarantine_meta(path, m);
 }
 
 int main(int argc, char **argv) {
@@ -286,6 +305,85 @@ int main(int argc, char **argv) {
   fclose(f);
   check(read_quarantine_meta(path, &m) != 0,
         "over-long sidecar line is refused, not split into fragments");
+
+  /* #316: numeric fields. IDs above INT_MAX must survive a round trip:
+   * the LIST owner check and restore's fchown() both use them. */
+  {
+    struct stat big = {.st_mode = 0100644, .st_uid = 3000000000u,
+                       .st_gid = 4000000000u};
+    char want[64];
+
+    check(write_quarantine_meta(qfd, "e7.quarantined", &big, "/tmp/b", "r",
+                                "ab") == 0,
+          "sidecar for uid/gid above INT_MAX is written");
+    snprintf(path, sizeof(path), "%s/e7.quarantined.meta2", dir);
+    nlines = 0;
+    f = fopen(path, "r");
+    while (f && fgets(line, sizeof(line), f))
+      if (!strcmp(line, "ORIGINAL_UID=3000000000\n") ||
+          !strcmp(line, "ORIGINAL_GID=4000000000\n"))
+        nlines++;
+    if (f)
+      fclose(f);
+    check(nlines == 2, "writer stores uid/gid as unsigned decimal");
+    check(read_quarantine_meta(path, &m) == 0 &&
+              m.original_uid == 3000000000u && m.original_gid == 4000000000u,
+          "uid/gid above INT_MAX round-trip");
+
+    /* What avd wrote before (int cast, %d) must still read back. */
+    check(read_with(dir, "ORIGINAL_UID=-1294967296", &m) == 0 &&
+              m.original_uid == 3000000000u,
+          "signed legacy uid -1294967296 reads back as 3000000000");
+    check(read_with(dir, "ORIGINAL_GID=-294967296", &m) == 0 &&
+              m.original_gid == 4000000000u,
+          "signed legacy gid -294967296 reads back as 4000000000");
+    check(read_with(dir, "ORIGINAL_UID=1000", &m) == 0 &&
+              m.original_uid == 1000,
+          "ordinary uid reads back");
+
+    /* Rejected: keep the zeroed fallback, never a narrowed or wrapped ID
+     * (4294967297 would otherwise become uid 1) and never the fchown()
+     * "unchanged" sentinel. */
+    static const char *bad_ids[] = {
+        "",           "abc",        "12x",  " 5",   "+5",
+        "-",          "--5",        "-1",   "4294967295",
+        "4294967297", "99999999999999999999",
+        "-2147483649", "-99999999999999999999"};
+    for (size_t i = 0; i < sizeof(bad_ids) / sizeof(bad_ids[0]); i++) {
+      char l[96], what[160];
+
+      snprintf(l, sizeof(l), "ORIGINAL_UID=%s\nORIGINAL_GID=%s", bad_ids[i],
+               bad_ids[i]);
+      snprintf(what, sizeof(what), "malformed uid/gid \"%s\" is ignored",
+               bad_ids[i]);
+      check(read_with(dir, l, &m) == 0 && m.original_uid == 0 &&
+                m.original_gid == 0,
+            what);
+    }
+
+    /* Mode: fallback 0600 unless a whole octal value <= 07777. */
+    static const char *bad_modes[] = {"", "abc", "8", "644x", "17777", "-644",
+                                      "99999999999999999999999"};
+    for (size_t i = 0; i < sizeof(bad_modes) / sizeof(bad_modes[0]); i++) {
+      char l[96], what[160];
+
+      snprintf(l, sizeof(l), "ORIGINAL_MODE=%s", bad_modes[i]);
+      snprintf(what, sizeof(what), "malformed mode \"%s\" keeps 0600",
+               bad_modes[i]);
+      check(read_with(dir, l, &m) == 0 && m.original_mode == 0600, what);
+    }
+    check(read_with(dir, "ORIGINAL_MODE=4755", &m) == 0 &&
+              m.original_mode == 04755,
+          "valid mode 4755 reads back");
+
+    /* Timestamp: overflow is rejected rather than saturated. */
+    check(read_with(dir, "TIMESTAMP=99999999999999999999", &m) == 0 &&
+              m.timestamp == 0,
+          "overflowing timestamp is ignored");
+    snprintf(want, sizeof(want), "TIMESTAMP=%lld", 1766275200LL);
+    check(read_with(dir, want, &m) == 0 && m.timestamp == 1766275200,
+          "valid timestamp reads back");
+  }
 
   close(qfd);
   printf("quarantine meta escape: %s\n", fails ? "FAILED" : "all passed");
