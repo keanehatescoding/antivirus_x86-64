@@ -59,8 +59,7 @@ echo "### test_quarantine_meta_escape.sh (hostile filenames survive the quaranti
 
 echo
 echo "### test_quarantine_restore_mode.sh (restore keeps set-uid, never on a file it could not chown) ###"
-# Builds avd's restore_owner_and_mode() into a harness; no root, no module,
-# no VM. As root it skips the failed-chown case.
+# Builds avd's restore functions into a harness; no root, no module, no VM.
 "$REPO_ROOT/tests/test_quarantine_restore_mode.sh" || FAIL=1
 
 echo

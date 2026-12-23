@@ -565,6 +565,14 @@ static size_t verdict_history_next;
 static uint64_t verdict_history_next_id = 1;
 static pthread_mutex_t verdict_history_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Serialises the two operations that change a quarantined inode's mode:
+ * quarantine_file() (scan workers), and cmd_quarantine_restore() (control
+ * threads) from its rename to its fchmod(). Without it, a scan that opens
+ * the file as restore publishes it could lock it down again only for the
+ * restore's late fchmod() to undo that, or could record the interim mode
+ * 0000 as the file's original one. */
+static pthread_mutex_t quarantine_lock = PTHREAD_MUTEX_INITIALIZER;
+
 /* Durable quarantine sidecar - see write_quarantine_meta()'s comment on
  * quarantine_file() for why this exists and read_quarantine_meta() for
  * the parse side. */
@@ -2239,6 +2247,7 @@ static int unlink_original_pinned(const char *path, const struct stat *want) {
  */
 static void quarantine_file(int fd, const char *path, const char *rule_name,
                             const char *sha256_hex) {
+  /* The caller holds quarantine_lock. */
   /* `name` is the entry created through the pinned quarantine dirfd
    * (link/copy/sidecar/chmod/cleanup all go through it, #231); `dest`
    * is the same entry as a full path, for log messages only. */
@@ -3458,8 +3467,11 @@ static void perform_scan(int fd, const char *path, const char *sha256_hex,
   /* The one place a scan acts on its verdict. Every MALICIOUS result
    * (signature, YARA, fuzzy, TLSH) used to quarantine inline at the point
    * it was decided; they all converge here now. */
-  if (out->verdict == AV_VERDICT_MALICIOUS)
+  if (out->verdict == AV_VERDICT_MALICIOUS) {
+    pthread_mutex_lock(&quarantine_lock);
     quarantine_file(fd, path, out->rule_name, out->sha256_hex);
+    pthread_mutex_unlock(&quarantine_lock);
+  }
 
   /* Single exit path: counters updated here see every completed scan
    * exactly once. Elapsed in whole ms (truncated, not rounded - a
@@ -5308,10 +5320,14 @@ static void cmd_quarantine_restore(int fd, const char *id) {
      * RENAME_NOREPLACE makes the kernel refuse (EEXIST) instead, so a
      * concurrent creation can never be overwritten. On failure the file
      * stays at dest (quarantine), its mode untouched, with the entry and
-     * its sidecar in place for manual recovery. */
+     * its sidecar in place for manual recovery.
+     *
+     * quarantine_lock is held from here until the mode is set. */
+    pthread_mutex_lock(&quarantine_lock);
     if (renameat2(AT_FDCWD, dest, AT_FDCWD, meta.original_path,
                   RENAME_NOREPLACE) != 0) {
       int saved_errno = errno;
+      pthread_mutex_unlock(&quarantine_lock);
       close(qfd);
       if (saved_errno == EEXIST)
         send_err(fd, "original path is occupied - move or remove it first");
@@ -5332,16 +5348,21 @@ static void cmd_quarantine_restore(int fd, const char *id) {
      * after the rename, and those would follow it to a target of the
      * attacker's choosing. The fd always means the inode opened above. */
     if (restore_owner_and_mode(qfd, &meta, dest) != 0) {
+      int saved_errno = errno;
+      pthread_mutex_unlock(&quarantine_lock);
+      /* The sidecar stays: it is the record of the intended owner and
+       * mode for whoever finishes this by hand. */
       fprintf(stderr,
               "avd: quarantine restore: \"%s\" was moved back, but setting "
-              "its mode %04o failed: %s\n",
-              dest, (unsigned)(meta.original_mode & 07777), strerror(errno));
+              "its mode %04o failed: %s (metadata kept next to that path)\n",
+              dest, (unsigned)(meta.original_mode & 07777),
+              strerror(saved_errno));
       close(qfd);
-      unlink_quarantine_meta(dest);
       send_err(fd, "file was moved back to its original path, but setting "
                    "its mode failed - set it manually");
       return;
     }
+    pthread_mutex_unlock(&quarantine_lock);
     close(qfd);
   }
 
