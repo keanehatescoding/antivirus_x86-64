@@ -10,7 +10,11 @@
 # the chown fails the file stays avd's (root's), and keeping the bits would
 # make a set-uid-root copy of a file quarantined as malicious.
 #
-# Builds the real helper from avd.c into a harness and runs it on files this
+# The mode must also wait until the file has left quarantine: another hard
+# link to the inode may survive, and would expose it while still quarantined.
+# And a hostile filename must not forge lines in the mode-mismatch warning.
+#
+# Builds the real functions from avd.c into a harness and runs it on files this
 # user owns. No root, no module, no VM. As root the failed-chown case is
 # skipped (root's chown to uid 0 cannot fail); test_avd_socket.sh covers
 # restore of a foreign set-uid file end to end.
@@ -26,7 +30,8 @@ cleanup() { rm -rf "$BUILD_DIR"; }
 trap cleanup EXIT
 
 : > "$BUILD_DIR/func.inc"
-for sym in 'struct quarantine_meta {' 'static int restore_owner_and_mode('; do
+for sym in 'struct quarantine_meta {' 'static int restore_owner_and_mode(' \
+           'static void cmd_quarantine_restore('; do
     case "$sym" in
         'struct quarantine_meta {') end='^};' ;;
         *) end='^}' ;;
@@ -47,6 +52,7 @@ cat > "$BUILD_DIR/harness.c" <<'EOF'
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,8 +61,58 @@ cat > "$BUILD_DIR/harness.c" <<'EOF'
 #include <time.h>
 #include <unistd.h>
 
+#include "wire_escape.h"
 #define AV_RULE_NAME_MAXLEN 63
+#define QUARANTINE_META_SUFFIX ".meta2"
+
+struct quarantine_meta;
+static const char *quarantine_dir;
+static char reply[256];
+static bool quarantine_id_valid(const char *id) { return id[0] != '\0'; }
+static int read_quarantine_meta_for(const char *, struct quarantine_meta *);
+static void unlink_quarantine_meta(const char *entry) { (void)entry; }
+static void send_err(int fd, const char *msg) {
+  (void)fd;
+  snprintf(reply, sizeof(reply), "ERR %s", msg);
+}
+static int write_all(int fd, const char *buf, size_t len) {
+  (void)fd;
+  snprintf(reply, sizeof(reply), "%.*s", (int)len, buf);
+  return 0;
+}
+
+/* Records the file's mode as the rename is issued; can also fail it. */
+static mode_t mode_at_rename;
+static int rename_errno;
+static int spy_renameat2(int ofd, const char *from, int nfd, const char *to,
+                         unsigned flags) {
+  struct stat st;
+
+  mode_at_rename = stat(from, &st) == 0 ? st.st_mode & 07777 : (mode_t)-1;
+  if (rename_errno) {
+    errno = rename_errno;
+    return -1;
+  }
+  return renameat2(ofd, from, nfd, to, flags);
+}
+/* Optionally drops set-gid, as the kernel does without CAP_FSETID. */
+static bool drop_setgid;
+static int spy_fchmod(int fd, mode_t mode) {
+  return fchmod(fd, drop_setgid ? mode & ~(mode_t)S_ISGID : mode);
+}
+#define renameat2 spy_renameat2
+#define fchmod spy_fchmod
 #include "func.inc"
+#undef renameat2
+#undef fchmod
+
+static struct quarantine_meta cur_meta;
+static int read_quarantine_meta_for(const char *entry,
+                                    struct quarantine_meta *m) {
+  (void)entry;
+  *m = cur_meta;
+  return 0;
+}
 
 static int fails;
 static void check(int ok, const char *what) {
@@ -146,12 +202,71 @@ int main(int argc, char **argv) {
     printf("  SKIP: failed-chown case (root's chown to uid 0 cannot fail)\n");
   }
 
+  /* The whole command: still 0000 when the rename is issued, seen through
+   * a surviving hard link, and still 0000 if the rename fails. */
+  for (int fail = 1; fail >= 0; fail--) {
+    char entry[PATH_MAX], alias[PATH_MAX];
+    struct stat st;
+
+    snprintf(entry, sizeof(entry), "%s/e.quarantined", dir);
+    snprintf(alias, sizeof(alias), "%s/alias%d", dir, fail);
+    close(fresh(dir, "e.quarantined"));
+    if (chmod(entry, 0400) != 0 || link(entry, alias) != 0)
+      return 2;
+    /* Root opens a 0000 file; anyone else needs the owner-read bit. */
+    if (me == 0 && chmod(entry, 0) != 0)
+      return 2;
+    memset(&cur_meta, 0, sizeof(cur_meta));
+    snprintf(cur_meta.original_path, sizeof(cur_meta.original_path),
+             "%s/orig", dir);
+    cur_meta.original_mode = 04755;
+    cur_meta.original_uid = me;
+    cur_meta.original_gid = mygid;
+    quarantine_dir = dir;
+    rename_errno = fail ? EXDEV : 0;
+    cmd_quarantine_restore(-1, "e");
+    got = stat(alias, &st) == 0 ? st.st_mode & 07777 : (mode_t)-1;
+    snprintf(what, sizeof(what),
+             "%s rename: alias still locked before it (%04o), %04o after",
+             fail ? "failed" : "good", (unsigned)mode_at_rename,
+             (unsigned)got);
+    check(mode_at_rename == (me == 0 ? 0 : 0400) &&
+              got == (fail ? mode_at_rename : 04755) &&
+              strncmp(reply, fail ? "ERR" : "OK", 2) == 0,
+          what);
+    if (fail && unlink(entry) != 0)
+      return 2;
+  }
+
+  /* The mismatch warning is one line whatever the filename holds. */
+  {
+    char log[PATH_MAX], buf[4096];
+    int saved = dup(STDERR_FILENO), lfd;
+    ssize_t n;
+
+    snprintf(log, sizeof(log), "%s/log", dir);
+    lfd = open(log, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (saved < 0 || lfd < 0 || dup2(lfd, STDERR_FILENO) < 0)
+      return 2;
+    drop_setgid = true;
+    got = restored(dir, "x\navd: FORGED", 02755, me, mygid, &rc);
+    drop_setgid = false;
+    fflush(stderr);
+    dup2(saved, STDERR_FILENO);
+    n = pread(lfd, buf, sizeof(buf) - 1, 0);
+    buf[n > 0 ? n : 0] = '\0';
+    check(rc == 0 && got == 0755 && strstr(buf, "x%0Aavd: FORGED") &&
+              strchr(buf, '\n') == buf + strlen(buf) - 1,
+          "mode-mismatch warning escapes a newline in the filename");
+  }
+
   printf("quarantine restore mode: %s\n", fails ? "FAILED" : "all passed");
   return fails ? 1 : 0;
 }
 EOF
 
 if ! gcc -std=gnu11 -Wall -Wextra -Werror -O1 -I"$BUILD_DIR" \
+        -I"$REPO_ROOT/userspace/avd" \
         -o "$BUILD_DIR/harness" "$BUILD_DIR/harness.c" 2> "$BUILD_DIR/cc.log"; then
     echo "FAIL: harness did not compile"
     cat "$BUILD_DIR/cc.log"
