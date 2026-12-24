@@ -570,8 +570,52 @@ static pthread_mutex_t verdict_history_lock = PTHREAD_MUTEX_INITIALIZER;
  * threads) from its rename to its fchmod(). Without it, a scan that opens
  * the file as restore publishes it could lock it down again only for the
  * restore's late fchmod() to undo that, or could record the interim mode
- * 0000 as the file's original one. */
-static pthread_mutex_t quarantine_lock = PTHREAD_MUTEX_INITIALIZER;
+ * 0000 as the file's original one.
+ *
+ * Per inode, not one lock for all: quarantining can mean a slow copy and
+ * sync, and a worker with a verdict on some other file must not miss its
+ * reply deadline waiting for that. Each holder is on its caller's stack,
+ * linked in while it owns the inode; quarantine_holds_lock only guards the
+ * list and is never held across file I/O. */
+struct quarantine_hold {
+  struct quarantine_hold *next;
+  dev_t dev;
+  ino_t ino;
+};
+static struct quarantine_hold *quarantine_holds;
+static pthread_mutex_t quarantine_holds_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t quarantine_holds_cv = PTHREAD_COND_INITIALIZER;
+
+static void quarantine_inode_lock(struct quarantine_hold *h,
+                                  const struct stat *st) {
+  struct quarantine_hold *o;
+
+  h->dev = st->st_dev;
+  h->ino = st->st_ino;
+  pthread_mutex_lock(&quarantine_holds_lock);
+  for (;;) {
+    for (o = quarantine_holds; o; o = o->next)
+      if (o->dev == h->dev && o->ino == h->ino)
+        break;
+    if (!o)
+      break;
+    pthread_cond_wait(&quarantine_holds_cv, &quarantine_holds_lock);
+  }
+  h->next = quarantine_holds;
+  quarantine_holds = h;
+  pthread_mutex_unlock(&quarantine_holds_lock);
+}
+
+static void quarantine_inode_unlock(struct quarantine_hold *h) {
+  struct quarantine_hold **pp;
+
+  pthread_mutex_lock(&quarantine_holds_lock);
+  for (pp = &quarantine_holds; *pp != h; pp = &(*pp)->next)
+    ;
+  *pp = h->next;
+  pthread_cond_broadcast(&quarantine_holds_cv);
+  pthread_mutex_unlock(&quarantine_holds_lock);
+}
 
 /* Durable quarantine sidecar - see write_quarantine_meta()'s comment on
  * quarantine_file() for why this exists and read_quarantine_meta() for
@@ -2247,7 +2291,7 @@ static int unlink_original_pinned(const char *path, const struct stat *want) {
  */
 static void quarantine_file(int fd, const char *path, const char *rule_name,
                             const char *sha256_hex) {
-  /* The caller holds quarantine_lock. */
+  /* The caller holds quarantine_inode_lock() on fd's inode. */
   /* `name` is the entry created through the pinned quarantine dirfd
    * (link/copy/sidecar/chmod/cleanup all go through it, #231); `dest`
    * is the same entry as a full path, for log messages only. */
@@ -3468,9 +3512,16 @@ static void perform_scan(int fd, const char *path, const char *sha256_hex,
    * (signature, YARA, fuzzy, TLSH) used to quarantine inline at the point
    * it was decided; they all converge here now. */
   if (out->verdict == AV_VERDICT_MALICIOUS) {
-    pthread_mutex_lock(&quarantine_lock);
+    struct quarantine_hold hold;
+    struct stat qst;
+
+    /* fstat() on an open fd does not fail in practice; if it ever did,
+     * all such files would share one key, which only costs waiting. */
+    if (fstat(fd, &qst) != 0)
+      memset(&qst, 0, sizeof(qst));
+    quarantine_inode_lock(&hold, &qst);
     quarantine_file(fd, path, out->rule_name, out->sha256_hex);
-    pthread_mutex_unlock(&quarantine_lock);
+    quarantine_inode_unlock(&hold);
   }
 
   /* Single exit path: counters updated here see every completed scan
@@ -5250,7 +5301,8 @@ static void cmd_quarantine_restore(int fd, const char *id) {
    * multi-component path buffers. */
   char dest[PATH_MAX * 2], meta_path[PATH_MAX * 2 + 8];
   struct quarantine_meta meta;
-  struct stat st;
+  struct stat st, qst;
+  struct quarantine_hold hold;
 
   if (!quarantine_id_valid(id)) {
     send_err(fd, "invalid id");
@@ -5297,7 +5349,7 @@ static void cmd_quarantine_restore(int fd, const char *id) {
       return;
     }
 
-    if (fstat(qfd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(qfd, &qst) != 0 || !S_ISREG(qst.st_mode)) {
       close(qfd);
       send_err(fd, "quarantined file is not a regular file - refusing to restore");
       return;
@@ -5322,12 +5374,12 @@ static void cmd_quarantine_restore(int fd, const char *id) {
      * stays at dest (quarantine), its mode untouched, with the entry and
      * its sidecar in place for manual recovery.
      *
-     * quarantine_lock is held from here until the mode is set. */
-    pthread_mutex_lock(&quarantine_lock);
+     * The inode is held from here until the mode is set. */
+    quarantine_inode_lock(&hold, &qst);
     if (renameat2(AT_FDCWD, dest, AT_FDCWD, meta.original_path,
                   RENAME_NOREPLACE) != 0) {
       int saved_errno = errno;
-      pthread_mutex_unlock(&quarantine_lock);
+      quarantine_inode_unlock(&hold);
       close(qfd);
       if (saved_errno == EEXIST)
         send_err(fd, "original path is occupied - move or remove it first");
@@ -5349,7 +5401,7 @@ static void cmd_quarantine_restore(int fd, const char *id) {
      * attacker's choosing. The fd always means the inode opened above. */
     if (restore_owner_and_mode(qfd, &meta, dest) != 0) {
       int saved_errno = errno;
-      pthread_mutex_unlock(&quarantine_lock);
+      quarantine_inode_unlock(&hold);
       /* The sidecar stays: it is the record of the intended owner and
        * mode for whoever finishes this by hand. */
       fprintf(stderr,
@@ -5362,7 +5414,7 @@ static void cmd_quarantine_restore(int fd, const char *id) {
                    "its mode failed - set it manually");
       return;
     }
-    pthread_mutex_unlock(&quarantine_lock);
+    quarantine_inode_unlock(&hold);
     close(qfd);
   }
 
