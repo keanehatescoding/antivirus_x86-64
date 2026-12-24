@@ -138,7 +138,7 @@ losing its metadata.
 | `VERDICTS RECENT <n>` | any, filtered | up to `n` most-recent rows *the caller owns* (newest first): `id\ttimestamp\tpid\tpath\tsha256\tverdict(CLEAN/MALICIOUS)\trule_name\tscore\ton_demand(0/1)` |
 | `QUARANTINE LIST` | any, filtered | one row per quarantined file *the caller owns*: `id\toriginal_path\ttimestamp\trule_name\tsha256` |
 | `SCAN <absolute-path>` | **root** | 1 row: `verdict(CLEAN/MALICIOUS)\trule_name\tscore\tsha256` |
-| `QUARANTINE RESTORE <id>` | **root** | `OK` only, no rows; `ERR another restore or delete of this entry is in progress` while one is |
+| `QUARANTINE RESTORE <id>` | **root** | `OK` only, no rows; `ERR another restore or delete of this entry is in progress` while one is; `ERR a scan is still quarantining a file - nothing was changed, try again` after waiting 10 s for one |
 | `QUARANTINE DELETE <id>` | **root** | `OK` only, no rows; `ERR no such quarantine entry` if the id names nothing (neither the entry nor a leftover sidecar); refused like `RESTORE` while another is in progress |
 
 `<id>` is a quarantined file's basename with the `.quarantined` suffix
