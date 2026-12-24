@@ -1678,6 +1678,13 @@ static int read_quarantine_meta(const char *meta_path,
   return 0;
 }
 
+/* What restore_owner_and_mode() did: the mode it meant to set, and the errno
+ * of each call that failed (0 if it did not). */
+struct restore_outcome {
+  mode_t mode;
+  int chown_errno, chmod_errno;
+};
+
 /*
  * Give a file restore has just moved out of quarantine, open as `qfd`, back
  * its recorded owner and mode. Owner first, then mode: chown()
@@ -1685,41 +1692,64 @@ static int read_quarantine_meta(const char *meta_path,
  * whatever the caller holds (chown_common() always asks for ATTR_KILL_SUID),
  * so applying the mode first silently lost those bits on every restore.
  *
- * A failed fchown() only logs (the file is then restored under avd's own
+ * A failed fchown() is not fatal (the file is then restored under avd's own
  * uid/gid), but the mode is applied without set-uid/set-gid: the file is
  * root's, and restoring the bits would mint a set-uid-root copy of a file
  * that was quarantined as malicious. Returns -1 only if fchmod() fails.
  */
 static int restore_owner_and_mode(int qfd, const struct quarantine_meta *meta,
-                                  const char *dest) {
-  mode_t mode = meta->original_mode & 07777;
+                                  struct restore_outcome *out) {
+  out->mode = meta->original_mode & 07777;
+  out->chown_errno = out->chmod_errno = 0;
+  if (fchown(qfd, meta->original_uid, meta->original_gid) != 0) {
+    out->chown_errno = errno;
+    out->mode &= ~(mode_t)(S_ISUID | S_ISGID);
+  }
+  if (fchmod(qfd, out->mode) != 0) {
+    out->chmod_errno = errno;
+    return -1;
+  }
+  return 0;
+}
+
+/* Logs what restore_owner_and_mode() could not do. Called with the inode no
+ * longer held, so that logging keeps no scan waiting. `esc_dest` is the
+ * quarantine entry, escaped. */
+static void log_restore_outcome(int qfd, const struct quarantine_meta *meta,
+                                const char *esc_dest,
+                                const struct restore_outcome *out) {
+  /* Escaped for the log only: the name may hold CR/LF. */
+  char esc_orig[PATH_MAX * WIRE_ESCAPE_MAX_EXPANSION];
   struct stat st;
 
-  if (fchown(qfd, meta->original_uid, meta->original_gid) != 0) {
+  if (wire_escape(meta->original_path, esc_orig, sizeof(esc_orig)) != 0)
+    snprintf(esc_orig, sizeof(esc_orig), "?");
+  if (out->chown_errno)
     fprintf(stderr,
             "avd: quarantine restore: fchown of \"%s\" failed: %s (file "
             "is restored under avd's own uid/gid instead, without "
             "set-uid/set-gid)\n",
-            dest, strerror(errno));
-    mode &= ~(mode_t)(S_ISUID | S_ISGID);
+            esc_dest, strerror(out->chown_errno));
+  if (out->chmod_errno) {
+    /* The mode to set by hand is this one, not the sidecar's, which may have
+     * set-uid/set-gid bits that were withheld. */
+    fprintf(stderr,
+            "avd: quarantine restore: \"%s\" was moved back to \"%s\", but "
+            "setting its mode failed: %s (set it to %04o by hand; metadata "
+            "kept in quarantine)\n",
+            esc_dest, esc_orig, strerror(out->chmod_errno),
+            (unsigned)out->mode);
+    return;
   }
-  if (fchmod(qfd, mode) != 0)
-    return -1;
   /* fchmod() reports success but clears set-gid by itself when avd is not
    * in the file's group and lacks CAP_FSETID, which the shipped unit does
    * not grant. Say so rather than restore it silently changed. */
-  if (fstat(qfd, &st) == 0 && (st.st_mode & 07777) != mode) {
-    /* Escaped for the log only: the name may hold CR/LF. */
-    char esc_orig[PATH_MAX * WIRE_ESCAPE_MAX_EXPANSION];
-
-    if (wire_escape(meta->original_path, esc_orig, sizeof(esc_orig)) != 0)
-      snprintf(esc_orig, sizeof(esc_orig), "?");
+  if ((out->mode & S_ISGID) && fstat(qfd, &st) == 0 &&
+      (st.st_mode & 07777) == (out->mode & ~(mode_t)S_ISGID))
     fprintf(stderr,
             "avd: quarantine restore: \"%s\" restored with mode %04o, not "
             "%04o (set-gid for a group avd is not in needs CAP_FSETID)\n",
-            esc_orig, (unsigned)(st.st_mode & 07777), (unsigned)mode);
-  }
-  return 0;
+            esc_orig, (unsigned)(st.st_mode & 07777), (unsigned)out->mode);
 }
 
 /* Reads the sidecar belonging to the quarantine entry at `entry_path`
@@ -5420,7 +5450,7 @@ static void quarantine_claimed(int fd, const char *id,
  * Reads the whole file, so call it without holding the inode. *st gets the
  * state that was checked; if st_ctim differs later, check again. */
 static bool restore_setid_ok(int qfd, const struct quarantine_meta *meta,
-                             const char *dest, struct stat *st) {
+                             const char *esc_dest, struct stat *st) {
   const char *why = NULL;
   char hex[65];
 
@@ -5444,7 +5474,7 @@ static bool restore_setid_ok(int qfd, const struct quarantine_meta *meta,
     fprintf(stderr,
             "avd: quarantine restore: \"%s\" is restored without "
             "set-uid/set-gid: %s\n",
-            dest, why);
+            esc_dest, why);
   return !why;
 }
 
@@ -5456,13 +5486,16 @@ static const char *quarantine_restore(const char *id) {
    * limit it can prove - same margin used throughout this file's other
    * multi-component path buffers. */
   char dest[PATH_MAX * 2], meta_path[PATH_MAX * 2 + 8];
+  char esc_dest[sizeof(dest) * WIRE_ESCAPE_MAX_EXPANSION];
   struct quarantine_meta meta;
   char parent[PATH_MAX];
   const char *base;
   struct stat st, qst;
   struct quarantine_hold hold;
   struct timespec start, now;
+  struct restore_outcome outcome;
   bool setid;
+  int rc;
 
   clock_gettime(CLOCK_MONOTONIC, &start);
 
@@ -5486,6 +5519,9 @@ static const char *quarantine_restore(const char *id) {
       return "internal path error";
     }
   }
+  /* For the log only: the id may hold a carriage return. */
+  if (wire_escape(dest, esc_dest, sizeof(esc_dest)) != 0)
+    snprintf(esc_dest, sizeof(esc_dest), "?");
 
   if (read_quarantine_meta_for(dest, &meta) != 0) {
     return "no metadata for this id (quarantined before this feature "
@@ -5536,7 +5572,7 @@ static const char *quarantine_restore(const char *id) {
     }
 
     setid = (meta.original_mode & (S_ISUID | S_ISGID)) != 0;
-    if (setid && !restore_setid_ok(qfd, &meta, dest, &qst)) {
+    if (setid && !restore_setid_ok(qfd, &meta, esc_dest, &qst)) {
       meta.original_mode &= ~(mode_t)(S_ISUID | S_ISGID);
       setid = false;
     }
@@ -5570,7 +5606,9 @@ static const char *quarantine_restore(const char *id) {
     }
     /* Last, so that a slow call above counts too. */
     clock_gettime(CLOCK_MONOTONIC, &now);
-    if (now.tv_sec - start.tv_sec >= QUARANTINE_RESTORE_MAX_SECS) {
+    if ((now.tv_sec - start.tv_sec) * 1000000000LL +
+            (now.tv_nsec - start.tv_nsec) >=
+        QUARANTINE_RESTORE_MAX_SECS * 1000000000LL) {
       quarantine_inode_unlock(&hold);
       close(pfd);
       close(qfd);
@@ -5598,22 +5636,15 @@ static const char *quarantine_restore(const char *id) {
      * with write access to its parent directory could swap in a symlink
      * after the rename, and those would follow it to a target of the
      * attacker's choosing. The fd always means the inode opened above. */
-    if (restore_owner_and_mode(qfd, &meta, dest) != 0) {
-      int saved_errno = errno;
-      quarantine_inode_unlock(&hold);
-      /* The sidecar stays: it is the record of the intended owner and
-       * mode for whoever finishes this by hand. */
-      fprintf(stderr,
-              "avd: quarantine restore: \"%s\" was moved back, but setting "
-              "its mode %04o failed: %s (metadata kept next to that path)\n",
-              dest, (unsigned)(meta.original_mode & 07777),
-              strerror(saved_errno));
-      close(qfd);
-      return "file was moved back to its original path, but setting "
-             "its mode failed - set it manually";
-    }
+    rc = restore_owner_and_mode(qfd, &meta, &outcome);
     quarantine_inode_unlock(&hold);
+    log_restore_outcome(qfd, &meta, esc_dest, &outcome);
     close(qfd);
+    if (rc != 0)
+      /* The sidecar stays: it is the record of the intended owner for
+       * whoever finishes this by hand. */
+      return "file was moved back to its original path, but setting "
+             "its mode failed - see avd's log for the mode to set manually";
   }
 
   unlink_quarantine_meta(dest);
@@ -5625,13 +5656,14 @@ static const char *quarantine_restore(const char *id) {
     char esc_orig[PATH_MAX * WIRE_ESCAPE_MAX_EXPANSION];
     if (wire_escape(meta.original_path, esc_orig, sizeof(esc_orig)) != 0)
       snprintf(esc_orig, sizeof(esc_orig), "?");
-    printf("avd: RESTORED \"%s\" -> \"%s\"\n", dest, esc_orig);
+    printf("avd: RESTORED \"%s\" -> \"%s\"\n", esc_dest, esc_orig);
   }
   return NULL;
 }
 
 static const char *quarantine_delete(const char *id) {
   char dest[PATH_MAX * 2], meta_path[PATH_MAX * 2 + 8]; /* see quarantine_restore()'s comment */
+  char esc_dest[sizeof(dest) * WIRE_ESCAPE_MAX_EXPANSION];
 
   if (!quarantine_id_valid(id)) {
     return "invalid id";
@@ -5649,6 +5681,9 @@ static const char *quarantine_delete(const char *id) {
       return "internal path error";
     }
   }
+  /* For the log only: the id may hold a carriage return. */
+  if (wire_escape(dest, esc_dest, sizeof(esc_dest)) != 0)
+    snprintf(esc_dest, sizeof(esc_dest), "?");
 
   if (unlink(dest) != 0) {
     if (errno != ENOENT) {
@@ -5679,7 +5714,7 @@ static const char *quarantine_delete(const char *id) {
     }
   }
   unlink_quarantine_meta(dest); /* best effort */
-  printf("avd: DELETED quarantined file \"%s\"\n", dest);
+  printf("avd: DELETED quarantined file \"%s\"\n", esc_dest);
   return NULL;
 }
 
