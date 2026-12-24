@@ -133,6 +133,8 @@ static bool lock_held(const struct stat *st);
 static void quarantine_file(int, const char *, const char *, const char *);
 static int fstat_errno;
 static bool foreign_inode; /* pretend somebody else owns the file */
+static bool slow_held_fstat; /* time runs out in fstat() with the hold held */
+static bool any_held(void);
 static int spy_fstat(int fd, struct stat *st) {
   int rc;
 
@@ -141,6 +143,8 @@ static int spy_fstat(int fd, struct stat *st) {
     return -1;
   }
   rc = fstat(fd, st);
+  if (slow_held_fstat && any_held())
+    restore_max_secs = 0;
   if (rc == 0 && foreign_inode)
     st->st_uid++;
   return rc;
@@ -190,7 +194,6 @@ static bool locked_at_rename, locked_at_chmod;
 /* A path looked up with an inode held, or a rename not relative to an
  * already open directory. */
 static int held_lookups;
-static bool any_held(void);
 static int spy_open(const char *path, int flags, ...) {
   held_lookups += any_held();
   return open(path, flags);
@@ -529,7 +532,7 @@ int main(int argc, char **argv) {
         [TOUCHED] = {06755, 0, "changed during the check: refused"},
         [FOREIGN] = {06755, 0755, "owned by another user: 0755"},
         [FOREIGN_META] = {06755, 0755, "to be owned by another user: 0755"},
-        [SLOW] = {0640, 0, "out of time: refused"},
+        [SLOW] = {06755, 0, "out of time in the last check: refused"},
         [PLAIN] = {0640, 0640, "changed, no set-uid/set-gid: 0640 kept"},
     };
 
@@ -559,10 +562,10 @@ int main(int argc, char **argv) {
       foreign_inode = i == FOREIGN;
       fake_fchown = i == FOREIGN_META; /* so that it cannot fail */
       cur_meta.original_uid = i == FOREIGN_META ? me + 1 : me;
-      if (i == SLOW)
-        restore_max_secs = 0;
+      slow_held_fstat = i == SLOW;
       cmd_quarantine_restore(-1, "e");
       touch_after_hash = foreign_inode = fake_fchown = false;
+      slow_held_fstat = false;
       cur_meta.original_uid = me;
       restore_max_secs = 600;
       if (i == WRITER)
