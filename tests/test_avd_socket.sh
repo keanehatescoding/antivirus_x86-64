@@ -626,30 +626,35 @@ if FOREIGN_UID="$(id -u nobody 2>/dev/null)" && FOREIGN_GID="$(id -g nobody 2>/d
     else
         pass "no fchown failure logged"
     fi
-    # A set-uid file keeps set-uid. Restore used to chmod before chown,
-    # and chown always clears set-uid on a regular file, so it came back
-    # as 750. (Set-gid is not checked: for a group avd is not in, keeping
-    # it needs CAP_FSETID, which the shipped unit does not grant.)
-    SUID_FILE="$TEST_TMP_DIR/foreign-suid.bin"
-    # shellcheck disable=SC2016
-    printf 'X5O!P%%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > "$SUID_FILE"
-    chown "$FOREIGN_UID:$FOREIGN_GID" "$SUID_FILE"
-    chmod 4750 "$SUID_FILE"
-    "$AVCTL" scan "$SUID_FILE" >/dev/null 2>&1
-    QID="$("$AVCTL" quarantine list 2>/dev/null | tail -n +2 | \
-           awk -v f="$SUID_FILE" '$0 ~ f {print $1}' | head -1)"
-    if [ ! -e "$SUID_FILE" ] && [ -n "$QID" ] && \
-       "$AVCTL" quarantine restore "$QID" >"$AVCTL_LOG" 2>&1; then
-        GOT="$(stat -c '%u:%g %a' "$SUID_FILE" 2>/dev/null)"
-        if [ "$GOT" = "$FOREIGN_UID:$FOREIGN_GID 4750" ]; then
-            pass "set-uid file restored with set-uid and its owner ($GOT)"
+    # Root's set-uid file keeps set-uid. Restore used to chmod before chown,
+    # and chown always clears set-uid on a regular file, so it came back as
+    # 750. Anyone else's comes back without it on purpose: its owner could
+    # change it while it is being restored. (Set-gid is not checked: for a
+    # group avd is not in, keeping it needs CAP_FSETID, which the shipped
+    # unit does not grant.)
+    SUID_FILE="$TEST_TMP_DIR/suid.bin"
+    for SUID_CASE in "0:0 4750" "$FOREIGN_UID:$FOREIGN_GID 750"; do
+        SUID_OWNER="${SUID_CASE% *}"
+        # shellcheck disable=SC2016
+        printf 'X5O!P%%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > "$SUID_FILE"
+        chown "$SUID_OWNER" "$SUID_FILE"
+        chmod 4750 "$SUID_FILE"
+        "$AVCTL" scan "$SUID_FILE" >/dev/null 2>&1
+        QID="$("$AVCTL" quarantine list 2>/dev/null | tail -n +2 | \
+               awk -v f="$SUID_FILE" '$0 ~ f {print $1}' | head -1)"
+        if [ ! -e "$SUID_FILE" ] && [ -n "$QID" ] && \
+           "$AVCTL" quarantine restore "$QID" >"$AVCTL_LOG" 2>&1; then
+            GOT="$(stat -c '%u:%g %a' "$SUID_FILE" 2>/dev/null)"
+            if [ "$GOT" = "$SUID_CASE" ]; then
+                pass "set-uid file of $SUID_OWNER restored as expected ($GOT)"
+            else
+                fail "set-uid file restored as '$GOT', expected '$SUID_CASE'"
+            fi
         else
-            fail "set-uid file restored as '$GOT', expected '$FOREIGN_UID:$FOREIGN_GID 4750'"
+            fail "set-uid file: quarantine or restore failed: $(cat "$AVCTL_LOG" 2>/dev/null) (id=$QID)"
         fi
-    else
-        fail "set-uid file: quarantine or restore failed: $(cat "$AVCTL_LOG" 2>/dev/null) (id=$QID)"
-    fi
-    rm -f "$SUID_FILE"
+        rm -f "$SUID_FILE"
+    done
     # Delete path for the same file: quarantine again, then delete.
     "$AVCTL" scan "$FOREIGN_FILE" >/dev/null 2>&1
     QID="$("$AVCTL" quarantine list 2>/dev/null | tail -n +2 | \

@@ -138,7 +138,7 @@ losing its metadata.
 | `VERDICTS RECENT <n>` | any, filtered | up to `n` most-recent rows *the caller owns* (newest first): `id\ttimestamp\tpid\tpath\tsha256\tverdict(CLEAN/MALICIOUS)\trule_name\tscore\ton_demand(0/1)` |
 | `QUARANTINE LIST` | any, filtered | one row per quarantined file *the caller owns*: `id\toriginal_path\ttimestamp\trule_name\tsha256` |
 | `SCAN <absolute-path>` | **root** | 1 row: `verdict(CLEAN/MALICIOUS)\trule_name\tscore\tsha256` |
-| `QUARANTINE RESTORE <id>` | **root** | `OK` only, no rows; `ERR another restore or delete of this entry is in progress` while one is; `ERR a scan is still quarantining a file - nothing was changed, try again` after waiting 10 s for one |
+| `QUARANTINE RESTORE <id>` | **root** | `OK` only, no rows; `ERR another restore or delete of this entry is in progress` while one is; `ERR a scan is still quarantining a file - nothing was changed, try again` after waiting 10 s for one; `ERR the restore took too long - nothing was changed, try again` if 25 s pass before the file is moved |
 | `QUARANTINE DELETE <id>` | **root** | `OK` only, no rows; `ERR no such quarantine entry` if the id names nothing (neither the entry nor a leftover sidecar); refused like `RESTORE` while another is in progress |
 
 `<id>` is a quarantined file's basename with the `.quarantined` suffix
@@ -148,12 +148,13 @@ not a path, must not contain `/`.
 `OK` to `QUARANTINE RESTORE` means the file is back at its original path.
 Check the owner and mode in these cases:
 
-- **Set-uid/set-gid.** These bits come back only if the file is unchanged
-  since the scan (same SHA-256) and no process still has it open for writing.
-  Otherwise, or if the scan recorded no SHA-256 (as for files over 256 MiB),
-  the file is restored without them and avd logs why. If it changes during
-  that check, the reply is `ERR the quarantined file changed while it was
-  being checked - it is still quarantined, try again`.
+- **Set-uid/set-gid.** These bits come back only on a file owned by root
+  (avd's own user) that is unchanged since the scan (same SHA-256) and that no
+  process still has open for writing. Otherwise, or if the scan recorded no
+  SHA-256 (as for files over 256 MiB), the file is restored without them and
+  avd logs why. If it changes during that check, the reply is `ERR the
+  quarantined file changed while it was being checked - it is still
+  quarantined, try again`.
 - **Files with several hard links.** Links to one file share its owner and
   mode. If two of them are quarantined, each has its own entry, but the later
   scan finds the file already locked down and records mode 0000. Restoring
