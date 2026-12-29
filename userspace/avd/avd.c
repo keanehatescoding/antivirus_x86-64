@@ -84,6 +84,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -206,7 +207,7 @@
  * bounded by a timeout; libfuzzy's fuzzy_hash_file() and
  * av_tlsh_hash_fd() have no equivalent of their own and read to EOF
  * with nothing else stopping them. Only avd_scan_threads (default
- * AVD_SCAN_THREADS_DEFAULT) workers exist, so a handful of very large
+ * at most AVD_SCAN_THREADS_DEFAULT) workers exist, so a few very large
  * files - kernel-triggered or a control-socket SCAN - can tie up the
  * whole pool for as long as the read takes; kernel-side scans then
  * queue past avd_scan_queue_max and fail open. Same 256MB value as
@@ -223,7 +224,7 @@
  * so any burst of concurrent execs (or an attacker deliberately
  * racing many at once) silently dropped detection to zero for
  * everything but the first. Fixed by moving the scan itself onto a
- * worker pool (avd_scan_threads workers, default/compile-time-fallback
+ * worker pool (avd_scan_threads workers, by default one per CPU up to
  * AVD_SCAN_THREADS_DEFAULT) fed by a bounded queue (capacity
  * avd_scan_queue_max, default AVD_SCAN_QUEUE_MAX_DEFAULT) -
  * msg_handler() now only copies the request and enqueues it, keeping
@@ -239,8 +240,20 @@
  * [AVD_SCAN_QUEUE_MIN, AVD_SCAN_QUEUE_MAX_MAX] - an unbounded operator
  * value would otherwise size a calloc()/pthread_create() loop (worker
  * count) or a producer/consumer backlog (queue depth) directly off an
- * environment variable. */
+ * environment variable.
+ *
+ * AVD_SCAN_THREADS_DEFAULT is a ceiling, not a fixed count: unless the
+ * operator sets AVD_SCAN_THREADS, default_scan_threads() uses one thread per
+ * CPU avd may run on, up to this many. A scan is CPU-bound, but its limits
+ * (SCAN_TIMEOUT_SECS, AVD_PRIVSEP_SCAN_WAIT_MS) are wall-clock time. With
+ * more scans than CPUs, each gets only a share of a CPU, so on a slow machine
+ * all of them can run out of time together; their work is thrown away, the
+ * results are inconclusive, and the next batch does the same (issue #327).
+ * More threads than CPUs would not finish the queue any sooner. */
 #define AVD_SCAN_THREADS_DEFAULT 8
+/* Never below two by default, even on one CPU, so that a single slow file
+ * does not hold up every other scan. */
+#define AVD_SCAN_THREADS_DEFAULT_MIN 2
 #define AVD_SCAN_THREADS_MIN 1
 #define AVD_SCAN_THREADS_MAX 256
 #define AVD_SCAN_QUEUE_MAX_DEFAULT 256
@@ -6025,6 +6038,27 @@ static int parse_tunable_env(const char *env_name, int default_val,
   return (int)parsed;
 }
 
+/* The scan pool size when AVD_SCAN_THREADS is unset or invalid - see
+ * AVD_SCAN_THREADS_DEFAULT. Uses the affinity mask rather than the number of
+ * online CPUs, so a cpuset or CPUAffinity= in the unit is respected. A CPU
+ * time quota (CPUQuota=) is not visible here; set AVD_SCAN_THREADS then. */
+static int default_scan_threads(void) {
+  cpu_set_t set;
+  long cpus;
+
+  /* Fails with EINVAL if the kernel's mask is larger than cpu_set_t. */
+  if (sched_getaffinity(0, sizeof(set), &set) == 0)
+    cpus = CPU_COUNT(&set);
+  else
+    cpus = sysconf(_SC_NPROCESSORS_ONLN);
+
+  if (cpus < AVD_SCAN_THREADS_DEFAULT_MIN)
+    return AVD_SCAN_THREADS_DEFAULT_MIN;
+  if (cpus > AVD_SCAN_THREADS_DEFAULT)
+    return AVD_SCAN_THREADS_DEFAULT;
+  return (int)cpus;
+}
+
 int main(int argc, char **argv) {
   int exit_status = 0;
   const char *rules_dir = DEFAULT_RULES_DIR;
@@ -6088,7 +6122,7 @@ int main(int argc, char **argv) {
    * break for existing callers (systemd unit, scripts) to trip over
    * than an opt-in env var. */
   avd_scan_threads = parse_tunable_env("AVD_SCAN_THREADS",
-                                       AVD_SCAN_THREADS_DEFAULT,
+                                       default_scan_threads(),
                                        AVD_SCAN_THREADS_MIN,
                                        AVD_SCAN_THREADS_MAX);
   avd_scan_queue_max = parse_tunable_env("AVD_SCAN_QUEUE_MAX",
