@@ -84,6 +84,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -206,7 +207,7 @@
  * bounded by a timeout; libfuzzy's fuzzy_hash_file() and
  * av_tlsh_hash_fd() have no equivalent of their own and read to EOF
  * with nothing else stopping them. Only avd_scan_threads (default
- * AVD_SCAN_THREADS_DEFAULT) workers exist, so a handful of very large
+ * at most AVD_SCAN_THREADS_DEFAULT) workers exist, so a few very large
  * files - kernel-triggered or a control-socket SCAN - can tie up the
  * whole pool for as long as the read takes; kernel-side scans then
  * queue past avd_scan_queue_max and fail open. Same 256MB value as
@@ -223,7 +224,7 @@
  * so any burst of concurrent execs (or an attacker deliberately
  * racing many at once) silently dropped detection to zero for
  * everything but the first. Fixed by moving the scan itself onto a
- * worker pool (avd_scan_threads workers, default/compile-time-fallback
+ * worker pool (avd_scan_threads workers, by default one per CPU up to
  * AVD_SCAN_THREADS_DEFAULT) fed by a bounded queue (capacity
  * avd_scan_queue_max, default AVD_SCAN_QUEUE_MAX_DEFAULT) -
  * msg_handler() now only copies the request and enqueues it, keeping
@@ -239,8 +240,20 @@
  * [AVD_SCAN_QUEUE_MIN, AVD_SCAN_QUEUE_MAX_MAX] - an unbounded operator
  * value would otherwise size a calloc()/pthread_create() loop (worker
  * count) or a producer/consumer backlog (queue depth) directly off an
- * environment variable. */
+ * environment variable.
+ *
+ * AVD_SCAN_THREADS_DEFAULT is a ceiling, not a fixed count: unless the
+ * operator sets AVD_SCAN_THREADS, default_scan_threads() uses one thread per
+ * CPU avd may run on, up to this many. A scan is CPU-bound, but its limits
+ * (SCAN_TIMEOUT_SECS, AVD_PRIVSEP_SCAN_WAIT_MS) are wall-clock time. With
+ * more scans than CPUs, each gets only a share of a CPU, so on a slow machine
+ * all of them can run out of time together; their work is thrown away, the
+ * results are inconclusive, and the next batch does the same (issue #327).
+ * More threads than CPUs would not finish the queue any sooner. */
 #define AVD_SCAN_THREADS_DEFAULT 8
+/* Never below two by default, even on one CPU, so that a single slow file
+ * does not hold up every other scan. */
+#define AVD_SCAN_THREADS_DEFAULT_MIN 2
 #define AVD_SCAN_THREADS_MIN 1
 #define AVD_SCAN_THREADS_MAX 256
 #define AVD_SCAN_QUEUE_MAX_DEFAULT 256
@@ -5477,6 +5490,130 @@ static bool restore_setid_ok(int qfd, const struct quarantine_meta *meta,
   return !why;
 }
 
+/* Opens the directory a quarantined file is to go back to, as an O_PATH fd
+ * in *out. Returns NULL, or why it cannot be used.
+ *
+ * The file may have been quarantined from a directory its owner controls,
+ * who can since have replaced any part of the path with a symlink. Following
+ * it would have root put that user's file, still theirs to rewrite, into a
+ * directory they cannot write to, such as /etc/profile.d. So the path is
+ * walked one component at a time and the caller renames into the fd that
+ * comes out, whatever happens to the path afterwards. `who` is who could have
+ * changed the directories walked so far: 0 for only root, a uid for that user
+ * (and root), SHARED for anybody else. A symlink is then
+ *   - followed if only root could have put it there (/home -> var/home),
+ *   - followed if one user could have, but the walk must then end in a
+ *     directory that user owns and could have put the file in without avd,
+ *   - refused otherwise, and on any filesystem other than those of / and the
+ *     quarantine directory: removable media can claim any owner.
+ * ".." counts as a symlink, as it leads elsewhere once a directory is moved.
+ * Real directories need no such check: nobody can move one they cannot write
+ * to out of the directory it is in. */
+static const char *open_restore_dir(const char *dir, int *out) {
+  static const char refused[] =
+      "original directory is now reached through a symbolic link that is not "
+      "trusted - nothing was changed, move the link away first";
+  static const char unusable[] =
+      "original directory cannot be opened - recreate it first";
+  const uid_t shared = (uid_t)-1;
+  const int flags = O_PATH | O_NOFOLLOW | O_CLOEXEC;
+  char left[PATH_MAX], name[NAME_MAX + 1], target[PATH_MAX], joined[PATH_MAX];
+  struct stat st, link_st, root_st, qdir_st;
+  const char *err = unusable;
+  bool redirected = false;
+  uid_t who = 0;
+  int links = 0;
+  int cur, n;
+
+  if (dir[0] != '/' || strlen(dir) >= sizeof(left))
+    return unusable;
+  strcpy(left, dir);
+  cur = open("/", flags | O_DIRECTORY);
+  if (cur < 0)
+    return unusable;
+  if (fstat(cur, &root_st) != 0 || stat(quarantine_dir, &qdir_st) != 0)
+    goto fail;
+
+  for (;;) {
+    char *p = left + strspn(left, "/");
+    size_t len = strcspn(p, "/");
+    int next;
+
+    if (fstat(cur, &st) != 0)
+      goto fail;
+    if (len == 0)
+      break;
+    if (len >= sizeof(name))
+      goto fail;
+    memcpy(name, p, len);
+    name[len] = '\0';
+    memmove(left, p + len, strlen(p + len) + 1);
+
+    if (st.st_uid != 0)
+      who = who == 0 || who == st.st_uid ? st.st_uid : shared;
+    if (st.st_mode & (S_IWGRP | S_IWOTH)) {
+      /* Same exception as trust_one_component(): group-write for gid 0 on
+       * root's own directory. "/." so that lgetxattr() sees the directory
+       * and not the link in /proc; without /proc this fails closed. */
+      char self[64];
+
+      snprintf(self, sizeof(self), "/proc/self/fd/%d/.", cur);
+      if ((st.st_mode & S_IWOTH) || st.st_uid != 0 || st.st_gid != 0 ||
+          dir_has_posix_acl(self))
+        who = shared;
+    }
+    if (strcmp(name, "..") == 0 && who != 0)
+      redirected = true;
+
+    /* O_DIRECTORY first, so that an automount point is mounted. */
+    next = openat(cur, name, flags | O_DIRECTORY);
+    if (next < 0 && errno == ENOTDIR) {
+      ssize_t got;
+      int lfd = openat(cur, name, flags);
+
+      if (lfd < 0)
+        goto fail;
+      if (fstat(lfd, &link_st) != 0 || !S_ISLNK(link_st.st_mode)) {
+        close(lfd);
+        goto fail;
+      }
+      got = readlinkat(lfd, "", target, sizeof(target) - 1);
+      close(lfd);
+      if (got <= 0 || ++links > 40)
+        goto fail;
+      target[got] = '\0';
+      if (who == shared || (link_st.st_uid != 0 && link_st.st_uid != who) ||
+          (st.st_dev != root_st.st_dev && st.st_dev != qdir_st.st_dev)) {
+        err = refused;
+        goto fail;
+      }
+      redirected = redirected || who != 0;
+      n = snprintf(joined, sizeof(joined), "%s/%s", target, left);
+      if (n < 0 || (size_t)n >= sizeof(joined))
+        goto fail;
+      strcpy(left, joined);
+      if (target[0] != '/')
+        continue;
+      next = open("/", flags | O_DIRECTORY);
+    }
+    if (next < 0)
+      goto fail;
+    close(cur);
+    cur = next;
+  }
+
+  if (redirected && (who == shared || st.st_uid != who)) {
+    err = refused;
+    goto fail;
+  }
+  *out = cur;
+  return NULL;
+
+fail:
+  close(cur);
+  return err;
+}
+
 static const char *quarantine_restore(const char *id) {
   /* PATH_MAX*2 headroom: `quarantine_dir` and `id` are each bounded to
    * well under PATH_MAX at runtime (quarantine_id_valid() checked
@@ -5488,7 +5625,7 @@ static const char *quarantine_restore(const char *id) {
   char esc_dest[sizeof(dest) * WIRE_ESCAPE_MAX_EXPANSION];
   struct quarantine_meta meta;
   char parent[PATH_MAX];
-  const char *base;
+  const char *base, *err;
   struct stat st, qst;
   struct quarantine_hold hold;
   struct timespec start, now;
@@ -5554,10 +5691,10 @@ static const char *quarantine_restore(const char *id) {
     base = base ? base + 1 : meta.original_path;
     snprintf(parent, sizeof(parent), "%.*s",
              (int)(base - meta.original_path), meta.original_path);
-    pfd = open(parent[0] ? parent : ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
-    if (pfd < 0) {
+    err = open_restore_dir(parent, &pfd);
+    if (err) {
       close(qfd);
-      return "original directory cannot be opened - recreate it first";
+      return err;
     }
 
     /* No clobbering - if something already occupies the original path,
@@ -6376,6 +6513,27 @@ static int parse_tunable_env(const char *env_name, int default_val,
   return (int)parsed;
 }
 
+/* The scan pool size when AVD_SCAN_THREADS is unset or invalid - see
+ * AVD_SCAN_THREADS_DEFAULT. Uses the affinity mask rather than the number of
+ * online CPUs, so a cpuset or CPUAffinity= in the unit is respected. A CPU
+ * time quota (CPUQuota=) is not visible here; set AVD_SCAN_THREADS then. */
+static int default_scan_threads(void) {
+  cpu_set_t set;
+  long cpus;
+
+  /* Fails with EINVAL if the kernel's mask is larger than cpu_set_t. */
+  if (sched_getaffinity(0, sizeof(set), &set) == 0)
+    cpus = CPU_COUNT(&set);
+  else
+    cpus = sysconf(_SC_NPROCESSORS_ONLN);
+
+  if (cpus < AVD_SCAN_THREADS_DEFAULT_MIN)
+    return AVD_SCAN_THREADS_DEFAULT_MIN;
+  if (cpus > AVD_SCAN_THREADS_DEFAULT)
+    return AVD_SCAN_THREADS_DEFAULT;
+  return (int)cpus;
+}
+
 int main(int argc, char **argv) {
   int exit_status = 0;
   const char *rules_dir = DEFAULT_RULES_DIR;
@@ -6439,7 +6597,7 @@ int main(int argc, char **argv) {
    * break for existing callers (systemd unit, scripts) to trip over
    * than an opt-in env var. */
   avd_scan_threads = parse_tunable_env("AVD_SCAN_THREADS",
-                                       AVD_SCAN_THREADS_DEFAULT,
+                                       default_scan_threads(),
                                        AVD_SCAN_THREADS_MIN,
                                        AVD_SCAN_THREADS_MAX);
   avd_scan_queue_max = parse_tunable_env("AVD_SCAN_QUEUE_MAX",

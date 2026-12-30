@@ -63,6 +63,11 @@ echo "### test_quarantine_restore_mode.sh (restore keeps set-uid, never on a fil
 "$REPO_ROOT/tests/test_quarantine_restore_mode.sh" || FAIL=1
 
 echo
+echo "### test_quarantine_restore_dest.sh (restore is not redirected by a user's symlink) ###"
+# Builds avd's open_restore_dir() into a harness; no root, no module, no VM.
+"$REPO_ROOT/tests/test_quarantine_restore_dest.sh" || FAIL=1
+
+echo
 echo "### test_sliding_window.sh (recreate window is arrival-order independent, #286) ###"
 # Extracts sliding_window_note() from av/behavior.c into a userspace
 # harness; no module, no VM, no root.

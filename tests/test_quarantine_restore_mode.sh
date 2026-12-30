@@ -66,6 +66,7 @@ for sym in 'struct quarantine_hold {' \
            'static pthread_mutex_t quarantine_claims_lock' \
            'static void quarantine_claimed(' \
            'static bool restore_setid_ok(' \
+           'static const char *open_restore_dir(' \
            'static const char *quarantine_restore(' \
            'static const char *quarantine_delete(' \
            'static void cmd_quarantine_restore(' \
@@ -204,6 +205,14 @@ static int spy_open(const char *path, int flags, ...) {
   held_lookups += any_held();
   return open(path, flags);
 }
+static int spy_openat(int dfd, const char *path, int flags) {
+  held_lookups += any_held();
+  return openat(dfd, path, flags);
+}
+static bool dir_has_posix_acl(const char *path) {
+  (void)path;
+  return false;
+}
 static int spy_fstatat(int dfd, const char *path, struct stat *st, int flags) {
   held_lookups += any_held();
   return fstatat(dfd, path, st, flags);
@@ -268,10 +277,12 @@ static int spy_fchown(int fd, uid_t uid, gid_t gid) {
 #define renameat2 spy_renameat2
 #define fchmod spy_fchmod
 #define open spy_open
+#define openat spy_openat
 #define fstatat spy_fstatat
 #define sha256_fd spy_sha256_fd
 #include "func.inc"
 #undef open
+#undef openat
 #undef fstatat
 #undef sha256_fd
 #undef fstat
