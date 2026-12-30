@@ -1843,14 +1843,23 @@ static void kill_with_reason(struct pid *target_pid, const char *path,
 }
 
 /* AV_PATH_LOG: record the access and let the process go on. Rate limited,
- * since nothing stops the process from repeating it. */
-static void log_sensitive(struct pid *target_pid, const char *path,
-                          const char *reason) {
+ * since nothing stops the process from repeating it. `oldpath` is the source
+ * of a rename (either end can be the sensitive one), NULL otherwise. */
+static void log_sensitive(struct pid *target_pid, const char *oldpath,
+                          const char *path, const char *reason) {
   char *esc_path = av_log_escape(path, GFP_KERNEL);
+  char *esc_old = oldpath ? av_log_escape(oldpath, GFP_KERNEL) : NULL;
 
-  pr_warn_ratelimited("kernel-av: event=detected action=log type=behavioral "
-                      "path=\"%s\" reason=\"%s\" pid=%d\n",
-                      av_log_str(esc_path), reason, pid_nr(target_pid));
+  if (oldpath)
+    pr_warn_ratelimited("kernel-av: event=detected action=log type=behavioral "
+                        "path=\"%s\" oldpath=\"%s\" reason=\"%s\" pid=%d\n",
+                        av_log_str(esc_path), av_log_str(esc_old), reason,
+                        pid_nr(target_pid));
+  else
+    pr_warn_ratelimited("kernel-av: event=detected action=log type=behavioral "
+                        "path=\"%s\" reason=\"%s\" pid=%d\n",
+                        av_log_str(esc_path), reason, pid_nr(target_pid));
+  kfree(esc_old);
   kfree(esc_path);
 }
 
@@ -2195,7 +2204,8 @@ static void av_behavior_check_openat_common(
 
   /* A log-only path still counts toward the volume heuristics below. */
   if (cls == AV_PATH_LOG)
-    log_sensitive(target_pid, path, "write-intent open of sensitive path");
+    log_sensitive(target_pid, NULL, path,
+                  "write-intent open of sensitive path");
 
   if (cls == AV_PATH_KILL)
     kill_with_reason(target_pid, path, "write-intent open of sensitive path");
@@ -2229,7 +2239,7 @@ void av_behavior_check_unlink(const char *path, struct pid *target_pid) {
   if (cls == AV_PATH_KILL)
     kill_with_reason(target_pid, path, "deletion of sensitive path");
   else if (cls == AV_PATH_LOG)
-    log_sensitive(target_pid, path, "deletion of sensitive path");
+    log_sensitive(target_pid, NULL, path, "deletion of sensitive path");
 }
 
 /* ---- exec identity: the self-delete heuristic (#230) ----
@@ -2776,7 +2786,8 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
 
   /* A log-only path still counts toward the rename heuristic below. */
   if (cls == AV_PATH_LOG)
-    log_sensitive(target_pid, newpath, "rename involving sensitive path");
+    log_sensitive(target_pid, oldpath, newpath,
+                  "rename involving sensitive path");
 
   if (cls == AV_PATH_KILL)
     kill_with_reason(target_pid, newpath, "rename involving sensitive path");
