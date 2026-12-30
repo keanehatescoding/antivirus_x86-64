@@ -637,6 +637,49 @@ if FOREIGN_UID="$(id -u nobody 2>/dev/null)" && FOREIGN_GID="$(id -g nobody 2>/d
         fail "re-quarantine or delete failed: $(cat "$AVCTL_LOG" 2>/dev/null) (id=$QID)"
     fi
     rm -f "$FOREIGN_FILE"
+
+    # The owner of the directory a file was quarantined from swaps it for a
+    # symlink to a directory only root can write to. The restore must not
+    # follow it, and must work once the directory is back.
+    AS_USER=(setpriv "--reuid=$FOREIGN_UID" "--regid=$FOREIGN_GID" --clear-groups)
+    USER_HOME="$TEST_TMP_DIR/home"
+    ROOT_ONLY="$TEST_TMP_DIR/root-only"
+    mkdir -m 0755 "$USER_HOME" "$ROOT_ONLY"
+    chown "$FOREIGN_UID:$FOREIGN_GID" "$USER_HOME"
+    "${AS_USER[@]}" mkdir "$USER_HOME/d"
+    # shellcheck disable=SC2016
+    printf 'X5O!P%%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' | \
+        "${AS_USER[@]}" tee "$USER_HOME/d/swapped.bin" >/dev/null
+    "$AVCTL" scan "$USER_HOME/d/swapped.bin" >/dev/null 2>&1
+    QID="$("$AVCTL" quarantine list 2>/dev/null | tail -n +2 | \
+           awk '/swapped[.]bin/ {print $1}' | head -1)"
+    if "${AS_USER[@]}" rmdir "$USER_HOME/d" && \
+       "${AS_USER[@]}" ln -s "$ROOT_ONLY" "$USER_HOME/d" && [ -n "$QID" ]; then
+        if "$AVCTL" quarantine restore "$QID" >"$AVCTL_LOG" 2>&1; then
+            fail "restore followed a user's symlink"
+        elif grep -q 'symbolic link that is not trusted' "$AVCTL_LOG"; then
+            pass "restore through a user's symlink refused"
+        else
+            fail "restore through a user's symlink failed for another reason: $(cat "$AVCTL_LOG")"
+        fi
+        if [ -z "$(ls -A "$ROOT_ONLY")" ] && \
+           [ "$(stat -c %a "$TEST_QUARANTINE_DIR/$QID.quarantined")" = 0 ]; then
+            pass "nothing in the root-only directory, file still locked in quarantine"
+        else
+            fail "root-only directory holds '$(ls -A "$ROOT_ONLY")', or the entry is not locked"
+        fi
+        "${AS_USER[@]}" rm "$USER_HOME/d"
+        "${AS_USER[@]}" mkdir "$USER_HOME/d"
+        if "$AVCTL" quarantine restore "$QID" >"$AVCTL_LOG" 2>&1 && \
+           [ "$(stat -c %u "$USER_HOME/d/swapped.bin")" = "$FOREIGN_UID" ]; then
+            pass "restored once the directory is back"
+        else
+            fail "restore into the recreated directory failed: $(cat "$AVCTL_LOG")"
+        fi
+    else
+        fail "could not set up the symlink swap (id=$QID)"
+    fi
+    rm -rf "$USER_HOME" "$ROOT_ONLY"
 else
     fail "\"nobody\" user/group unresolvable - cannot test a foreign-owned file"
 fi
