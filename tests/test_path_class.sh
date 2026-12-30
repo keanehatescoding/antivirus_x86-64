@@ -10,7 +10,8 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="${PC_SRC:-$ROOT/av/behavior.c}"
-WORK="$(mktemp -d)" || exit 1
+# Fixed /tmp, not TMPDIR: run_all.sh runs this as root.
+WORK="$(mktemp -d -- /tmp/av_path_class.XXXXXX)" || exit 1
 trap 'rm -rf "$WORK"' EXIT
 
 awk '
