@@ -140,6 +140,9 @@ jobs:
           ./scripts/config --enable CONFIG_SYSFS
           ./scripts/config --enable CONFIG_MULTIUSER
           ./scripts/config --enable CONFIG_SECURITY
+          # ... and the unlink/rename hooks probe security_path_*(), which
+          # exist only with CONFIG_SECURITY_PATH=y (also #error'd).
+          ./scripts/config --enable CONFIG_SECURITY_PATH
           # ... plus what's needed to actually BOOT to a working init
           # and exec things, on top of just compiling: a console to
           # see anything at all, initramfs support, ELF exec (without
@@ -159,6 +162,10 @@ jobs:
           # Without this the kernel answers ENOEXEC for them. The
           # ENOEXEC cases are unaffected: their file has no "#!" line.
           ./scripts/config --enable CONFIG_BINFMT_SCRIPT
+          # init.c's unlink/rmdir/rename route cases also go in through
+          # io_uring and 32-bit system calls.
+          ./scripts/config --enable CONFIG_IO_URING
+          ./scripts/config --enable CONFIG_IA32_EMULATION
           ./scripts/config --enable CONFIG_BLK_DEV_INITRD
           ./scripts/config --enable CONFIG_DEVTMPFS
           ./scripts/config --enable CONFIG_DEVTMPFS_MOUNT

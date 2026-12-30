@@ -95,15 +95,18 @@ best avoided — particularly right before a tag.
   This one's non-negotiable, not stylistic — an early version hashed
   inline in the kprobe handler and left the kernel in a bad state after
   every `execve` (see the `v0.1.0` note at the top of `av/main.c`).
-- The netlink `genl_family` layout and the hooked syscall symbol names
+- The netlink `genl_family` layout and the hooked kernel symbol names
   are both kernel-version-sensitive. That's exactly what the
   `build-matrix.yml` matrix exists to catch — "works on my kernel" isn't
   enough on its own.
-- x86_64 only, for now — the behavioral hooks (openat, unlink, rename)
-  resolve `__x64_sys_*` by symbol name. Porting to arm64 means finding
-  the equivalent `__arm64_sys_*` symbols throughout, not just a
-  `Makefile` tweak. The exec hook probes `security_bprm_check`, which is
-  arch-neutral but needs `CONFIG_SECURITY=y`.
+- x86_64 only, for now. The hooks probe arch-neutral kernel functions
+  (`security_bprm_check`, `security_path_*`, ...), which need
+  `CONFIG_SECURITY=y` and `CONFIG_SECURITY_PATH=y`, but the module has
+  never been run on another architecture and CI doesn't build one, so
+  `av/main.c` refuses to compile there.
+- Don't hook system calls by their `__x64_sys_*` wrappers: io_uring and
+  32-bit calls bypass them, and on some Clang-built kernels the probe
+  registers but never fires.
 
 ## Adding or changing YARA rules
 

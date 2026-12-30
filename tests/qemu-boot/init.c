@@ -35,12 +35,14 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/io_uring.h>
 #include <linux/reboot.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -408,6 +410,187 @@ static void move_sd_x_image(void) {
   if (symlink("/tmp/sd_xb", "/tmp/sd_x/alias") != 0)
     die("symlink /tmp/sd_x/alias -> /tmp/sd_xb");
   write_file("/tmp/sd_xb/x", "not the executable\n");
+}
+
+/* ---- helpers for the unlink/rmdir/rename route cases ----
+ *
+ * av.ko must see a sensitive path removed or renamed whichever way the
+ * call enters the kernel. Its former probes on the __x64_sys_* wrappers
+ * missed io_uring and 32-bit calls everywhere, and rmdir(). Each case
+ * forks a child that makes one call; the exec machinery is not involved. */
+
+enum route { R_SYSCALL, R_IO_URING, R_COMPAT };
+enum path_op { OP_UNLINK, OP_RMDIR, OP_RENAME };
+
+static long neg_errno(long ret) { return ret < 0 ? -errno : ret; }
+
+/* One io_uring request, with raw syscalls (no liburing here). Returns the
+ * request's result, or -EPROTO if the ring itself did not work. */
+static long uring_path_op(enum path_op op, int dfd, const char *a,
+                          const char *b) {
+  struct io_uring_params pr;
+  struct io_uring_sqe *sqe;
+  char *sq, *cq;
+  unsigned int *tail;
+  int fd;
+
+  memset(&pr, 0, sizeof(pr));
+  fd = (int)syscall(SYS_io_uring_setup, 1, &pr);
+  if (fd < 0)
+    return -EPROTO;
+  sq = mmap(NULL, pr.sq_off.array + pr.sq_entries * sizeof(unsigned int),
+            PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd,
+            IORING_OFF_SQ_RING);
+  cq = mmap(NULL, pr.cq_off.cqes + pr.cq_entries * sizeof(struct io_uring_cqe),
+            PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd,
+            IORING_OFF_CQ_RING);
+  sqe = mmap(NULL, pr.sq_entries * sizeof(*sqe), PROT_READ | PROT_WRITE,
+             MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+  if (sq == MAP_FAILED || cq == MAP_FAILED || (void *)sqe == MAP_FAILED)
+    return -EPROTO;
+
+  memset(sqe, 0, sizeof(*sqe));
+  sqe->fd = dfd;
+  sqe->addr = (unsigned long)a;
+  if (op == OP_RENAME) {
+    sqe->opcode = IORING_OP_RENAMEAT;
+    sqe->len = (unsigned int)AT_FDCWD;
+    sqe->addr2 = (unsigned long)b;
+  } else {
+    sqe->opcode = IORING_OP_UNLINKAT;
+    sqe->unlink_flags = op == OP_RMDIR ? AT_REMOVEDIR : 0;
+  }
+  *(unsigned int *)(sq + pr.sq_off.array) = 0;
+  tail = (unsigned int *)(sq + pr.sq_off.tail);
+  __atomic_store_n(tail, *tail + 1, __ATOMIC_RELEASE);
+  if (syscall(SYS_io_uring_enter, fd, 1, 1, IORING_ENTER_GETEVENTS, NULL,
+              0) != 1)
+    return -EPROTO;
+  if (__atomic_load_n((unsigned int *)(cq + pr.cq_off.tail),
+                      __ATOMIC_ACQUIRE) == 0)
+    return -EPROTO;
+  return ((struct io_uring_cqe *)(cq + pr.cq_off.cqes))->res;
+}
+
+/* A 32-bit system call from this 64-bit process. Pointers must be below
+ * 4 GiB, see low_copy(). */
+static long int80(long nr, long a, long b) {
+  long ret;
+
+  __asm__ volatile("int $0x80"
+                   : "=a"(ret)
+                   : "a"(nr), "b"(a), "c"(b), "d"(0L)
+                   : "memory", "cc", "r8", "r9", "r10", "r11");
+  return (int)ret;
+}
+
+static char *low_copy(const char *str) {
+  char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+
+  if (p == MAP_FAILED)
+    _exit(44);
+  strcpy(p, str);
+  return p;
+}
+
+struct route_case {
+  const char *what;
+  enum route route;
+  enum path_op op;
+  int at; /* use the *at() form of the call */
+  const char *a;
+  const char *b;
+  const char *dir;        /* open this and pass `a` relative to it */
+  const char *chroot_dir; /* chroot here first */
+  long want;              /* the call's result: 0 or -errno */
+  int kill;               /* whether av.ko must kill the caller */
+};
+
+static long do_route(const struct route_case *c) {
+  int dfd = AT_FDCWD;
+
+  if (c->chroot_dir && (chroot(c->chroot_dir) != 0 || chdir("/") != 0))
+    _exit(44);
+  if (c->dir) {
+    dfd = open(c->dir, O_RDONLY | O_DIRECTORY);
+    if (dfd < 0)
+      _exit(44);
+  }
+  if (c->route == R_IO_URING)
+    return uring_path_op(c->op, dfd, c->a, c->b);
+  if (c->route == R_COMPAT) {
+    /* The i386 numbers: unlink 10, rename 38, rmdir 40. */
+    long nr = c->op == OP_UNLINK ? 10 : c->op == OP_RENAME ? 38 : 40;
+
+    return int80(nr, (long)low_copy(c->a), c->b ? (long)low_copy(c->b) : 0);
+  }
+  /* syscall(), not the libc wrappers: which entry point is used is the
+   * whole point. */
+  if (c->op == OP_RENAME)
+    return neg_errno(c->at ? syscall(SYS_renameat2, dfd, c->a, AT_FDCWD, c->b,
+                                     0)
+                           : syscall(SYS_rename, c->a, c->b));
+  if (c->at)
+    return neg_errno(syscall(SYS_unlinkat, dfd, c->a,
+                             c->op == OP_RMDIR ? AT_REMOVEDIR : 0));
+  return neg_errno(syscall(c->op == OP_RMDIR ? SYS_rmdir : SYS_unlink, c->a));
+}
+
+/* Starts one case and returns the child's pid. The fixtures are remade each
+ * time, by PID 1, which av.ko never kills. */
+static pid_t start_route_case(const struct route_case *c) {
+  static const char *const files[] = {"/tmp/rt/.ssh/key", "/tmp/rt/plain",
+                                      "/tmp/rt/plain2", "/tmp/rt/plain3",
+                                      "/tmp/rt/plain4"};
+  size_t i;
+  pid_t pid;
+
+  if ((mkdir("/tmp/rt", 0755) != 0 && errno != EEXIST) ||
+      (mkdir("/tmp/rt/.ssh", 0755) != 0 && errno != EEXIST) ||
+      (mkdir("/tmp/rt/.ssh/dir", 0755) != 0 && errno != EEXIST) ||
+      (mkdir("/tmp/rt/dir", 0755) != 0 && errno != EEXIST) ||
+      (symlink(".ssh", "/tmp/rt/alias") != 0 && errno != EEXIST))
+    die("route case fixtures");
+  for (i = 0; i < sizeof(files) / sizeof(files[0]); i++)
+    write_file(files[i], "x");
+
+  pid = fork();
+  if (pid < 0)
+    die("fork(route case)");
+  if (pid == 0) {
+    if (do_route(c) != c->want)
+      _exit(45);
+    sleep_ms(1500); /* let the asynchronous kill land */
+    _exit(43);
+  }
+  return pid;
+}
+
+/* Waits for a case's child; returns nonzero (having said why) if the case
+ * failed. */
+static int finish_route_case(const struct route_case *c, pid_t pid) {
+  char needle[96];
+  int code, sig, logged, killed;
+
+  wait_for_exit(pid, 15000, &code, &sig);
+  killed = sig == SIGKILL;
+  snprintf(needle, sizeof(needle), "reason=\"%s\" pid=%d\n",
+           c->op == OP_RENAME ? "rename involving sensitive path"
+                              : "deletion of sensitive path",
+           (int)pid);
+  logged = strstr(read_kernel_log(), needle) != NULL;
+  outmsg("QEMU_TEST: route case (%s) -> %s (exit=%d sig=%d)\n", c->what,
+         killed ? "killed" : "not killed", code, sig);
+  if (killed != c->kill || logged != c->kill || (!killed && code != 43)) {
+    outmsg("QEMU_TEST: FAIL: route case (%s): expected %s; kill line %s, "
+           "exit %d (43 = survived, 44 = setup broke, 45 = the call did not "
+           "return %ld)\n",
+           c->what, c->kill ? "a kill" : "no kill",
+           logged ? "logged" : "not logged", code, c->want);
+    return 1;
+  }
+  return 0;
 }
 
 int main(int argc, char *const argv[]) {
@@ -1382,6 +1565,76 @@ int main(int argc, char *const argv[]) {
     }
   }
   outmsg("QEMU_TEST: self-delete correlation check passed\n");
+
+  {
+#define KEY "/tmp/rt/.ssh/key"
+#define SDIR "/tmp/rt/.ssh/dir"
+#define OUT "/tmp/rt/moved"
+    static const struct route_case cases[] = {
+        {"unlink", R_SYSCALL, OP_UNLINK, 0, KEY, 0, 0, 0, 0, 1},
+        {"unlinkat", R_SYSCALL, OP_UNLINK, 1, KEY, 0, 0, 0, 0, 1},
+        {"rmdir", R_SYSCALL, OP_RMDIR, 0, SDIR, 0, 0, 0, 0, 1},
+        {"unlinkat AT_REMOVEDIR", R_SYSCALL, OP_RMDIR, 1, SDIR, 0, 0, 0, 0, 1},
+        {"rename out", R_SYSCALL, OP_RENAME, 0, KEY, OUT, 0, 0, 0, 1},
+        {"renameat2 in", R_SYSCALL, OP_RENAME, 1, "/tmp/rt/plain", KEY, 0, 0, 0,
+         1},
+        {"io_uring unlink", R_IO_URING, OP_UNLINK, 1, KEY, 0, 0, 0, 0, 1},
+        {"io_uring rmdir", R_IO_URING, OP_RMDIR, 1, SDIR, 0, 0, 0, 0, 1},
+        {"io_uring rename", R_IO_URING, OP_RENAME, 1, KEY, OUT, 0, 0, 0, 1},
+        {"32-bit unlink", R_COMPAT, OP_UNLINK, 0, KEY, 0, 0, 0, 0, 1},
+        {"32-bit rmdir", R_COMPAT, OP_RMDIR, 0, SDIR, 0, 0, 0, 0, 1},
+        {"32-bit rename", R_COMPAT, OP_RENAME, 0, KEY, OUT, 0, 0, 0, 1},
+        /* The path spelled so that the string alone does not show it. */
+        {"unlinkat, bare name in a dirfd", R_SYSCALL, OP_UNLINK, 1, "key", 0,
+         "/tmp/rt/.ssh", 0, 0, 1},
+        {"unlink through a symlinked directory", R_SYSCALL, OP_UNLINK, 0,
+         "/tmp/rt/alias/key", 0, 0, 0, 0, 1},
+        {"unlink inside a chroot", R_SYSCALL, OP_UNLINK, 0, "/key", 0, 0,
+         "/tmp/rt/.ssh", 0, 1},
+        {"rename inside a chroot", R_SYSCALL, OP_RENAME, 0, "/key", "/key2", 0,
+         "/tmp/rt/.ssh", 0, 1},
+        /* And what must be left alone. These run side by side, each on a
+         * file of its own, since every one of them sits out its full wait. */
+        {"control: unlink", R_SYSCALL, OP_UNLINK, 0, "/tmp/rt/plain", 0, 0, 0,
+         0, 0},
+        {"control: rmdir", R_SYSCALL, OP_RMDIR, 0, "/tmp/rt/dir", 0, 0, 0, 0,
+         0},
+        {"control: rename", R_SYSCALL, OP_RENAME, 0, "/tmp/rt/plain2", OUT, 0, 0,
+         0, 0},
+        {"control: unlink in a harmless chroot", R_SYSCALL, OP_UNLINK, 0,
+         "/plain3", 0, 0, "/tmp/rt", 0, 0},
+        {"control: unlink via .ssh/..", R_SYSCALL, OP_UNLINK, 0,
+         "/tmp/rt/.ssh/../plain4", 0, 0, 0, 0, 0},
+        {"control: unlink of a missing sensitive name", R_SYSCALL, OP_UNLINK,
+         0, "/tmp/rt/.ssh/none", 0, 0, 0, -ENOENT, 0},
+    };
+#undef KEY
+#undef SDIR
+#undef OUT
+    const size_t n = sizeof(cases) / sizeof(cases[0]);
+    pid_t controls[sizeof(cases) / sizeof(cases[0])];
+    size_t i;
+    int failed = 0;
+
+    for (i = 0; i < n; i++) {
+      pid_t child = start_route_case(&cases[i]);
+
+      if (cases[i].kill)
+        failed |= finish_route_case(&cases[i], child);
+      else
+        controls[i] = child;
+    }
+    for (i = 0; i < n; i++) {
+      if (!cases[i].kill)
+        failed |= finish_route_case(&cases[i], controls[i]);
+    }
+    if (failed) {
+      outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
+      reboot(RB_POWER_OFF);
+      return 1;
+    }
+  }
+  outmsg("QEMU_TEST: unlink/rmdir/rename route check passed\n");
 
   pass_and_poweroff();
   return 0; /* unreached */

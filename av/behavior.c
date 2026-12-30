@@ -2753,7 +2753,7 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
 
 /* #263: log-only accounting for renames that REPLACE an existing regular
  * file. Called from the work item queued by main.c's security_inode_rename
- * kprobe - NEVER from the syscall rename hooks, which continue to drive
+ * kprobe - NEVER from the rename path hook, which continues to drive
  * av_behavior_check_rename() (extension-append kill + sensitive-path check)
  * unchanged. Feeding one replacement from both paths would double-count it.
  *

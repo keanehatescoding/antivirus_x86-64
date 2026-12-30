@@ -125,8 +125,8 @@ via kprobes and talks to the avd userspace daemon over netlink for
 anything heavier. Ships as DKMS source and is rebuilt automatically
 against every installed kernel.
 
-x86_64 only as shipped - the module hooks __x64_sys_execve by symbol
-name; arm64 needs source changes to hook __arm64_sys_execve instead.
+x86_64 only - the module is untested on other architectures and refuses
+to build there.
 
 %package -n hyprav-gui
 Summary:        GTK4 management console for HyprAV
