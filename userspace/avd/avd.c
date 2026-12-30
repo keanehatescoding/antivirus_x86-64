@@ -84,6 +84,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -206,7 +207,7 @@
  * bounded by a timeout; libfuzzy's fuzzy_hash_file() and
  * av_tlsh_hash_fd() have no equivalent of their own and read to EOF
  * with nothing else stopping them. Only avd_scan_threads (default
- * AVD_SCAN_THREADS_DEFAULT) workers exist, so a handful of very large
+ * at most AVD_SCAN_THREADS_DEFAULT) workers exist, so a few very large
  * files - kernel-triggered or a control-socket SCAN - can tie up the
  * whole pool for as long as the read takes; kernel-side scans then
  * queue past avd_scan_queue_max and fail open. Same 256MB value as
@@ -223,7 +224,7 @@
  * so any burst of concurrent execs (or an attacker deliberately
  * racing many at once) silently dropped detection to zero for
  * everything but the first. Fixed by moving the scan itself onto a
- * worker pool (avd_scan_threads workers, default/compile-time-fallback
+ * worker pool (avd_scan_threads workers, by default one per CPU up to
  * AVD_SCAN_THREADS_DEFAULT) fed by a bounded queue (capacity
  * avd_scan_queue_max, default AVD_SCAN_QUEUE_MAX_DEFAULT) -
  * msg_handler() now only copies the request and enqueues it, keeping
@@ -239,8 +240,20 @@
  * [AVD_SCAN_QUEUE_MIN, AVD_SCAN_QUEUE_MAX_MAX] - an unbounded operator
  * value would otherwise size a calloc()/pthread_create() loop (worker
  * count) or a producer/consumer backlog (queue depth) directly off an
- * environment variable. */
+ * environment variable.
+ *
+ * AVD_SCAN_THREADS_DEFAULT is a ceiling, not a fixed count: unless the
+ * operator sets AVD_SCAN_THREADS, default_scan_threads() uses one thread per
+ * CPU avd may run on, up to this many. A scan is CPU-bound, but its limits
+ * (SCAN_TIMEOUT_SECS, AVD_PRIVSEP_SCAN_WAIT_MS) are wall-clock time. With
+ * more scans than CPUs, each gets only a share of a CPU, so on a slow machine
+ * all of them can run out of time together; their work is thrown away, the
+ * results are inconclusive, and the next batch does the same (issue #327).
+ * More threads than CPUs would not finish the queue any sooner. */
 #define AVD_SCAN_THREADS_DEFAULT 8
+/* Never below two by default, even on one CPU, so that a single slow file
+ * does not hold up every other scan. */
+#define AVD_SCAN_THREADS_DEFAULT_MIN 2
 #define AVD_SCAN_THREADS_MIN 1
 #define AVD_SCAN_THREADS_MAX 256
 #define AVD_SCAN_QUEUE_MAX_DEFAULT 256
@@ -1418,6 +1431,44 @@ static void record_verdict_history(uint32_t pid, uid_t uid, const char *path,
 #define QUARANTINE_META_LEGACY_SUFFIX ".meta"
 
 /*
+ * One ORIGINAL_UID= / ORIGINAL_GID= value. Before #317 the writer used
+ * "%d" on an (int) cast, so an ID above INT_MAX was stored as its
+ * negative image (3000000000 -> "-1294967296"); it writes "%u" now. Both
+ * forms map back to the same ID. Rejects an empty or non-numeric value,
+ * trailing garbage, anything outside 32 bits, and -1 / 4294967295, which
+ * fchown() would take as "leave unchanged".
+ */
+static bool parse_meta_id(const char *s, unsigned int *out) {
+  _Static_assert(sizeof(uid_t) == sizeof(unsigned int) &&
+                     sizeof(gid_t) == sizeof(unsigned int),
+                 "sidecar IDs are 32-bit");
+  char *end;
+
+  errno = 0;
+  if (s[0] == '-') {
+    long long v;
+
+    if (s[1] < '0' || s[1] > '9')
+      return false;
+    v = strtoll(s, &end, 10);
+    if (errno || *end != '\0' || v < INT_MIN || v > -2)
+      return false;
+    *out = (unsigned int)(int)v;
+    return true;
+  }
+  if (s[0] < '0' || s[0] > '9')
+    return false;
+  {
+    unsigned long long v = strtoull(s, &end, 10);
+
+    if (errno || *end != '\0' || v >= UINT_MAX)
+      return false;
+    *out = (unsigned int)v;
+  }
+  return true;
+}
+
+/*
  * Parses one quarantine sidecar file (see write_quarantine_meta()) into
  * `out`. Returns 0 on success, -1 if the file couldn't be opened or had
  * no ORIGINAL_PATH= line (the one field restore/list genuinely can't
@@ -1486,15 +1537,40 @@ static int read_quarantine_meta(const char *meta_path,
     else if (!strncmp(line, "ORIGINAL_PATH=", 14))
       snprintf(raw_path, sizeof(raw_path), "%.*s",
                (int)sizeof(raw_path) - 1, line + 14);
-    else if (!strncmp(line, "ORIGINAL_MODE=", 14))
-      out->original_mode = (mode_t)strtoul(line + 14, NULL, 8);
-    else if (!strncmp(line, "ORIGINAL_UID=", 13))
-      out->original_uid = (uid_t)strtoul(line + 13, NULL, 10);
-    else if (!strncmp(line, "ORIGINAL_GID=", 13))
-      out->original_gid = (gid_t)strtoul(line + 13, NULL, 10);
-    else if (!strncmp(line, "TIMESTAMP=", 10))
-      out->timestamp = (time_t)strtoll(line + 10, NULL, 10);
-    else if (!strncmp(line, "RULE_NAME=", 10))
+    else if (!strncmp(line, "ORIGINAL_MODE=", 14)) {
+      char *end;
+      unsigned long v;
+
+      if (line[14] >= '0' && line[14] <= '7') {
+        v = strtoul(line + 14, &end, 8);
+        if (end != line + 14 && *end == '\0' && v <= 07777)
+          out->original_mode = (mode_t)v;
+      }
+    } else if (!strncmp(line, "ORIGINAL_UID=", 13)) {
+      /* A rejected ID keeps the zeroed default: only root lists the
+       * entry, and restore leaves it root-owned (what the quarantine
+       * copy already is) rather than guessing an owner. */
+      unsigned int id;
+
+      if (parse_meta_id(line + 13, &id))
+        out->original_uid = (uid_t)id;
+    } else if (!strncmp(line, "ORIGINAL_GID=", 13)) {
+      unsigned int id;
+
+      if (parse_meta_id(line + 13, &id))
+        out->original_gid = (gid_t)id;
+    } else if (!strncmp(line, "TIMESTAMP=", 10)) {
+      char *end;
+      long long v;
+
+      if (line[10] == '-' || (line[10] >= '0' && line[10] <= '9')) {
+        errno = 0;
+        v = strtoll(line + 10, &end, 10);
+        if (!errno && end != line + 10 && *end == '\0' &&
+            (long long)(time_t)v == v)
+          out->timestamp = (time_t)v;
+      }
+    } else if (!strncmp(line, "RULE_NAME=", 10))
       snprintf(raw_rule, sizeof(raw_rule), "%.*s",
                (int)sizeof(raw_rule) - 1, line + 10);
     else if (!strncmp(line, "SHA256=", 7))
@@ -1664,8 +1740,10 @@ static int write_quarantine_meta(int qdirfd, const char *name,
 
   if (fprintf(f, "ENCODING=pct1\n") < 0 ||
       fprintf(f, "ORIGINAL_MODE=%o\n", orig_st ? (orig_st->st_mode & 07777) : 0600) < 0 ||
-      fprintf(f, "ORIGINAL_UID=%d\n", orig_st ? (int)orig_st->st_uid : 0) < 0 ||
-      fprintf(f, "ORIGINAL_GID=%d\n", orig_st ? (int)orig_st->st_gid : 0) < 0 ||
+      fprintf(f, "ORIGINAL_UID=%u\n",
+              orig_st ? (unsigned int)orig_st->st_uid : 0u) < 0 ||
+      fprintf(f, "ORIGINAL_GID=%u\n",
+              orig_st ? (unsigned int)orig_st->st_gid : 0u) < 0 ||
       fprintf(f, "TIMESTAMP=%lld\n", (long long)time(NULL)) < 0 ||
       fprintf(f, "RULE_NAME=%s\n", esc_rule) < 0 ||
       fprintf(f, "SHA256=%s\n", sha256_hex ? sha256_hex : "") < 0 ||
@@ -5120,6 +5198,130 @@ static void cmd_quarantine_list(int fd, uid_t peer_uid, bool is_root) {
   write_all(fd, "END\n", 4);
 }
 
+/* Opens the directory a quarantined file is to go back to, as an O_PATH fd
+ * in *out. Returns NULL, or why it cannot be used.
+ *
+ * The file may have been quarantined from a directory its owner controls,
+ * who can since have replaced any part of the path with a symlink. Following
+ * it would have root put that user's file, still theirs to rewrite, into a
+ * directory they cannot write to, such as /etc/profile.d. So the path is
+ * walked one component at a time and the caller renames into the fd that
+ * comes out, whatever happens to the path afterwards. `who` is who could have
+ * changed the directories walked so far: 0 for only root, a uid for that user
+ * (and root), SHARED for anybody else. A symlink is then
+ *   - followed if only root could have put it there (/home -> var/home),
+ *   - followed if one user could have, but the walk must then end in a
+ *     directory that user owns and could have put the file in without avd,
+ *   - refused otherwise, and on any filesystem other than those of / and the
+ *     quarantine directory: removable media can claim any owner.
+ * ".." counts as a symlink, as it leads elsewhere once a directory is moved.
+ * Real directories need no such check: nobody can move one they cannot write
+ * to out of the directory it is in. */
+static const char *open_restore_dir(const char *dir, int *out) {
+  static const char refused[] =
+      "original directory is now reached through a symbolic link that is not "
+      "trusted - nothing was changed, move the link away first";
+  static const char unusable[] =
+      "original directory cannot be opened - recreate it first";
+  const uid_t shared = (uid_t)-1;
+  const int flags = O_PATH | O_NOFOLLOW | O_CLOEXEC;
+  char left[PATH_MAX], name[NAME_MAX + 1], target[PATH_MAX], joined[PATH_MAX];
+  struct stat st, link_st, root_st, qdir_st;
+  const char *err = unusable;
+  bool redirected = false;
+  uid_t who = 0;
+  int links = 0;
+  int cur, n;
+
+  if (dir[0] != '/' || strlen(dir) >= sizeof(left))
+    return unusable;
+  strcpy(left, dir);
+  cur = open("/", flags | O_DIRECTORY);
+  if (cur < 0)
+    return unusable;
+  if (fstat(cur, &root_st) != 0 || stat(quarantine_dir, &qdir_st) != 0)
+    goto fail;
+
+  for (;;) {
+    char *p = left + strspn(left, "/");
+    size_t len = strcspn(p, "/");
+    int next;
+
+    if (fstat(cur, &st) != 0)
+      goto fail;
+    if (len == 0)
+      break;
+    if (len >= sizeof(name))
+      goto fail;
+    memcpy(name, p, len);
+    name[len] = '\0';
+    memmove(left, p + len, strlen(p + len) + 1);
+
+    if (st.st_uid != 0)
+      who = who == 0 || who == st.st_uid ? st.st_uid : shared;
+    if (st.st_mode & (S_IWGRP | S_IWOTH)) {
+      /* Same exception as trust_one_component(): group-write for gid 0 on
+       * root's own directory. "/." so that lgetxattr() sees the directory
+       * and not the link in /proc; without /proc this fails closed. */
+      char self[64];
+
+      snprintf(self, sizeof(self), "/proc/self/fd/%d/.", cur);
+      if ((st.st_mode & S_IWOTH) || st.st_uid != 0 || st.st_gid != 0 ||
+          dir_has_posix_acl(self))
+        who = shared;
+    }
+    if (strcmp(name, "..") == 0 && who != 0)
+      redirected = true;
+
+    /* O_DIRECTORY first, so that an automount point is mounted. */
+    next = openat(cur, name, flags | O_DIRECTORY);
+    if (next < 0 && errno == ENOTDIR) {
+      ssize_t got;
+      int lfd = openat(cur, name, flags);
+
+      if (lfd < 0)
+        goto fail;
+      if (fstat(lfd, &link_st) != 0 || !S_ISLNK(link_st.st_mode)) {
+        close(lfd);
+        goto fail;
+      }
+      got = readlinkat(lfd, "", target, sizeof(target) - 1);
+      close(lfd);
+      if (got <= 0 || ++links > 40)
+        goto fail;
+      target[got] = '\0';
+      if (who == shared || (link_st.st_uid != 0 && link_st.st_uid != who) ||
+          (st.st_dev != root_st.st_dev && st.st_dev != qdir_st.st_dev)) {
+        err = refused;
+        goto fail;
+      }
+      redirected = redirected || who != 0;
+      n = snprintf(joined, sizeof(joined), "%s/%s", target, left);
+      if (n < 0 || (size_t)n >= sizeof(joined))
+        goto fail;
+      strcpy(left, joined);
+      if (target[0] != '/')
+        continue;
+      next = open("/", flags | O_DIRECTORY);
+    }
+    if (next < 0)
+      goto fail;
+    close(cur);
+    cur = next;
+  }
+
+  if (redirected && (who == shared || st.st_uid != who)) {
+    err = refused;
+    goto fail;
+  }
+  *out = cur;
+  return NULL;
+
+fail:
+  close(cur);
+  return err;
+}
+
 static void cmd_quarantine_restore(int fd, const char *id) {
   /* PATH_MAX*2 headroom: `quarantine_dir` and `id` are each bounded to
    * well under PATH_MAX at runtime (quarantine_id_valid() checked
@@ -5129,6 +5331,8 @@ static void cmd_quarantine_restore(int fd, const char *id) {
    * multi-component path buffers. */
   char dest[PATH_MAX * 2], meta_path[PATH_MAX * 2 + 8];
   struct quarantine_meta meta;
+  char parent[PATH_MAX];
+  const char *base, *err;
   struct stat st;
 
   if (!quarantine_id_valid(id)) {
@@ -5172,6 +5376,7 @@ static void cmd_quarantine_restore(int fd, const char *id) {
      * created, never a symlink planted at a predicted id. The fstat() +
      * S_ISREG check below is the second half of the same guard. */
     int qfd = open(dest, O_RDONLY | O_NOFOLLOW);
+    int pfd;
 
     if (qfd < 0) {
       send_err(fd, "quarantined file not found");
@@ -5184,17 +5389,31 @@ static void cmd_quarantine_restore(int fd, const char *id) {
       return;
     }
 
+    /* Every later step goes through pfd, never the path again. */
+    base = strrchr(meta.original_path, '/');
+    base = base ? base + 1 : meta.original_path;
+    snprintf(parent, sizeof(parent), "%.*s",
+             (int)(base - meta.original_path), meta.original_path);
+    err = open_restore_dir(parent, &pfd);
+    if (err) {
+      close(qfd);
+      send_err(fd, err);
+      return;
+    }
+
     /* No clobbering - if something already occupies the original path,
      * refuse rather than guess. Documented, narrow limitation: extend
      * later with an explicit alternate-destination argument if this
      * turns out to matter in practice. */
-    if (lstat(meta.original_path, &st) == 0) {
+    if (fstatat(pfd, base, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+      close(pfd);
       close(qfd);
       send_err(fd, "original path is occupied - move or remove it first");
       return;
     }
 
     if (fchmod(qfd, meta.original_mode) != 0) {
+      close(pfd);
       close(qfd);
       send_err(fd, "chmod failed");
       return;
@@ -5216,8 +5435,8 @@ static void cmd_quarantine_restore(int fd, const char *id) {
               "will be restored under avd's own uid/gid instead)\n",
               dest, strerror(errno));
 
-    /* RENAME_NOREPLACE: close the lstat()-then-rename() TOCTOU window
-     * above. The lstat() check is only advisory - something can occupy
+    /* RENAME_NOREPLACE: close the fstatat()-then-rename() TOCTOU window
+     * above. The fstatat() check is only advisory - something can occupy
      * meta.original_path between it and here - and a plain rename()
      * would silently clobber that occupant. renameat2() with
      * RENAME_NOREPLACE makes the kernel refuse (EEXIST) instead, so a
@@ -5226,9 +5445,9 @@ static void cmd_quarantine_restore(int fd, const char *id) {
      * below so any surviving hard link to the inode cannot be reached
      * with the restored permissions, while keeping the quarantine entry
      * and .meta in place for manual recovery. */
-    if (renameat2(AT_FDCWD, dest, AT_FDCWD, meta.original_path,
-                  RENAME_NOREPLACE) != 0) {
+    if (renameat2(AT_FDCWD, dest, pfd, base, RENAME_NOREPLACE) != 0) {
       int saved_errno = errno;
+      close(pfd);
       if (fchmod(qfd, 0000) != 0)
         fprintf(stderr, "avd: quarantine restore: could not re-lock \"%s\": %s\n", dest, strerror(errno));
       close(qfd);
@@ -5239,6 +5458,7 @@ static void cmd_quarantine_restore(int fd, const char *id) {
                     "/var/lib/av-quarantine manually)");
       return;
     }
+    close(pfd);
     close(qfd);
   }
 
@@ -5960,6 +6180,27 @@ static int parse_tunable_env(const char *env_name, int default_val,
   return (int)parsed;
 }
 
+/* The scan pool size when AVD_SCAN_THREADS is unset or invalid - see
+ * AVD_SCAN_THREADS_DEFAULT. Uses the affinity mask rather than the number of
+ * online CPUs, so a cpuset or CPUAffinity= in the unit is respected. A CPU
+ * time quota (CPUQuota=) is not visible here; set AVD_SCAN_THREADS then. */
+static int default_scan_threads(void) {
+  cpu_set_t set;
+  long cpus;
+
+  /* Fails with EINVAL if the kernel's mask is larger than cpu_set_t. */
+  if (sched_getaffinity(0, sizeof(set), &set) == 0)
+    cpus = CPU_COUNT(&set);
+  else
+    cpus = sysconf(_SC_NPROCESSORS_ONLN);
+
+  if (cpus < AVD_SCAN_THREADS_DEFAULT_MIN)
+    return AVD_SCAN_THREADS_DEFAULT_MIN;
+  if (cpus > AVD_SCAN_THREADS_DEFAULT)
+    return AVD_SCAN_THREADS_DEFAULT;
+  return (int)cpus;
+}
+
 int main(int argc, char **argv) {
   int exit_status = 0;
   const char *rules_dir = DEFAULT_RULES_DIR;
@@ -6023,7 +6264,7 @@ int main(int argc, char **argv) {
    * break for existing callers (systemd unit, scripts) to trip over
    * than an opt-in env var. */
   avd_scan_threads = parse_tunable_env("AVD_SCAN_THREADS",
-                                       AVD_SCAN_THREADS_DEFAULT,
+                                       default_scan_threads(),
                                        AVD_SCAN_THREADS_MIN,
                                        AVD_SCAN_THREADS_MAX);
   avd_scan_queue_max = parse_tunable_env("AVD_SCAN_QUEUE_MAX",
