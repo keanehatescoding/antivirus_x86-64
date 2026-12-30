@@ -238,11 +238,11 @@ static bool path_is_pseudo_fs(const char *path) {
 /* Cache/journal/wal/shm paths (see excluded_path_cache_substrings and
  * excluded_path_suffixes above) are noise ONLY for the volume-based
  * rapid-write/rapid-rename counters - they must NOT exempt a path from
- * path_is_sensitive(). A path like ~/.cache/staged is trivially attacker-
- * controlled; folding this into the same check that also skips the
+ * av_behavior_classify_path(). A path like ~/.cache/staged is trivially
+ * attacker-controlled; folding this into the same check that also skips the
  * sensitive-path test let a rename such as
  * `mv ~/.cache/staged ~/.ssh/authorized_keys` bypass detection entirely
- * via the old-path cache match. Callers must run path_is_sensitive()
+ * via the old-path cache match. Callers must run av_behavior_classify_path()
  * unconditionally and use this function only to gate the rapid-write
  * heuristics. */
 static bool path_is_rapid_write_noise(const char *path) {
@@ -265,59 +265,45 @@ static bool path_is_rapid_write_noise(const char *path) {
   return false;
 }
 
-/* Substring match against these flags the corresponding heuristic.
- * Deliberately simple (no regex/glob) to keep this fully atomic-safe
- * if ever needed in a tighter path later, and easy to reason about.
+/* Paths a write, delete or rename is judged against, in three groups. See
+ * av_behavior_classify_path() for how they combine.
  *
- * Identity credentials and their direct analogues live here: password
- * databases, group/sudo policy, user and host SSH keys, GnuPG private
- * keys, and long-lived cloud/cluster credentials. The trailing-slash
- * entries ("/.ssh/", "/.gnupg/", ...) are deliberately bare substrings
- * so they match under any home directory. Entries WITHOUT a trailing
- * slash rely on path_has_bounded_substring() below, which requires a
- * '/' or end-of-string right after the match - so the shadow(5) backup
- * copies ("/etc/shadow-", "/etc/passwd-", "/etc/gshadow-") and
- * "/etc/gshadow" need their own explicit entries: the base needles
- * alone would NOT match them (a trailing '-' is neither '/' nor
- * end-of-string). Same reason "/etc/sudoers" does not cover
- * "/etc/sudoers.d/" - that directory wants prefix matching and lives
- * in sensitive_path_prefixes[] instead. */
-static const char *const sensitive_path_substrings[] = {
-    "/etc/passwd",
-    "/etc/passwd-",
-    "/etc/shadow",
-    "/etc/shadow-",
-    "/etc/gshadow",
-    "/etc/gshadow-",
-    "/etc/sudoers",
-    "/.ssh/",
-    "/.gnupg/",
-    "/.aws/",
-    "/.kube/",
-    "/.config/gcloud/",
+ * sensitive_etc_files: the account databases and sudo policy. The real file
+ * (the path starts with the entry) is AV_PATH_KILL. The same name under
+ * another directory is only AV_PATH_LOG: initramfs, image and chroot
+ * builders write their own copies, e.g. /tmp/mkinitcpio.XXXX/root/etc/passwd,
+ * and killing those left /boot without an initramfs. Both match whole path
+ * components only (path_has_bounded_substring()), so the shadow(5) backup
+ * copies need their own entries. */
+static const char *const sensitive_etc_files[] = {
+    "/etc/passwd",  "/etc/passwd-",  "/etc/shadow",  "/etc/shadow-",
+    "/etc/gshadow", "/etc/gshadow-", "/etc/sudoers",
 };
-#define NUM_SENSITIVE_SUBSTRINGS ARRAY_SIZE(sensitive_path_substrings)
 
-/* Prefix match, not substring - "/boot/" as a bare substring flagged
- * any path containing a directory literally named "boot" anywhere
- * (Quasar/other web-framework src/boot/ directories, u-boot project
- * trees, etc.), which is a common legitimate directory name and not
- * remotely the same thing as the actual /boot filesystem. Unlike
- * /etc/passwd, /etc/shadow, and /.ssh/ - specific enough that a
- * substring match rarely fires outside the real path - "boot" alone
- * needed the same anchored-prefix treatment path_is_pseudo_fs() above
- * already uses for excluded_path_prefixes[]. "/etc/sudoers.d/" and
- * "/etc/ssh/" join this list for the same reason: the former must not
- * depend on the "/etc/sudoers" substring (whose bounded match rejects
- * the '.' in "sudoers.d"), and the latter is host-key material at a
- * fixed absolute location, distinct from the per-user "/.ssh/"
- * substring entry. */
+/* Per-user credentials: SSH and GnuPG keys, long-lived cloud and cluster
+ * credentials. Bare substrings so they match under any home directory.
+ * Always AV_PATH_KILL. */
+static const char *const sensitive_path_substrings[] = {
+    "/.ssh/", "/.gnupg/", "/.aws/", "/.kube/", "/.config/gcloud/",
+};
+
+/* Prefix match, not substring: "boot" is a common directory name in source
+ * trees, and "/etc/sudoers.d/" is not covered by the bounded "/etc/sudoers"
+ * match above. */
 static const char *const sensitive_path_prefixes[] = {
-    "/boot/",
     "/etc/sudoers.d/",
+};
+
+/* Directories package updates routinely write, delete and rename in:
+ * kernels, initramfs images and boot loaders, and the OpenSSH package's
+ * configuration. AV_PATH_LOG. Killing here hit the package manager and the
+ * install/rm/cp helpers its hooks run, which left machines without a
+ * bootable kernel or without ssh. The trust list cannot cover this: those
+ * helpers are the same binaries everything else uses. */
+static const char *const log_only_path_prefixes[] = {
+    "/boot/",
     "/etc/ssh/",
 };
-#define NUM_SENSITIVE_PREFIXES ARRAY_SIZE(sensitive_path_prefixes)
 
 struct av_behavior_entry {
   struct hlist_node node;
@@ -1659,7 +1645,7 @@ static struct av_behavior_entry *get_or_create_entry(pid_t pid) {
 /* strstr() alone treats "/etc/passwd" as a substring match against
  * "/etc/passwd.bak", "/etc/passwd.new", or any other .../etc/passwd*
  * path - not just the real file. Since this feeds a heuristic that
- * can get a process killed (path_is_sensitive() below, via
+ * can get a process killed (av_behavior_classify_path() below, via
  * av_behavior_check_openat_preclassified()/_unlink()/_rename()), a
  * backup/staging file with the real name as a prefix shouldn't count as touching
  * the sensitive path itself. Requires a '/' or end-of-string right
@@ -1681,21 +1667,46 @@ static bool path_has_bounded_substring(const char *path, const char *needle) {
   return false;
 }
 
-static bool path_is_sensitive(const char *path) {
+static bool path_has_prefix_in(const char *path, const char *const *list,
+                               size_t n) {
   size_t i;
 
-  for (i = 0; i < NUM_SENSITIVE_PREFIXES; i++) {
-    size_t len = strlen(sensitive_path_prefixes[i]);
-
-    if (!strncmp(path, sensitive_path_prefixes[i], len))
-      return true;
-  }
-
-  for (i = 0; i < NUM_SENSITIVE_SUBSTRINGS; i++) {
-    if (path_has_bounded_substring(path, sensitive_path_substrings[i]))
+  for (i = 0; i < n; i++) {
+    if (!strncmp(path, list[i], strlen(list[i])))
       return true;
   }
   return false;
+}
+
+enum av_path_class av_behavior_classify_path(const char *path) {
+  enum av_path_class cls = AV_PATH_NORMAL;
+  size_t i;
+
+  /* Every AV_PATH_KILL rule is tried before settling for AV_PATH_LOG, so a
+   * path matching both (/boot/x/.ssh/id) is still a kill. */
+  if (path_has_prefix_in(path, sensitive_path_prefixes,
+                         ARRAY_SIZE(sensitive_path_prefixes)))
+    return AV_PATH_KILL;
+
+  for (i = 0; i < ARRAY_SIZE(sensitive_path_substrings); i++) {
+    if (path_has_bounded_substring(path, sensitive_path_substrings[i]))
+      return AV_PATH_KILL;
+  }
+
+  for (i = 0; i < ARRAY_SIZE(sensitive_etc_files); i++) {
+    size_t len = strlen(sensitive_etc_files[i]);
+
+    if (!strncmp(path, sensitive_etc_files[i], len) &&
+        (path[len] == '\0' || path[len] == '/'))
+      return AV_PATH_KILL;
+    if (path_has_bounded_substring(path, sensitive_etc_files[i]))
+      cls = AV_PATH_LOG;
+  }
+
+  if (path_has_prefix_in(path, log_only_path_prefixes,
+                         ARRAY_SIZE(log_only_path_prefixes)))
+    cls = AV_PATH_LOG;
+  return cls;
 }
 
 static const char *path_basename(const char *path) {
@@ -1829,6 +1840,18 @@ static bool kill_target(struct pid *target_pid, const char *path,
 static void kill_with_reason(struct pid *target_pid, const char *path,
                              const char *reason) {
   kill_target(target_pid, path, reason, false);
+}
+
+/* AV_PATH_LOG: record the access and let the process go on. Rate limited,
+ * since nothing stops the process from repeating it. */
+static void log_sensitive(struct pid *target_pid, const char *path,
+                          const char *reason) {
+  char *esc_path = av_log_escape(path, GFP_KERNEL);
+
+  pr_warn_ratelimited("kernel-av: event=detected action=log type=behavioral "
+                      "path=\"%s\" reason=\"%s\" pid=%d\n",
+                      av_log_str(esc_path), reason, pid_nr(target_pid));
+  kfree(esc_path);
 }
 
 /* Periodic sweep: reclaims behavior_table entries for processes that
@@ -1983,10 +2006,6 @@ void av_behavior_record_exec(pid_t pid, const char *path,
   mutex_unlock(&behavior_lock);
 }
 
-bool av_behavior_path_is_sensitive(const char *path) {
-  return path_is_sensitive(path);
-}
-
 bool av_behavior_path_is_pseudo_fs(const char *path) {
   return path_is_pseudo_fs(path);
 }
@@ -2063,8 +2082,9 @@ static void entry_begin_incarnation(struct av_behavior_entry *e, u64 cookie) {
 
 static void av_behavior_check_openat_common(
     pid_t pid, const char *path, int flags, struct pid *target_pid,
-    bool sensitive, bool pseudo, bool noise, u32 path_hash, bool created,
-    u64 unlink_identity, u64 unlink_observed_ns, u64 process_cookie,
+    enum av_path_class cls, bool pseudo, bool noise, u32 path_hash,
+    bool created, u64 unlink_identity, u64 unlink_observed_ns,
+    u64 process_cookie,
     u64 observed_ns, unsigned long observed) {
   struct av_behavior_entry *e;
   bool rapid = false;
@@ -2173,7 +2193,11 @@ static void av_behavior_check_openat_common(
   }
   mutex_unlock(&behavior_lock);
 
-  if (sensitive)
+  /* A log-only path still counts toward the volume heuristics below. */
+  if (cls == AV_PATH_LOG)
+    log_sensitive(target_pid, path, "write-intent open of sensitive path");
+
+  if (cls == AV_PATH_KILL)
     kill_with_reason(target_pid, path, "write-intent open of sensitive path");
   else if (recreate)
     kill_with_reason(
@@ -2186,20 +2210,26 @@ static void av_behavior_check_openat_common(
 
 void av_behavior_check_openat_preclassified(
     pid_t pid, const char *path, int flags, struct pid *target_pid,
-    bool sensitive, bool pseudo, bool noise, u32 path_hash, bool created,
-    u64 unlink_identity, u64 unlink_observed_ns, u64 process_cookie,
+    enum av_path_class cls, bool pseudo, bool noise, u32 path_hash,
+    bool created, u64 unlink_identity, u64 unlink_observed_ns,
+    u64 process_cookie,
     u64 observed_ns, unsigned long observed) {
-  av_behavior_check_openat_common(pid, path, flags, target_pid, sensitive,
+  av_behavior_check_openat_common(pid, path, flags, target_pid, cls,
                                   pseudo, noise, path_hash, created,
                                   unlink_identity, unlink_observed_ns,
                                   process_cookie, observed_ns, observed);
 }
 
 void av_behavior_check_unlink(const char *path, struct pid *target_pid) {
+  enum av_path_class cls;
+
   if (path_is_pseudo_fs(path))
     return;
-  if (path_is_sensitive(path))
+  cls = av_behavior_classify_path(path);
+  if (cls == AV_PATH_KILL)
     kill_with_reason(target_pid, path, "deletion of sensitive path");
+  else if (cls == AV_PATH_LOG)
+    log_sensitive(target_pid, path, "deletion of sensitive path");
 }
 
 /* ---- exec identity: the self-delete heuristic (#230) ----
@@ -2697,7 +2727,7 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
                               const char *newpath, struct pid *target_pid,
                               u64 process_cookie) {
   struct av_behavior_entry *e;
-  bool sensitive;
+  enum av_path_class cls;
   bool rapid = false;
 
   /* Sensitive-path check applies to either end - renaming FROM a
@@ -2710,7 +2740,8 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
    * detection of the genuinely sensitive newpath just because oldpath
    * happened to match /dev/ - the two paths are independent, and a
    * pseudo-fs match on one end says nothing about the other end. */
-  sensitive = path_is_sensitive(oldpath) || path_is_sensitive(newpath);
+  cls = max(av_behavior_classify_path(oldpath),
+            av_behavior_classify_path(newpath));
 
   /* Pseudo-filesystem/device paths never count toward the volume-based
    * heuristic - same reasoning as av_behavior_check_openat_preclassified.
@@ -2743,7 +2774,11 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
     mutex_unlock(&behavior_lock);
   }
 
-  if (sensitive)
+  /* A log-only path still counts toward the rename heuristic below. */
+  if (cls == AV_PATH_LOG)
+    log_sensitive(target_pid, newpath, "rename involving sensitive path");
+
+  if (cls == AV_PATH_KILL)
     kill_with_reason(target_pid, newpath, "rename involving sensitive path");
   else if (rapid)
     kill_with_reason(

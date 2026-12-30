@@ -783,7 +783,7 @@ static void resolve_absolute_path(const char *path, const struct path *base,
      * resolved dentry instead - see struct av_exec_ident in
      * behavior.c.)
      *
-     * Known, accepted tradeoff: path_is_sensitive() in behavior.c
+     * Known, accepted tradeoff: av_behavior_classify_path() in behavior.c
      * also runs against this output, and its "/boot/" prefix check
      * (and, in practice, its "/etc/passwd"-shaped substring checks
      * too, whenever the sensitive directory context lived in `dirpath`
@@ -1882,8 +1882,8 @@ struct av_fileopen_obs {
   const struct file *file; /* borrowed; valid only until probed fn returns */
   pid_t pid;
   int flags;
-  bool sensitive;
-  bool sensitive_known;
+  enum av_path_class cls;
+  bool cls_known;
   bool pseudo;
   bool noise;
   bool created; /* FMODE_CREATED at entry; consumed by #263's split */
@@ -1912,13 +1912,13 @@ struct av_fileopen_work {
   struct pid *target_pid;
   pid_t pid; /* tgid, not thread id - behavior.c keys by thread group */
   int flags;
-  bool sensitive; /* verdict from the entry-rendered path */
+  enum av_path_class cls; /* verdict from the entry-rendered path */
   /* Entry rendering can fail (GFP_ATOMIC kmalloc or d_path() error). In
-   * that case sensitive is not a real "no" verdict but "unknown", and the
-   * worker must not treat it as non-sensitive - see av_fileopen_work_fn().
+   * that case cls is not a real "no" verdict but "unknown", and the
+   * worker must not treat it as AV_PATH_NORMAL - see av_fileopen_work_fn().
    * pseudo/noise have a safe default (false = "not excluded") and need no
    * such flag. */
-  bool sensitive_known;
+  bool cls_known;
   bool pseudo;
   bool noise;
   /* Created-vs-existing input for the #256 split in behavior.c:
@@ -1941,7 +1941,7 @@ static void av_fileopen_work_fn(struct work_struct *w) {
   char *buf = kmalloc(PATH_MAX, GFP_KERNEL);
   const char *abs_path = NULL;
   bool render_ok = false;
-  bool sensitive;
+  enum av_path_class cls;
   char fallback[128];
 
   if (buf) {
@@ -1963,8 +1963,8 @@ static void av_fileopen_work_fn(struct work_struct *w) {
     abs_path = fallback;
   }
 
-  if (fw->sensitive_known) {
-    sensitive = fw->sensitive;
+  if (fw->cls_known) {
+    cls = fw->cls;
   } else {
     /* The entry handler could not render the path, so it has no policy
      * verdict to freeze. "unknown" must not silently become "not
@@ -1972,14 +1972,14 @@ static void av_fileopen_work_fn(struct work_struct *w) {
      * failed would otherwise escape the sensitive-path check. Classify
      * from the late render when it worked (best available information),
      * and fail closed otherwise so the check still runs. */
-    sensitive = render_ok ? av_behavior_path_is_sensitive(abs_path) : true;
+    cls = render_ok ? av_behavior_classify_path(abs_path) : AV_PATH_KILL;
   }
   /* 'pseudo' and 'noise' are the entry-time decisions: reapplying either
    * exclusion to a worker-rendered path would drop a chrooted
    * /etc/passwd (rendered under /dev/) or turn /documents/fN into a
    * fake cache path under /.cache/rootfs/. */
   av_behavior_check_openat_preclassified(fw->pid, abs_path, fw->flags,
-                                         fw->target_pid, sensitive,
+                                         fw->target_pid, cls,
                                          fw->pseudo, fw->noise,
                                          fw->path_hash, fw->created,
                                          fw->unlink_identity,
@@ -2120,7 +2120,7 @@ static int entry_file_open(struct kretprobe_instance *ri,
         entry_path = NULL;
     }
     if (entry_path) {
-      obs->sensitive = av_behavior_path_is_sensitive(entry_path);
+      obs->cls = av_behavior_classify_path(entry_path);
       obs->pseudo = av_behavior_path_is_pseudo_fs(entry_path);
       obs->noise = av_behavior_path_is_rapid_write_noise(entry_path);
       /* The counting key must be the observed pathname: a worker that
@@ -2137,7 +2137,7 @@ static int entry_file_open(struct kretprobe_instance *ri,
       snprintf(fallback, sizeof(fallback), "<unresolved:%d:%p>",
                task_tgid_nr(current), path->dentry);
       obs->path_hash = av_behavior_path_hash(fallback);
-      /* 'sensitive' is unknown, not a real "no" verdict: the worker must
+      /* 'cls' is unknown, not a real "no" verdict: the worker must
        * reclassify from its own render or fail closed. The same applies
        * to the two exclusions: kretprobe instances are recycled, so a
        * stale pseudo=true from a previous open would skip BOTH heuristics
@@ -2145,11 +2145,11 @@ static int entry_file_open(struct kretprobe_instance *ri,
        * even when the worker renders this path successfully. When the
        * render succeeded above, keep the entry-time exclusions (the
        * worker's root may give a different, misleading pathname). */
-      obs->sensitive = false;
+      obs->cls = AV_PATH_NORMAL;
       obs->pseudo = false;
       obs->noise = false;
     }
-    obs->sensitive_known = (entry_path != NULL);
+    obs->cls_known = (entry_path != NULL);
     kfree(buf);
   }
 
@@ -2294,8 +2294,8 @@ static int exit_file_open(struct kretprobe_instance *ri,
   fw->target_pid = get_task_pid(current, PIDTYPE_PID);
   fw->pid = obs->pid;
   fw->flags = obs->flags;
-  fw->sensitive = obs->sensitive;
-  fw->sensitive_known = obs->sensitive_known;
+  fw->cls = obs->cls;
+  fw->cls_known = obs->cls_known;
   fw->pseudo = obs->pseudo;
   fw->noise = obs->noise;
   /* FMODE_CREATED is visible at entry for security_file_open()/vfs_open(),

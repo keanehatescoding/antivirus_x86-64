@@ -84,12 +84,20 @@ void av_behavior_record_exec(pid_t pid, const char *path,
                               const struct dentry *dentry,
                               const char *sha256_hex, u64 start_time);
 
+/* What a write, delete or rename on a path leads to. Ordered: of two paths
+ * (a rename), the higher value decides. */
+enum av_path_class {
+  AV_PATH_NORMAL = 0,
+  AV_PATH_LOG,  /* logged with action=log, the process goes on */
+  AV_PATH_KILL, /* logged and the process is killed */
+};
+
 /* Classifications exposed for the write-intent open kretprobe. It renders
  * the kernel's pathname in its kretprobe entry handler and freezes all
  * three verdicts there: deferring the decision lets another thread rename
  * an ancestor (e.g. .ssh -> stash) before the worker runs, which would
  * hide the write that was observed. */
-bool av_behavior_path_is_sensitive(const char *path);
+enum av_path_class av_behavior_classify_path(const char *path);
 bool av_behavior_path_is_pseudo_fs(const char *path);
 bool av_behavior_path_is_rapid_write_noise(const char *path);
 u32 av_behavior_path_hash(const char *path);
@@ -159,13 +167,14 @@ u64 av_behavior_unlink_observation_lookup(pid_t pid, u64 process_cookie,
  * the FMODE_CREATED bit. `pid` is the tgid. */
 void av_behavior_check_openat_preclassified(
     pid_t pid, const char *path, int flags, struct pid *target_pid,
-    bool sensitive, bool pseudo, bool noise, u32 path_hash, bool created,
-    u64 unlink_identity, u64 unlink_observed_ns, u64 process_cookie,
+    enum av_path_class cls, bool pseudo, bool noise, u32 path_hash,
+    bool created, u64 unlink_identity, u64 unlink_observed_ns,
+    u64 process_cookie,
     u64 observed_ns, unsigned long observed);
 
 /* Called from the unlink/unlinkat work handler. Kills target_pid if
- * `path` (the normalized absolute target) is on the sensitive-path
- * list. Trust status does NOT exempt this check. The unlink-then-
+ * `path` (the normalized absolute target) is AV_PATH_KILL, only logs if it
+ * is AV_PATH_LOG. Trust status does NOT exempt this check. The unlink-then-
  * recreate evidence is NOT recorded here: it is captured synchronously
  * in the inode-level probe, see av_behavior_note_unlink_observed().
  * The self-delete heuristic is not here either: it is decided on the
