@@ -219,10 +219,14 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
  * initializes/validates the entry's incarnation (see
  * entry_begin_incarnation in behavior.c) so rename activity recorded
  * before the first exec/open is preserved, and a deferred worker from
- * a previous incarnation of the pid cannot record into the entry. */
+ * a previous incarnation of the pid cannot record into the entry.
+ * `old_outside`/`new_outside` are the same names as seen from outside the
+ * caller's chroot(), or NULL; they are used for the sensitive-path check
+ * only. */
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
-                               const char *newpath, struct pid *target_pid,
-                               u64 process_cookie);
+                              const char *newpath, const char *old_outside,
+                              const char *new_outside, struct pid *target_pid,
+                              u64 process_cookie);
 
 /* #263: log-only accounting for a rename that replaced an EXISTING regular
  * file. Called from the work item queued by the security_inode_rename kprobe

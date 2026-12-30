@@ -166,6 +166,8 @@ jobs:
           # io_uring and 32-bit system calls.
           ./scripts/config --enable CONFIG_IO_URING
           ./scripts/config --enable CONFIG_IA32_EMULATION
+          # ... and mq_unlink() checks av.ko's dead-hook report.
+          ./scripts/config --enable CONFIG_POSIX_MQUEUE
           ./scripts/config --enable CONFIG_BLK_DEV_INITRD
           ./scripts/config --enable CONFIG_DEVTMPFS
           ./scripts/config --enable CONFIG_DEVTMPFS_MOUNT

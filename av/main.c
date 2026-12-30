@@ -592,17 +592,44 @@ module_param_cb(av_path_rename_hits, &av_path_hits_ops, &av_path_rename_hits,
 MODULE_PARM_DESC(av_path_rename_hits,
                  "security_path_rename kprobe hits since load (read-only; zero after a known rename means the probe is dead on this kernel)");
 
+/* Whether current is in a system call that cannot have reached the inode
+ * hook without passing the path hook first. The inode hook alone proves
+ * nothing: mq_unlink() and overlayfs reach it without the path hook, but
+ * under other system calls (overlayfs renames a directory into place when it
+ * copies it up, and a whiteout when a lower file is unlinked).
+ * unlinkat(AT_REMOVEDIR) is left out because overlayfs can unlink whiteouts
+ * while it removes a directory.
+ * 32-bit calls have other numbers and are not counted, nor is io_uring. */
+static bool av_in_unlink_syscall(void) {
+  const struct pt_regs *regs = task_pt_regs(current);
+
+  if (in_ia32_syscall())
+    return false;
+  return regs->orig_ax == __NR_unlink ||
+         (regs->orig_ax == __NR_unlinkat && !(regs->dx & AT_REMOVEDIR));
+}
+
+static bool av_in_rename_syscall(void) {
+  const struct pt_regs *regs = task_pt_regs(current);
+
+  if (in_ia32_syscall())
+    return false;
+  return regs->orig_ax == __NR_rename || regs->orig_ax == __NR_renameat ||
+         regs->orig_ax == __NR_renameat2;
+}
+
 /* Called from the matching security_inode_*() probe, which runs after the
- * path hook in every unlink and rename a process asks for. If a number of
- * those arrive while the path probe has never fired, it is dead on this
- * kernel: say so once, since nothing else would. More than one, because a
- * few callers (mq_unlink(), stacked filesystems) reach the inode hook
- * alone. This cannot help if the inode hook is inlined away as well; the
- * counters above still show it. */
+ * path hook in every unlink and rename system call. If a number of those
+ * calls arrive while the path probe has never fired, it is dead on this
+ * kernel: say so once, since nothing else would. More than one, because
+ * calls already past the path hook when its probe was registered arrive
+ * here unmatched. This cannot help if the inode hook is inlined away as
+ * well; the counters above still show it. */
 #define AV_PATH_HOOK_DEAD_AFTER 16
 static void av_path_hook_check(const atomic_t *path_hits, atomic_t *unmatched,
-                               const char *sym) {
-  if (likely(atomic_read(path_hits)) || (current->flags & PF_KTHREAD))
+                               bool (*in_syscall)(void), const char *sym) {
+  if (likely(atomic_read(path_hits)) || (current->flags & PF_KTHREAD) ||
+      !in_syscall())
     return;
   if (atomic_inc_return(unmatched) == AV_PATH_HOOK_DEAD_AFTER)
     pr_err("kernel-av: %s hook registered but never fires on this kernel; "
@@ -1562,7 +1589,8 @@ static int handler_pre_inode_unlink(struct kprobe *p, struct pt_regs *regs) {
       (const struct inode *)regs_get_kernel_argument(regs, 0);
   struct dentry *dentry = (struct dentry *)regs_get_kernel_argument(regs, 1);
 
-  av_path_hook_check(&av_path_unlink_hits, &unmatched, "security_path_unlink");
+  av_path_hook_check(&av_path_unlink_hits, &unmatched, av_in_unlink_syscall,
+                     "security_path_unlink");
   if (dentry) {
     schedule_selfdel_work(dir, dentry, false);
     /* #266: record the unlink observation HERE, synchronously, on the
@@ -1667,7 +1695,8 @@ static int handler_pre_inode_rename(struct kprobe *p, struct pt_regs *regs) {
   unsigned int flags = (unsigned int)regs_get_kernel_argument(regs, 4);
 
   atomic_inc(&av_inode_rename_hits);
-  av_path_hook_check(&av_path_rename_hits, &unmatched, "security_path_rename");
+  av_path_hook_check(&av_path_rename_hits, &unmatched, av_in_rename_syscall,
+                     "security_path_rename");
   if (!new_dentry || (flags & RENAME_EXCHANGE) || !d_is_positive(new_dentry))
     return 0;
   schedule_selfdel_work(new_dir, new_dentry, true);
@@ -2624,27 +2653,23 @@ struct av_rename_work {
 
 static void av_rename_work_fn(struct work_struct *w) {
   struct av_rename_work *rw = container_of(w, struct av_rename_work, work);
+  char *old_late = NULL;
+  char *new_late = NULL;
 
   if (rw->late) {
-    if (!av_behavior_path_is_sensitive(rw->oldpath) &&
-        !av_behavior_path_is_sensitive(rw->newpath)) {
-      char *old_late = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
-      char *new_late = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
-
-      if (old_late && new_late) {
-        av_render_late(&rw->old_dir, rw->oldpath, old_late);
-        av_render_late(&rw->new_dir, rw->newpath, new_late);
-        strscpy(rw->oldpath, old_late, sizeof(rw->oldpath));
-        strscpy(rw->newpath, new_late, sizeof(rw->newpath));
-      }
-      kfree(new_late);
-      kfree(old_late);
-    }
+    old_late = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
+    new_late = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
+    if (old_late)
+      av_render_late(&rw->old_dir, rw->oldpath, old_late);
+    if (new_late)
+      av_render_late(&rw->new_dir, rw->newpath, new_late);
     path_put(&rw->old_dir);
     path_put(&rw->new_dir);
   }
-  av_behavior_check_rename(rw->pid, rw->oldpath, rw->newpath, rw->target_pid,
-                           rw->process_cookie);
+  av_behavior_check_rename(rw->pid, rw->oldpath, rw->newpath, old_late,
+                           new_late, rw->target_pid, rw->process_cookie);
+  kfree(new_late);
+  kfree(old_late);
 
   put_pid(rw->target_pid);
   kfree(rw);

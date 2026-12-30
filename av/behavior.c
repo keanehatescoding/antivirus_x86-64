@@ -2694,9 +2694,11 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
 }
 
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
-                              const char *newpath, struct pid *target_pid,
+                              const char *newpath, const char *old_outside,
+                              const char *new_outside, struct pid *target_pid,
                               u64 process_cookie) {
   struct av_behavior_entry *e;
+  const char *logged = newpath;
   bool sensitive;
   bool rapid = false;
 
@@ -2711,6 +2713,16 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
    * happened to match /dev/ - the two paths are independent, and a
    * pseudo-fs match on one end says nothing about the other end. */
   sensitive = path_is_sensitive(oldpath) || path_is_sensitive(newpath);
+
+  /* The names seen from outside a chroot count for this check only. The
+   * exclusions below must not see them: a chroot under a "/.cache/"
+   * directory would exempt every rename made inside it. */
+  if (!sensitive && ((old_outside && path_is_sensitive(old_outside)) ||
+                     (new_outside && path_is_sensitive(new_outside)))) {
+    sensitive = true;
+    if (new_outside)
+      logged = new_outside;
+  }
 
   /* Pseudo-filesystem/device paths never count toward the volume-based
    * heuristic - same reasoning as av_behavior_check_openat_preclassified.
@@ -2744,7 +2756,7 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
   }
 
   if (sensitive)
-    kill_with_reason(target_pid, newpath, "rename involving sensitive path");
+    kill_with_reason(target_pid, logged, "rename involving sensitive path");
   else if (rapid)
     kill_with_reason(
         target_pid, newpath,

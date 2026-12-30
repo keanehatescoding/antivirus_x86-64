@@ -35,7 +35,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/io_uring.h>
 #include <linux/reboot.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -50,6 +49,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+/* After <sys/mount.h>: it defines the MS_* flags as macros, which breaks
+ * the enum in older glibc versions of that header. */
+#include <linux/io_uring.h>
 
 #define EICAR                                                                \
   "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
@@ -593,6 +595,73 @@ static int finish_route_case(const struct route_case *c, pid_t pid) {
   return 0;
 }
 
+/* mq_unlink() reaches security_inode_unlink() without security_path_unlink().
+ * Before the first real unlink, that must not make av.ko report the path hook
+ * as dead. Run right after the module is loaded; returns nonzero on failure. */
+static int check_no_false_dead_hook(void) {
+  int i;
+
+  for (i = 0; i < 40; i++) {
+    long fd = syscall(SYS_mq_open, "avq", O_CREAT | O_RDWR, 0600, NULL);
+
+    if (fd < 0)
+      die("mq_open (CONFIG_POSIX_MQUEUE)");
+    close((int)fd);
+    if (syscall(SYS_mq_unlink, "avq") != 0)
+      die("mq_unlink");
+  }
+  if (strstr(read_kernel_log(), "never fires")) {
+    outmsg("QEMU_TEST: FAIL: mq_unlink() alone made av.ko report a path hook "
+           "as dead\n");
+    return 1;
+  }
+  return 0;
+}
+
+/* An extension-append rename burst from a chroot whose root lies under a
+ * "/.cache/" directory. Cache paths are exempt from the burst counter, but
+ * the caller's own names have no such part, so it must be killed. */
+static int check_chroot_rename_burst(void) {
+#define BURST_ROOT "/tmp/.cache/rootfs"
+  enum { BURST = 150 };
+  char from[64], to[64], needle[128];
+  int i, code, sig;
+  pid_t pid;
+
+  if ((mkdir("/tmp/.cache", 0755) != 0 && errno != EEXIST) ||
+      (mkdir(BURST_ROOT, 0755) != 0 && errno != EEXIST))
+    die("mkdir " BURST_ROOT);
+  for (i = 0; i < BURST; i++) {
+    snprintf(from, sizeof(from), BURST_ROOT "/f%d", i);
+    write_file(from, "x");
+  }
+  pid = fork();
+  if (pid < 0)
+    die("fork(rename burst)");
+  if (pid == 0) {
+    if (chroot(BURST_ROOT) != 0 || chdir("/") != 0)
+      _exit(44);
+    for (i = 0; i < BURST; i++) {
+      snprintf(from, sizeof(from), "/f%d", i);
+      snprintf(to, sizeof(to), "/f%d.crypt", i);
+      if (rename(from, to) != 0)
+        _exit(45);
+    }
+    sleep_ms(1500); /* let the asynchronous kill land */
+    _exit(43);
+  }
+  wait_for_exit(pid, 15000, &code, &sig);
+  snprintf(needle, sizeof(needle), "encryption pass)\" pid=%d\n", (int)pid);
+  outmsg("QEMU_TEST: chroot rename burst -> exit=%d sig=%d\n", code, sig);
+  if (sig != SIGKILL || !strstr(read_kernel_log(), needle)) {
+    outmsg("QEMU_TEST: FAIL: rename burst in a chroot under /.cache/ was not "
+           "killed, or not for the burst (43 = survived)\n");
+    return 1;
+  }
+  return 0;
+#undef BURST_ROOT
+}
+
 int main(int argc, char *const argv[]) {
   if (argc > 1 && !strcmp(argv[1], "--clean-marker")) {
     _exit(42);
@@ -744,6 +813,11 @@ int main(int argc, char *const argv[]) {
     free(image);
   }
   outmsg("QEMU_TEST: av.ko loaded\n");
+
+  if (check_no_false_dead_hook()) {
+    reboot(RB_POWER_OFF);
+    return 1;
+  }
 
   /* ---- clean-file check: exec ourselves with --clean-marker, must
    * exit(42) normally, not be killed ---- */
@@ -1628,6 +1702,7 @@ int main(int argc, char *const argv[]) {
       if (!cases[i].kill)
         failed |= finish_route_case(&cases[i], controls[i]);
     }
+    failed |= check_chroot_rename_burst();
     if (failed) {
       outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
       reboot(RB_POWER_OFF);
