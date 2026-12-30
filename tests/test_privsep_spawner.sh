@@ -1160,16 +1160,26 @@ static void test_shutdown(void) {
     /* Main dies: a grandchild "main" starts the spawner and exits at once. */
     {
         int p[2];
-        pid_t mid, spawner = 0;
+        pid_t mid, pids[2] = {0, 0}, spawner, holder;
 
         if (pipe(p) < 0) { CHECK(false, "pipe"); return; }
         mid = fork();
         if (mid == 0) {
             int c;
-            pid_t s2;
             close(p[0]);
-            if (ps_spawner_start(&cfg, &c, &s2) != 0) _exit(2);
-            (void)!write(p[1], &s2, sizeof(s2));
+            if (ps_spawner_start(&cfg, &c, &pids[0]) != 0) _exit(2);
+            /* An exiting process closes its files before its children get
+             * their parent-death signal, so the spawner could see the channel
+             * close first and exit 0. This process keeps main's end open. */
+            pids[1] = fork();
+            if (pids[1] == 0) {
+                close(p[1]);
+                alarm(60);
+                for (;;) pause();
+            }
+            if (pids[1] < 0) pids[1] = 0;
+            (void)!write(p[1], pids, sizeof(pids));
+            if (pids[1] == 0) _exit(4);
             /* Any reply (READY or FAILED) proves the spawner is in its main
              * loop, i.e. past its startup handshake and PR_SET_PDEATHSIG.
              * Only then does "main" die, so the only way out is PDEATHSIG. */
@@ -1177,10 +1187,12 @@ static void test_shutdown(void) {
             _exit(0);
         }
         close(p[1]);
-        (void)!read(p[0], &spawner, sizeof(spawner));
+        (void)!read(p[0], pids, sizeof(pids));
+        spawner = pids[0];
+        holder = pids[1];
         close(p[0]);
         waitpid(mid, NULL, 0);
-        CHECK(spawner > 0, "a short-lived main started a spawner");
+        CHECK(spawner > 0 && holder > 0, "a short-lived main started a spawner");
         if (spawner > 0) {
             int ws = 0;
             /* We are a subreaper, so the orphaned spawner comes to us. */
@@ -1193,6 +1205,8 @@ static void test_shutdown(void) {
                     waitpid(spawner, &ws, 0);
             }
         }
+        if (holder > 0 && kill(holder, SIGKILL) == 0)
+            waitpid(holder, NULL, 0);
     }
 }
 
