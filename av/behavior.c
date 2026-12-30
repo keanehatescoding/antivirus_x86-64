@@ -1678,6 +1678,13 @@ static bool path_has_prefix_in(const char *path, const char *const *list,
   return false;
 }
 
+/* Whether `path` is still as the caller spelled it: relative because its
+ * directory could not be resolved, or too deep for normalize_abs_path() to
+ * collapse its ".." components (main.c). It can then name any file. */
+static bool path_is_unresolved(const char *path) {
+  return path[0] != '/' || strstr(path, "/../") != NULL;
+}
+
 enum av_path_class av_behavior_classify_path(const char *path) {
   enum av_path_class cls = AV_PATH_NORMAL;
   size_t i;
@@ -1699,8 +1706,12 @@ enum av_path_class av_behavior_classify_path(const char *path) {
     if (!strncmp(path, sensitive_etc_files[i], len) &&
         (path[len] == '\0' || path[len] == '/'))
       return AV_PATH_KILL;
-    if (path_has_bounded_substring(path, sensitive_etc_files[i]))
+    if (path_has_bounded_substring(path, sensitive_etc_files[i])) {
+      /* May be the real file rather than a copy: do not let it off. */
+      if (path_is_unresolved(path))
+        return AV_PATH_KILL;
       cls = AV_PATH_LOG;
+    }
   }
 
   if (path_has_prefix_in(path, log_only_path_prefixes,
