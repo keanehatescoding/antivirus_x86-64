@@ -5198,6 +5198,130 @@ static void cmd_quarantine_list(int fd, uid_t peer_uid, bool is_root) {
   write_all(fd, "END\n", 4);
 }
 
+/* Opens the directory a quarantined file is to go back to, as an O_PATH fd
+ * in *out. Returns NULL, or why it cannot be used.
+ *
+ * The file may have been quarantined from a directory its owner controls,
+ * who can since have replaced any part of the path with a symlink. Following
+ * it would have root put that user's file, still theirs to rewrite, into a
+ * directory they cannot write to, such as /etc/profile.d. So the path is
+ * walked one component at a time and the caller renames into the fd that
+ * comes out, whatever happens to the path afterwards. `who` is who could have
+ * changed the directories walked so far: 0 for only root, a uid for that user
+ * (and root), SHARED for anybody else. A symlink is then
+ *   - followed if only root could have put it there (/home -> var/home),
+ *   - followed if one user could have, but the walk must then end in a
+ *     directory that user owns and could have put the file in without avd,
+ *   - refused otherwise, and on any filesystem other than those of / and the
+ *     quarantine directory: removable media can claim any owner.
+ * ".." counts as a symlink, as it leads elsewhere once a directory is moved.
+ * Real directories need no such check: nobody can move one they cannot write
+ * to out of the directory it is in. */
+static const char *open_restore_dir(const char *dir, int *out) {
+  static const char refused[] =
+      "original directory is now reached through a symbolic link that is not "
+      "trusted - nothing was changed, move the link away first";
+  static const char unusable[] =
+      "original directory cannot be opened - recreate it first";
+  const uid_t shared = (uid_t)-1;
+  const int flags = O_PATH | O_NOFOLLOW | O_CLOEXEC;
+  char left[PATH_MAX], name[NAME_MAX + 1], target[PATH_MAX], joined[PATH_MAX];
+  struct stat st, link_st, root_st, qdir_st;
+  const char *err = unusable;
+  bool redirected = false;
+  uid_t who = 0;
+  int links = 0;
+  int cur, n;
+
+  if (dir[0] != '/' || strlen(dir) >= sizeof(left))
+    return unusable;
+  strcpy(left, dir);
+  cur = open("/", flags | O_DIRECTORY);
+  if (cur < 0)
+    return unusable;
+  if (fstat(cur, &root_st) != 0 || stat(quarantine_dir, &qdir_st) != 0)
+    goto fail;
+
+  for (;;) {
+    char *p = left + strspn(left, "/");
+    size_t len = strcspn(p, "/");
+    int next;
+
+    if (fstat(cur, &st) != 0)
+      goto fail;
+    if (len == 0)
+      break;
+    if (len >= sizeof(name))
+      goto fail;
+    memcpy(name, p, len);
+    name[len] = '\0';
+    memmove(left, p + len, strlen(p + len) + 1);
+
+    if (st.st_uid != 0)
+      who = who == 0 || who == st.st_uid ? st.st_uid : shared;
+    if (st.st_mode & (S_IWGRP | S_IWOTH)) {
+      /* Same exception as trust_one_component(): group-write for gid 0 on
+       * root's own directory. "/." so that lgetxattr() sees the directory
+       * and not the link in /proc; without /proc this fails closed. */
+      char self[64];
+
+      snprintf(self, sizeof(self), "/proc/self/fd/%d/.", cur);
+      if ((st.st_mode & S_IWOTH) || st.st_uid != 0 || st.st_gid != 0 ||
+          dir_has_posix_acl(self))
+        who = shared;
+    }
+    if (strcmp(name, "..") == 0 && who != 0)
+      redirected = true;
+
+    /* O_DIRECTORY first, so that an automount point is mounted. */
+    next = openat(cur, name, flags | O_DIRECTORY);
+    if (next < 0 && errno == ENOTDIR) {
+      ssize_t got;
+      int lfd = openat(cur, name, flags);
+
+      if (lfd < 0)
+        goto fail;
+      if (fstat(lfd, &link_st) != 0 || !S_ISLNK(link_st.st_mode)) {
+        close(lfd);
+        goto fail;
+      }
+      got = readlinkat(lfd, "", target, sizeof(target) - 1);
+      close(lfd);
+      if (got <= 0 || ++links > 40)
+        goto fail;
+      target[got] = '\0';
+      if (who == shared || (link_st.st_uid != 0 && link_st.st_uid != who) ||
+          (st.st_dev != root_st.st_dev && st.st_dev != qdir_st.st_dev)) {
+        err = refused;
+        goto fail;
+      }
+      redirected = redirected || who != 0;
+      n = snprintf(joined, sizeof(joined), "%s/%s", target, left);
+      if (n < 0 || (size_t)n >= sizeof(joined))
+        goto fail;
+      strcpy(left, joined);
+      if (target[0] != '/')
+        continue;
+      next = open("/", flags | O_DIRECTORY);
+    }
+    if (next < 0)
+      goto fail;
+    close(cur);
+    cur = next;
+  }
+
+  if (redirected && (who == shared || st.st_uid != who)) {
+    err = refused;
+    goto fail;
+  }
+  *out = cur;
+  return NULL;
+
+fail:
+  close(cur);
+  return err;
+}
+
 static void cmd_quarantine_restore(int fd, const char *id) {
   /* PATH_MAX*2 headroom: `quarantine_dir` and `id` are each bounded to
    * well under PATH_MAX at runtime (quarantine_id_valid() checked
@@ -5207,6 +5331,8 @@ static void cmd_quarantine_restore(int fd, const char *id) {
    * multi-component path buffers. */
   char dest[PATH_MAX * 2], meta_path[PATH_MAX * 2 + 8];
   struct quarantine_meta meta;
+  char parent[PATH_MAX];
+  const char *base, *err;
   struct stat st;
 
   if (!quarantine_id_valid(id)) {
@@ -5250,6 +5376,7 @@ static void cmd_quarantine_restore(int fd, const char *id) {
      * created, never a symlink planted at a predicted id. The fstat() +
      * S_ISREG check below is the second half of the same guard. */
     int qfd = open(dest, O_RDONLY | O_NOFOLLOW);
+    int pfd;
 
     if (qfd < 0) {
       send_err(fd, "quarantined file not found");
@@ -5262,17 +5389,31 @@ static void cmd_quarantine_restore(int fd, const char *id) {
       return;
     }
 
+    /* Every later step goes through pfd, never the path again. */
+    base = strrchr(meta.original_path, '/');
+    base = base ? base + 1 : meta.original_path;
+    snprintf(parent, sizeof(parent), "%.*s",
+             (int)(base - meta.original_path), meta.original_path);
+    err = open_restore_dir(parent, &pfd);
+    if (err) {
+      close(qfd);
+      send_err(fd, err);
+      return;
+    }
+
     /* No clobbering - if something already occupies the original path,
      * refuse rather than guess. Documented, narrow limitation: extend
      * later with an explicit alternate-destination argument if this
      * turns out to matter in practice. */
-    if (lstat(meta.original_path, &st) == 0) {
+    if (fstatat(pfd, base, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+      close(pfd);
       close(qfd);
       send_err(fd, "original path is occupied - move or remove it first");
       return;
     }
 
     if (fchmod(qfd, meta.original_mode) != 0) {
+      close(pfd);
       close(qfd);
       send_err(fd, "chmod failed");
       return;
@@ -5294,8 +5435,8 @@ static void cmd_quarantine_restore(int fd, const char *id) {
               "will be restored under avd's own uid/gid instead)\n",
               dest, strerror(errno));
 
-    /* RENAME_NOREPLACE: close the lstat()-then-rename() TOCTOU window
-     * above. The lstat() check is only advisory - something can occupy
+    /* RENAME_NOREPLACE: close the fstatat()-then-rename() TOCTOU window
+     * above. The fstatat() check is only advisory - something can occupy
      * meta.original_path between it and here - and a plain rename()
      * would silently clobber that occupant. renameat2() with
      * RENAME_NOREPLACE makes the kernel refuse (EEXIST) instead, so a
@@ -5304,9 +5445,9 @@ static void cmd_quarantine_restore(int fd, const char *id) {
      * below so any surviving hard link to the inode cannot be reached
      * with the restored permissions, while keeping the quarantine entry
      * and .meta in place for manual recovery. */
-    if (renameat2(AT_FDCWD, dest, AT_FDCWD, meta.original_path,
-                  RENAME_NOREPLACE) != 0) {
+    if (renameat2(AT_FDCWD, dest, pfd, base, RENAME_NOREPLACE) != 0) {
       int saved_errno = errno;
+      close(pfd);
       if (fchmod(qfd, 0000) != 0)
         fprintf(stderr, "avd: quarantine restore: could not re-lock \"%s\": %s\n", dest, strerror(errno));
       close(qfd);
@@ -5317,6 +5458,7 @@ static void cmd_quarantine_restore(int fd, const char *id) {
                     "/var/lib/av-quarantine manually)");
       return;
     }
+    close(pfd);
     close(qfd);
   }
 
