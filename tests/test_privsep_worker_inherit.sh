@@ -15,6 +15,8 @@
 # Needs root; prints SKIP and exits 0 otherwise. Usage: sudo tests/test_privsep_worker_inherit.sh
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "  SKIP: needs root (credential change, capabilities)"

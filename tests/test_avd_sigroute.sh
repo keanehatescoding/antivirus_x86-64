@@ -29,6 +29,8 @@
 #   tests/test_avd_sigroute.sh
 #
 set -euo pipefail
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/av_test_sigroute.XXXXXX")" || exit 1
 cleanup() { rm -rf "$BUILD_DIR"; }

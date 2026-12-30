@@ -5,6 +5,8 @@
 #   sudo tests/run_all.sh
 #
 set -euo pipefail
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "run_all.sh needs root (insmod/rmmod). Re-run with sudo."

@@ -8,6 +8,8 @@
 # kernel helpers it uses and drives it with event traces. Needs only a
 # C compiler; no root, no kernel headers.
 set -uo pipefail
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="${SW_SRC:-$ROOT/av/behavior.c}"

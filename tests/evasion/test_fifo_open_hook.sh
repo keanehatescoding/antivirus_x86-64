@@ -24,6 +24,8 @@
 # Exit: 0 all checks passed, 1 a check failed, 2 prerequisites/inconclusive.
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/../color.sh"
 
 if ! lsmod 2>/dev/null | grep -q '^av '; then
     echo "The av kernel module is not loaded (lsmod shows no 'av')."
