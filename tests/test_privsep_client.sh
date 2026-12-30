@@ -914,6 +914,42 @@ static void test_live_spawner_bounded_wait(void) {
           "stop() killed and reaped the live spawner itself");
 }
 
+/* A SPAWN can find the channel closed before the reader does. The caller then
+ * stops the client, which silences the reader, so the spawn itself must report
+ * the death. The reader is never started here, so the send always comes first. */
+static void test_spawn_reports_dead_spawner(void) {
+    int sv[2];
+    struct ps_client c;
+    struct ps_worker w;
+    struct ps_spawn_info info;
+    pid_t child;
+
+    printf("\nspawn: the channel is already closed\n");
+    log_clear();
+    socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv);
+    child = fork();
+    if (child == 0) _exit(22);
+    close(sv[1]);
+    {
+        /* Until it has exited, its copy of sv[1] keeps the channel open.
+         * WNOWAIT leaves it for the client to reap. */
+        siginfo_t si;
+        CHECK(child > 0 && waitid(P_PID, (id_t)child, &si, WEXITED | WNOWAIT) == 0,
+              "a stand-in spawner has exited");
+    }
+    ps_client_attach(&c, sv[0], child, 65534, 65534, false);
+    c.log = log_hook;
+    c.on_dead = dead_hook;
+    CHECK(ps_client_spawn(&c, &w, 5000, &info) == PS_SPAWN_DEAD, "the spawn reports DEAD");
+    CHECK(log_count("spawner lost") == 1 && log_count("exited with status 22") == 1,
+          "and logs how the spawner died");
+    CHECK(atomic_load(&DEAD_CALLS) == 1, "and calls the death hook");
+    CHECK(ps_client_spawn(&c, &w, 5000, &info) == PS_SPAWN_DEAD, "a second spawn is DEAD too");
+    ps_client_stop(&c);
+    CHECK(log_count("spawner lost") == 1 && atomic_load(&DEAD_CALLS) == 1,
+          "and the death is reported only once");
+}
+
 /* Replies that match no SPAWN do not prove the spawner is draining requests. */
 static void test_unmatched_replies_keep_hang_count(void) {
     int sv[2];
@@ -963,6 +999,7 @@ int main(void) {
     test_concurrent();
     test_fake_spawner();
     test_unmatched_replies_keep_hang_count();
+    test_spawn_reports_dead_spawner();
     SUMMARY("privsep_client (behaviour)");
 }
 
