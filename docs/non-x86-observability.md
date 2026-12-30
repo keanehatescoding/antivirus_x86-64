@@ -35,7 +35,9 @@ five handlers, not the module as a whole.
 ## Recommendation
 
 1. **Replace the five syscall-entry probes with kprobes on
-   `security_path_unlink()` and `security_path_rename()`.** These are
+   `security_path_unlink()`, `security_path_rename()` and
+   `security_path_rmdir()`.** The third is needed because `unlinkat()`
+   with `AT_REMOVEDIR` never reaches the unlink hook (see below). These are
    arch-neutral and read through `regs_get_kernel_argument()` like the
    other probes. They receive a `struct path` and dentries, so the
    user-pointer copy (`strncpy_from_user()`) and the `dfd` resolution
@@ -51,15 +53,42 @@ five handlers, not the module as a whole.
    decision and overlaps #177, which has the same BTF and `lsm=`
    prerequisites.
 
-## Expected gain beyond portability
+## Coverage gaps in the current probes
 
-The syscall-entry probes only see the syscall path. `io_uring`
-`IORING_OP_UNLINKAT` and `IORING_OP_RENAMEAT` reach the VFS without going
-through those entry points, so the current hooks can miss them. The LSM
-path hooks sit below both routes. This needs confirming in the QEMU boot
-test before it is claimed as a fix: add an io_uring unlink and rename
-case that fails against the current probes and passes against the new
-ones.
+The syscall-entry probes see only one way into the VFS. This was measured
+in throwaway VMs on two kernels: CachyOS 7.4.0-6 (Clang 23, thin LTO) and
+zen 7.3.11 (GCC 16, no LTO). The real module was loaded and a file under
+`.ssh/` was unlinked or renamed, three rounds per case. "Caught" means the
+process was killed and the event logged.
+
+| Route | CachyOS (Clang) | zen (GCC) |
+| --- | --- | --- |
+| `unlinkat()`, `rename()` | caught | caught |
+| `unlink()` | **missed** | caught |
+| io_uring `IORING_OP_UNLINKAT`, `IORING_OP_RENAMEAT` | **missed** | **missed** |
+| 32-bit (`int 0x80`) `unlink`, `rename` | **missed** | **missed** |
+
+- **io_uring** calls the kernel's unlink and rename code directly, not
+  the `__x64_sys_*` wrappers.
+- **32-bit calls** do not go through the `__x64_sys_*` wrappers either.
+- **`unlink()` on the Clang kernel**: the probe on `__x64_sys_unlink`
+  registers but never fires, and nothing reports it. `rm` is still caught
+  because it uses `unlinkat()`; `os.unlink()` in Python and coreutils
+  `unlink` are not. The likely cause is that thin LTO bypasses the wrapper;
+  that was not confirmed.
+
+Kprobes on `security_path_unlink()` and `security_path_rename()` fired for
+every successful unlink and rename in the table on both kernels, and on the
+Clang kernel the parent directory and file names could be read from their
+arguments. That was tested with tracefs probes, not yet with handlers in
+the module.
+
+**Directories.** `unlinkat(AT_REMOVEDIR)` on a sensitive path is caught
+today, but it reaches `security_path_rmdir()`, not
+`security_path_unlink()`. Without a probe there, the change would lose it.
+That probe would also cover `rmdir()` and io_uring directory removal, which
+are missed today. The directory cases were run against the module on the
+Clang kernel only.
 
 ## Risks and open questions
 
@@ -69,29 +98,47 @@ ones.
   distro kernels set it (AppArmor, TOMOYO, Landlock select it), but
   minimal and CI tinyconfig kernels may not. The build-time `#error`
   should name this explicitly, and CI's kernel configs need it enabled.
-- **Semantics change.** The syscall probes fire before lookup and even
-  when the call later fails (`EPERM`, `ENOENT`). The path hooks fire
-  after the dentry is resolved and permission checks begin, so a
-  failing unlink may no longer count. The rename-burst and
-  sensitive-path heuristics need rechecking against that, with the
-  existing evasion tests (`tests/evasion/`) as the guide.
+- **Semantics change.** The syscall probes fire before lookup, so a call
+  that fails (`ENOENT`, `EACCES`) still gets the process killed today. The
+  path hooks run after lookup but before the kernel's own permission check
+  on the directory. Measured for unlink on the Clang kernel:
+
+  | Failing unlink | Path hook fires |
+  | --- | --- |
+  | no write permission on the directory (`EACCES`) | yes |
+  | sticky directory or immutable file (`EPERM`) | yes |
+  | target is a directory (`EISDIR`) | yes |
+  | file or parent directory missing (`ENOENT`) | no |
+  | no search permission on the directory (`EACCES`) | no |
+  | read-only filesystem (`EROFS`) | no |
+
+  Rename matched for the two cases tried: it fires without write permission
+  on the directory and does not for a missing source. The rename-burst and
+  sensitive-path heuristics need rechecking against this, with the existing
+  evasion tests (`tests/evasion/`) as the guide.
 - **Atomic context.** The probe handler is still atomic. It must take
   `path_get()` references and defer path resolution to the workqueue,
   as the current handlers already do for the resolved `dfd` base.
 - **Inlining.** As with `security_file_open()` on Clang thin-LTO kernels
   (see the comment above `kr_file_open`), these functions can be
-  inlined into the LSM stack. Each new probe needs a load-time self-test
+  inlined into the LSM stack. Both unlink and rename hooks fired on the
+  thin-LTO kernel tested, but another build may differ, as the silent
+  `__x64_sys_unlink` probe shows. Each new probe needs a load-time self-test
   and a stated fallback, and an unavailable hook must report
   known-unsupported rather than a clean verdict, as #261 requires.
 - **Other arches.** `av/main.c` still has x86 specifics elsewhere in
-  comments only (the kretprobe return-value note); no code outside the
-  five handlers was found, but only a real arm64 build proves it.
+  comments only (the kretprobe return-value note). With the `#error`
+  disabled and the five handlers stubbed out, the module compiles for arm64
+  against Linux 6.12 (defconfig, GCC). Symbols were not resolved against a
+  full kernel build, and it has not been loaded on arm64.
 
 ## Validation plan
 
 1. Build the module for arm64 in `build-matrix.yml` (compile only).
-2. Extend the QEMU boot test with unlink and rename cases through both
-   the syscalls and io_uring, on x86_64 first.
+2. Extend the QEMU boot test with unlink, rename and directory-removal
+   cases through the 64-bit syscalls (`unlink()` as well as `unlinkat()`),
+   io_uring and 32-bit calls, on x86_64 first. The missed cases above
+   should fail against the current probes and pass against the new ones.
 3. Run `tests/evasion/` against the new probes before removing the old
    ones, then remove them in the same change.
 
