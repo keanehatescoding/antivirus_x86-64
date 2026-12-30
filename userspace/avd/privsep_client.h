@@ -616,7 +616,15 @@ ps_client_spawn(struct ps_client *c, struct ps_worker *w, int timeout_ms,
     slot->fd = -1;
     pthread_mutex_unlock(&c->lock);
     /* EAGAIN: the spawner has stopped reading. Anything else: it is gone. */
-    return e == EAGAIN ? PS_SPAWN_BUSY : PS_SPAWN_DEAD;
+    if (e == EAGAIN)
+      return PS_SPAWN_BUSY;
+    /* The peer closed the channel, and this thread may know it before the
+     * reader does. Report it from here: a caller that gives up and calls
+     * ps_client_stop() would otherwise silence the reader, and how the
+     * spawner died would never be logged. */
+    if (e == EPIPE || e == ECONNRESET)
+      ps_client_notify_dead(c, "write error on the control channel");
+    return PS_SPAWN_DEAD;
   }
 
   clock_gettime(CLOCK_MONOTONIC, &dl);
