@@ -1971,8 +1971,11 @@ static void av_fileopen_work_fn(struct work_struct *w) {
      * sensitive": a write to /etc/passwd whose GFP_ATOMIC allocation
      * failed would otherwise escape the sensitive-path check. Classify
      * from the late render when it worked (best available information),
-     * and fail closed otherwise so the check still runs. */
-    cls = render_ok ? av_behavior_classify_path(abs_path) : AV_PATH_KILL;
+     * and fail closed otherwise so the check still runs. The late render
+     * uses this worker's root: a chrooted task's /etc/passwd shows up as
+     * /rootfs/etc/passwd, which must not pass for a harmless copy. */
+    cls = render_ok ? av_behavior_classify_unrooted_path(abs_path)
+                    : AV_PATH_KILL;
   }
   /* 'pseudo' and 'noise' are the entry-time decisions: reapplying either
    * exclusion to a worker-rendered path would drop a chrooted

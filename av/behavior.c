@@ -1709,6 +1709,16 @@ enum av_path_class av_behavior_classify_path(const char *path) {
   return cls;
 }
 
+enum av_path_class av_behavior_classify_unrooted_path(const char *path) {
+  size_t i;
+
+  for (i = 0; i < ARRAY_SIZE(sensitive_etc_files); i++) {
+    if (path_has_bounded_substring(path, sensitive_etc_files[i]))
+      return AV_PATH_KILL;
+  }
+  return av_behavior_classify_path(path);
+}
+
 static const char *path_basename(const char *path) {
   const char *slash = strrchr(path, '/');
 

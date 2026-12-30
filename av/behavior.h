@@ -98,6 +98,10 @@ enum av_path_class {
  * an ancestor (e.g. .ssh -> stash) before the worker runs, which would
  * hide the write that was observed. */
 enum av_path_class av_behavior_classify_path(const char *path);
+/* For a path rendered outside the observed task's root, when rendering it
+ * inside that root failed: "/x/etc/passwd" may then be the task's own
+ * /etc/passwd, so a copy of an account file is AV_PATH_KILL here. */
+enum av_path_class av_behavior_classify_unrooted_path(const char *path);
 bool av_behavior_path_is_pseudo_fs(const char *path);
 bool av_behavior_path_is_rapid_write_noise(const char *path);
 u32 av_behavior_path_hash(const char *path);

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # tests/test_path_class.sh - which paths av/behavior.c kills for, which it
-# only logs, and which it ignores (av_behavior_classify_path(), #334).
+# only logs, and which it ignores (av_behavior_classify_path() and
+# av_behavior_classify_unrooted_path(), #334).
 #
 # Extracts the path lists and the classifier verbatim from av/behavior.c into
 # a userspace harness. Needs only a C compiler; no root, no kernel headers.
@@ -15,13 +16,13 @@ trap 'rm -rf "$WORK"' EXIT
 awk '
   /^static const char \*const (sensitive_etc_files|sensitive_path_substrings|sensitive_path_prefixes|log_only_path_prefixes)\[\]/ {p=1}
   /^static bool (path_has_bounded_substring|path_has_prefix_in)\(/ {p=1}
-  /^enum av_path_class av_behavior_classify_path\(/ {p=1}
+  /^enum av_path_class av_behavior_classify_(unrooted_)?path\(/ {p=1}
   p {print}
   p && /^}/ {p=0}
 ' "$SRC" >"$WORK/fn.inc"
 awk '/^enum av_path_class \{/{p=1} p{print} p&&/^}/{exit}' \
   "$ROOT/av/behavior.h" >"$WORK/enum.inc"
-if [ "$(grep -c '^}' "$WORK/fn.inc")" -ne 7 ] || ! [ -s "$WORK/enum.inc" ]; then
+if [ "$(grep -c '^}' "$WORK/fn.inc")" -ne 8 ] || ! [ -s "$WORK/enum.inc" ]; then
   echo "FAIL: could not extract the path classifier from $SRC"
   exit 1
 fi
@@ -71,6 +72,24 @@ static const struct {
     {"", AV_PATH_NORMAL},
 };
 
+/* The open hook could not render the path in the opener's root, so a copy of
+ * an account file may be a chrooted task's real one. Nothing else changes. */
+static const struct {
+  const char *path;
+  enum av_path_class want;
+} unrooted_cases[] = {
+    {"/tmp/rootfs/etc/passwd", AV_PATH_KILL},
+    {"/tmp/rootfs/etc/shadow-", AV_PATH_KILL},
+    {"/tmp/rootfs/etc/sudoers", AV_PATH_KILL},
+    {"/etc/passwd", AV_PATH_KILL},
+    {"/etc/sudoers.d/99-x", AV_PATH_KILL},
+    {"/home/u/.ssh/id", AV_PATH_KILL},
+    {"/boot/vmlinuz-linux", AV_PATH_LOG},
+    {"/etc/ssh/sshd_config", AV_PATH_LOG},
+    {"/tmp/rootfs/etc/passwd.bak", AV_PATH_NORMAL},
+    {"/etc/hosts", AV_PATH_NORMAL},
+};
+
 int main(void) {
   static const char *const names[] = {"normal", "log", "kill"};
   unsigned int i, fails = 0;
@@ -86,6 +105,19 @@ int main(void) {
       fails++;
     }
   }
+  for (i = 0; i < ARRAY_SIZE(unrooted_cases); i++) {
+    const char *path = unrooted_cases[i].path;
+    enum av_path_class got = av_behavior_classify_unrooted_path(path);
+
+    if (got == unrooted_cases[i].want) {
+      printf("  PASS: unrooted \"%s\" is %s\n", path, names[got]);
+    } else {
+      printf("  FAIL: unrooted \"%s\" is %s, want %s\n", path, names[got],
+             names[unrooted_cases[i].want]);
+      fails++;
+    }
+  }
+  i += ARRAY_SIZE(cases);
   printf("path class tests: %u passed, %u failed\n", i - fails, fails);
   return fails != 0;
 }
