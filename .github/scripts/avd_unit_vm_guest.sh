@@ -174,14 +174,11 @@ echo "spawner=$spawner NNP=$snnp CapPrm=$sprm"
 log "real scan workload (module loaded, worker user present)"
 # Paced on purpose. The module reports every exec without waiting for the
 # verdict, so a tight loop of 180 execs puts 180 scan requests in front of the
-# worker pool at once. On the software-emulated (TCG) two-vCPU runners eight
-# workers then share two CPUs, each scan runs several times slower than it
-# does alone, and scans of Ubuntu's Rust coreutils multicall binaries
-# (/usr/lib/cargo/bin/coreutils/*) overrun avd's per-scan deadline: the worker
-# is killed, replaced, and the result is inconclusive, which the "scans were
-# inconclusive" assertion below correctly rejects. About one scan per second
-# keeps the pool near its real operating point. The pause uses a shell builtin
-# (read -t) because a `sleep` would be one more exec to scan.
+# worker pool at once. On the software-emulated (TCG) two-vCPU runners one scan
+# of Ubuntu's Rust coreutils multicall binaries (/usr/lib/cargo/bin/coreutils/*)
+# can take over ten seconds of CPU time, so the backlog would take very long to
+# clear. About one scan per second keeps it bounded. The pause uses a shell
+# builtin (read -t) because a `sleep` would be one more exec to scan.
 exec 9<> <(:)
 for _ in $(seq 1 30); do
     /usr/bin/ls /usr/bin >/dev/null 2>&1
@@ -253,6 +250,11 @@ log "let the scan workload drain before the detection check"
 # `ps | awk | sleep` probe keeps the pool busy and never sees it drain. It
 # uses shell builtins and /proc reads only. It is not a retry: workers that
 # never go idle fail the step with their CPU time in the diagnostics.
+#
+# The limit is generous because a slow runner can be busy without being stuck:
+# about 75 scans left at 12 s of CPU time each, on two CPUs, is 7 to 8 minutes
+# of useful work (#327).
+DRAIN_LIMIT_S=900
 count_runnable_workers() {
     local d line comm state n=0 p
     for d in /proc/[0-9]*; do
@@ -271,8 +273,9 @@ count_runnable_workers() {
 }
 quiet=0
 drain_s=0
+drain_start=$SECONDS
 busy=0
-while [ "$drain_s" -lt 300 ]; do
+while [ "$drain_s" -lt "$DRAIN_LIMIT_S" ]; do
     busy=$(count_runnable_workers)
     if [ "$busy" -eq 0 ]; then
         quiet=$((quiet + 1))
@@ -281,7 +284,7 @@ while [ "$drain_s" -lt 300 ]; do
         quiet=0
     fi
     read -r -t 1 -u 9 _ || true
-    drain_s=$((drain_s + 1))
+    drain_s=$((SECONDS - drain_start))
 done
 read -r l1 l2 l3 _ < /proc/loadavg
 echo "drain wait: ${drain_s}s, runnable workers=$busy, loadavg=$l1 $l2 $l3"
