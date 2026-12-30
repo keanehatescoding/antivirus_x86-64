@@ -65,6 +65,7 @@ for sym in 'struct quarantine_hold {' \
            'static struct quarantine_claim *quarantine_claims;' \
            'static pthread_mutex_t quarantine_claims_lock' \
            'static void quarantine_claimed(' \
+           'static bool lease_sees_mappings(' \
            'static bool restore_setid_ok(' \
            'static const char *open_restore_dir(' \
            'static const char *quarantine_restore(' \
@@ -107,6 +108,7 @@ cat > "$BUILD_DIR/harness.c" <<'EOF'
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -261,6 +263,22 @@ static int spy_fchmod(int fd, mode_t mode) {
   return fchmod(fd, drop_setgid ? mode & ~(mode_t)S_ISGID : mode);
 }
 static bool fake_fchown;
+/* The filesystem the restore is told the file is on. By default one it trusts,
+ * so that every other rule is tested wherever this runs; REAL_FS asks the
+ * kernel. */
+#define REAL_FS 1L
+#define FAIL_FSTATFS 2L
+static long fs_type = 0x01021994; /* tmpfs */
+static int spy_fstatfs(int fd, struct statfs *sfs) {
+  int rc = fstatfs(fd, sfs);
+  if (fs_type == FAIL_FSTATFS) {
+    errno = EIO;
+    return -1;
+  }
+  if (rc == 0 && fs_type != REAL_FS)
+    sfs->f_type = fs_type;
+  return rc;
+}
 static int unheld_chowns;
 static int spy_fchown(int fd, uid_t uid, gid_t gid) {
   unheld_chowns += !any_held();
@@ -273,6 +291,7 @@ static int spy_fchown(int fd, uid_t uid, gid_t gid) {
   return fchown(fd, uid, gid);
 }
 #define fstat spy_fstat
+#define fstatfs spy_fstatfs
 #define fchown spy_fchown
 #define renameat2 spy_renameat2
 #define fchmod spy_fchmod
@@ -286,6 +305,7 @@ static int spy_fchown(int fd, uid_t uid, gid_t gid) {
 #undef fstatat
 #undef sha256_fd
 #undef fstat
+#undef fstatfs
 #undef renameat2
 #undef fchmod
 #undef fchown
@@ -544,7 +564,8 @@ int main(int argc, char **argv) {
   /* When set-uid/set-gid come back. */
   {
     enum { SAME, CHANGED, NODIGEST, WRITER, MAPPED, LIVE, TOUCHED,
-           FOREIGN, FOREIGN_META, SLOW, PLAIN };
+           FOREIGN, FOREIGN_META, SLOW, PLAIN, OVERLAY, UNKNOWN_FS,
+           NO_STATFS };
     static const struct {
       mode_t mode, want;
       const char *what;
@@ -560,6 +581,9 @@ int main(int argc, char **argv) {
         [FOREIGN_META] = {06755, 0755, "to be owned by another user: 0755"},
         [SLOW] = {06755, 0, "out of time in the last check: refused"},
         [PLAIN] = {0640, 0640, "changed, no set-uid/set-gid: 0640 kept"},
+        [OVERLAY] = {06755, 0755, "on overlayfs: 0755"},
+        [UNKNOWN_FS] = {06755, 0755, "on an unknown filesystem: 0755"},
+        [NO_STATFS] = {06755, 0755, "filesystem not readable: 0755"},
     };
 
     held_lookups = hashed_held = unheld_chowns = late_held_fstats = 0;
@@ -589,10 +613,17 @@ int main(int argc, char **argv) {
       fake_fchown = i == FOREIGN_META; /* so that it cannot fail */
       cur_meta.original_uid = i == FOREIGN_META ? me + 1 : me;
       slow_held_fstat = i == SLOW;
+      /* A real mapping needs the real filesystem's answer. */
+      fs_type = i == MAPPED       ? REAL_FS
+                : i == OVERLAY    ? 0x794c7630
+                : i == UNKNOWN_FS ? 0x12345678
+                : i == NO_STATFS  ? FAIL_FSTATFS
+                                  : 0x01021994;
       mode_set = false;
       cmd_quarantine_restore(-1, "e");
       touch_after_hash = foreign_inode = fake_fchown = false;
       slow_held_fstat = false;
+      fs_type = 0x01021994;
       cur_meta.original_uid = me;
       restore_max_secs = 600;
       if (i == WRITER)

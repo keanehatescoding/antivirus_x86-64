@@ -633,7 +633,13 @@ if FOREIGN_UID="$(id -u nobody 2>/dev/null)" && FOREIGN_GID="$(id -g nobody 2>/d
     # group avd is not in, keeping it needs CAP_FSETID, which the shipped
     # unit does not grant.)
     SUID_FILE="$TEST_TMP_DIR/suid.bin"
-    for SUID_CASE in "0:0 4750" "$FOREIGN_UID:$FOREIGN_GID 750"; do
+    # On a filesystem where avd cannot rule out a writable mapping (overlayfs),
+    # root's file loses it too: lease_sees_mappings().
+    case "$(stat -f -c %t "$TEST_QUARANTINE_DIR")" in
+        ef53|58465342|9123683e|f2f52010|1021994) SUID_ROOT_MODE=4750 ;;
+        *) SUID_ROOT_MODE=750 ;;
+    esac
+    for SUID_CASE in "0:0 $SUID_ROOT_MODE" "$FOREIGN_UID:$FOREIGN_GID 750"; do
         SUID_OWNER="${SUID_CASE% *}"
         # shellcheck disable=SC2016
         printf 'X5O!P%%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > "$SUID_FILE"

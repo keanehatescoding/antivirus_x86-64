@@ -102,6 +102,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/vfs.h>
 #include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
@@ -5446,6 +5447,29 @@ static void quarantine_claimed(int fd, const char *id,
     write_all(fd, "OK\n", 3);
 }
 
+/* Whether a read lease on `fd` is refused while a writable mapping of the file
+ * exists. overlayfs grants it once the writer has closed its descriptor: the
+ * mapping counts as a writer of the underlying file, not of the overlayfs one.
+ * FUSE passthrough maps files the same way. So only filesystems known to map
+ * the file itself are trusted. Values from <linux/magic.h>, spelled out as not
+ * every version of it has them all. */
+static bool lease_sees_mappings(int fd) {
+  struct statfs sfs;
+
+  if (fstatfs(fd, &sfs) != 0)
+    return false;
+  switch ((uint32_t)sfs.f_type) {
+  case 0x0000ef53u: /* ext2, ext3, ext4 */
+  case 0x58465342u: /* XFS */
+  case 0x9123683eu: /* Btrfs */
+  case 0xf2f52010u: /* F2FS */
+  case 0x01021994u: /* tmpfs */
+    return true;
+  default:
+    return false;
+  }
+}
+
 /* Whether set-uid/set-gid may go back on the quarantined file: only if it
  * still holds the bytes that were scanned and nobody can change them. A
  * hard-linked entry is the original inode, so a process that had it open for
@@ -5456,8 +5480,8 @@ static void quarantine_claimed(int fd, const char *id,
  * user (root): any other owner could chmod it and write to it again, up to
  * the final fchmod(). It is not chowned here to get around that, as another
  * link to the same inode may be in the middle of its own restore. A read
- * lease is then granted only if no writer is left. It is a probe, dropped
- * again at once.
+ * lease is then granted only if no writer is left, on the filesystems that
+ * lease_sees_mappings() accepts. It is a probe, dropped again at once.
  *
  * Reads the whole file, so call it without holding the inode. *st gets the
  * state that was checked; if st_ctim differs later, check again. */
@@ -5470,6 +5494,8 @@ static bool restore_setid_ok(int qfd, const struct quarantine_meta *meta,
     why = "it is not locked down";
   else if (st->st_uid != geteuid() || meta->original_uid != geteuid())
     why = "only files owned by avd's own user get them back";
+  else if (!lease_sees_mappings(qfd))
+    why = "its filesystem may not show whether a process can still write to it";
   else if (fcntl(qfd, F_SETLEASE, F_RDLCK) != 0)
     why = errno == EAGAIN ? "a process still has it open for writing"
                           : "open writers could not be ruled out";
