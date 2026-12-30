@@ -172,6 +172,11 @@ int main(int argc, char **argv) {
   int fd;
   FILE *f;
 
+  /* HARNESS_DEFAULT_THREADS=1: only print the default scan pool size. */
+  if (getenv("HARNESS_DEFAULT_THREADS")) {
+    printf("%d\n", default_scan_threads());
+    return 0;
+  }
   if (argc != 3) {
     fprintf(stderr, "usage: %s workdir clean-sample-file\n", argv[0]);
     return 2;
@@ -604,6 +609,38 @@ run_mode() {
 echo "== in-process analysis =="
 run_mode inproc
 verify
+
+# More scan threads than CPUs makes every scan slower without finishing the
+# queue any sooner, and on a slow machine pushes all of them past their
+# wall-clock limits together (#327). The default pool must follow the CPUs avd
+# may run on, between 2 and 8.
+echo
+echo "== default scan pool size =="
+CPUS=()
+for part in $(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status | tr ',' ' '); do
+    # "4-7" or "8"
+    for ((cpu = ${part%-*}; cpu <= ${part#*-}; cpu++)); do CPUS+=("$cpu"); done
+done
+if ! command -v taskset >/dev/null 2>&1; then
+    echo "  SKIP: taskset is not available"
+else
+    for n in 1 2 3 8 9; do
+        if [ "${#CPUS[@]}" -lt "$n" ]; then
+            echo "  SKIP: $n CPUs (only ${#CPUS[@]} available)"
+            continue
+        fi
+        want="$n"
+        [ "$n" -ge 2 ] || want=2
+        [ "$n" -le 8 ] || want=8
+        list="$(IFS=,; echo "${CPUS[*]:0:n}")"
+        got="$(HARNESS_DEFAULT_THREADS=1 taskset -c "$list" "$BUILD_DIR/harness")"
+        if [ "$got" = "$want" ]; then
+            pass "$n CPU(s): $want scan threads"
+        else
+            fail "$n CPU(s): expected $want scan threads, got \"$got\""
+        fi
+    done
+fi
 
 # The worker mode needs root: workers drop to another uid, empty their
 # capabilities and install a seccomp filter, and the parent checks all of it

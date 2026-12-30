@@ -253,7 +253,8 @@ it gets there.
   `SCAN` command enqueues an on-demand task on the same bounded worker
   pool `AV_C_SCAN_REQUEST` uses (size/queue depth runtime-tunable via
   the `AVD_SCAN_THREADS`/`AVD_SCAN_QUEUE_MAX` environment variables -
-  see `docs/netlink-protocol.md`); the connection thread blocks until
+  see `docs/netlink-protocol.md`; by default the pool has one thread per
+  CPU `avd` may run on, at least 2 and at most 8); the connection thread blocks until
   a worker completes the scan and hands the result back, then formats
   the `OK`/`COUNT` reply itself. On-demand scans carry their
   already-open, regularity-checked fd into the queue rather than a
