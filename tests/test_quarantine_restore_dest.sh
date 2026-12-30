@@ -122,6 +122,15 @@ static void lnk(const char *path, const char *target, uid_t uid) {
   own(path, uid, uid, false);
 }
 
+/* Every one, since a leak can sit above the lowest free descriptor. */
+static int open_fds(void) {
+  int n = 0;
+
+  for (int fd = 0; fd < 1024; fd++)
+    n += fcntl(fd, F_GETFD) != -1;
+  return n;
+}
+
 static int fails;
 /* want: the directory it must end in, "refused" or "unusable". */
 static void check(const char *path, const char *want, const char *what) {
@@ -175,8 +184,7 @@ int main(int argc, char **argv) {
   if (close(creat("home/alice/file", 0600)) != 0)
     return 2;
 
-  before = dup(0);
-  close(before);
+  before = open_fds();
 
   check("/etc/", "etc", "root's directory");
   check("/", ".", "/ itself");
@@ -256,7 +264,7 @@ int main(int argc, char **argv) {
   longpath[NAME_MAX + 2] = '\0';
   check(longpath, "unusable", "name too long");
 
-  after = dup(0);
+  after = open_fds();
   printf("  %s: no descriptor leaked\n", after == before ? "PASS" : "FAIL");
   return fails || after != before;
 }
