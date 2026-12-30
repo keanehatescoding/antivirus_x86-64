@@ -33,6 +33,7 @@ fi
 cat > "$BUILD_DIR/harness.c" <<'EOF'
 /* Built and run by tests/test_quarantine_restore_dest.sh only. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -122,12 +123,17 @@ static void lnk(const char *path, const char *target, uid_t uid) {
   own(path, uid, uid, false);
 }
 
-/* Every one, since a leak can sit above the lowest free descriptor. */
+/* Every one, since a leak can sit above the lowest free descriptor. "." and
+ * ".." and the one reading the directory count too, the same each time. */
 static int open_fds(void) {
+  DIR *d = opendir("/proc/self/fd");
   int n = 0;
 
-  for (int fd = 0; fd < 1024; fd++)
-    n += fcntl(fd, F_GETFD) != -1;
+  if (!d)
+    exit(2);
+  while (readdir(d))
+    n++;
+  closedir(d);
   return n;
 }
 
