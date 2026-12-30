@@ -35,6 +35,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <mqueue.h>
 #include <linux/reboot.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -599,10 +600,13 @@ static int finish_route_case(const struct route_case *c, pid_t pid) {
  * Before the first real unlink, that must not make av.ko report the path hook
  * as dead. Run right after the module is loaded; returns nonzero on failure. */
 static int check_no_false_dead_hook(void) {
+  /* As small as possible: av.ko's open hook can keep a queue alive for a
+   * moment, and a few default-sized ones reach RLIMIT_MSGQUEUE. */
+  struct mq_attr attr = {.mq_maxmsg = 1, .mq_msgsize = 1};
   int i;
 
   for (i = 0; i < 40; i++) {
-    long fd = syscall(SYS_mq_open, "avq", O_CREAT | O_RDWR, 0600, NULL);
+    long fd = syscall(SYS_mq_open, "avq", O_CREAT | O_RDWR, 0600, &attr);
 
     if (fd < 0)
       die("mq_open (CONFIG_POSIX_MQUEUE)");
