@@ -8,6 +8,8 @@
 # Extracts the path lists and the classifier verbatim from av/behavior.c into
 # a userspace harness. Needs only a C compiler; no root, no kernel headers.
 set -uo pipefail
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="${PC_SRC:-$ROOT/av/behavior.c}"
