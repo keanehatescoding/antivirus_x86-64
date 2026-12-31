@@ -163,8 +163,8 @@ void av_behavior_check_openat_preclassified(
     u64 unlink_identity, u64 unlink_observed_ns, u64 process_cookie,
     u64 observed_ns, unsigned long observed);
 
-/* Called from the unlink/unlinkat work handler. Kills target_pid if
- * `path` (the normalized absolute target) is on the sensitive-path
+/* Called from the unlink/rmdir path-hook work handler. Kills target_pid if
+ * `path` (the absolute path of the entry the kernel resolved) is on the sensitive-path
  * list. Trust status does NOT exempt this check. The unlink-then-
  * recreate evidence is NOT recorded here: it is captured synchronously
  * in the inode-level probe, see av_behavior_note_unlink_observed().
@@ -204,7 +204,7 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
                                     char *path, size_t path_len,
                                     bool overwrite, struct pid *target_pid);
 
-/* Called from the rename/renameat/renameat2 work handler. Flags a
+/* Called from the rename path-hook work handler. Flags a
  * burst of "extension-append" renames (oldpath's basename with a
  * non-empty ".something" suffix tacked on - e.g. document.docx ->
  * document.docx.crypt) within a short window against DISTINCT source
@@ -219,14 +219,18 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
  * initializes/validates the entry's incarnation (see
  * entry_begin_incarnation in behavior.c) so rename activity recorded
  * before the first exec/open is preserved, and a deferred worker from
- * a previous incarnation of the pid cannot record into the entry. */
+ * a previous incarnation of the pid cannot record into the entry.
+ * `old_outside`/`new_outside` are the same names as seen from outside the
+ * caller's chroot(), or NULL; they are used for the sensitive-path check
+ * only. */
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
-                               const char *newpath, struct pid *target_pid,
-                               u64 process_cookie);
+                              const char *newpath, const char *old_outside,
+                              const char *new_outside, struct pid *target_pid,
+                              u64 process_cookie);
 
 /* #263: log-only accounting for a rename that replaced an EXISTING regular
  * file. Called from the work item queued by the security_inode_rename kprobe
- * in main.c, never from the syscall rename hooks (those keep feeding
+ * in main.c, never from the rename path hook (that keeps feeding
  * av_behavior_check_rename()). Emits at most one event=bulk-replace line per
  * process incarnation; there is deliberately no kill path. `pid` is the
  * tgid - see the note above. `path` is the hook-time rendering of the new

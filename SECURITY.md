@@ -97,8 +97,8 @@ not oversights. A *new* way to defeat one of them is still very welcome:
   malicious binary still runs briefly before it's killed. Exec-time prevention via
   fanotify `FAN_OPEN_EXEC_PERM` in `avd` is tracked in #176, under #102.
   Writeup in the comment above `av_work_fn()` in `av/main.c`.
-- **x86_64 only.** The behavioral hooks probe `__x64_sys_*` by symbol
-  name, so the module will not build or load on arm64.
+- **x86_64 only.** The module has not been tested on any other
+  architecture, so it refuses to build there.
 
 ## Reporting
 
