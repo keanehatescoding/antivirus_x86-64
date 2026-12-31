@@ -118,7 +118,8 @@ static inline int ps_parent_lockdown(void) {
  * --privsep, cut at the point where the filter is installed), then reading
  * avd.c for the paths those runs do not reach: the quarantine copy fallback
  * (fsync), the spawner kill in ps_client_stop(), glibc's abort() (tgkill) and
- * the ACL probe in the directory trust check (lgetxattr).
+ * the ACL probe in the directory trust check (lgetxattr) and the filesystem
+ * check before a restore puts set-uid/set-gid back (fstatfs).
  * The libc-level equivalents of a traced call are allowed alongside it
  * (openat and open, rename and renameat2, statx and newfstatat, ...), because
  * which one glibc picks differs between versions and a miss kills avd.
@@ -175,7 +176,10 @@ static const int ps_allow_parent[] = {
     /* lgetxattr: trust_one_component() asks whether a directory has a POSIX
      * ACL before tolerating group-write on it (dir_has_posix_acl()). Read-only
      * metadata, the same class as readlink and stat above. */
-    SYS_lgetxattr, SYS_open, SYS_openat,
+    SYS_lgetxattr,
+    /* fstatfs: lease_sees_mappings() checks the filesystem of a quarantined
+     * file before a restore puts set-uid/set-gid back. Descriptor only. */
+    SYS_fstatfs, SYS_open, SYS_openat,
     SYS_mkdir, SYS_mkdirat, SYS_chmod, SYS_fchmod, SYS_fchmodat, SYS_fchown,
     SYS_linkat, SYS_rename, SYS_renameat, SYS_renameat2, SYS_unlink,
     SYS_unlinkat, SYS_fsync, SYS_fdatasync,
