@@ -1773,10 +1773,11 @@ struct av_fileopen_obs {
   const struct file *file; /* borrowed; valid only until probed fn returns */
   pid_t pid;
   int flags;
-  bool sensitive;
-  bool sensitive_known;
+  enum av_path_class cls;
+  bool cls_known;
   bool pseudo;
   bool noise;
+  bool chrooted; /* av_task_is_chrooted() around the entry rendering */
   bool created; /* FMODE_CREATED at entry; consumed by #263's split */
   /* finish_open() only: the dentry argument was negative at entry (not
    * found by lookup). Distinguishes a create attempt from opening an
@@ -1798,20 +1799,45 @@ struct av_fileopen_obs {
   bool has_file;
 };
 
+/* Whether the caller's root is a plain chroot() into a directory. d_path()
+ * then hides everything above it: a process chrooted into ~/.ssh (possible
+ * without privileges, in a user namespace) would delete "/id_ed25519". The
+ * worker then renders the path from outside as well. A container or a
+ * switch_root()ed system has a mount root here instead, and is not affected.
+ * The mount is freed after an RCU grace period. A thread sharing this
+ * task's fs_struct can chroot() at any time, so callers ask both before and
+ * after rendering; only a root changed and changed back between the two
+ * goes unnoticed. */
+static bool av_task_is_chrooted(void) {
+  const struct fs_struct *fs = current->fs;
+  const struct vfsmount *mnt;
+  bool chrooted = false;
+
+  if (!fs)
+    return false;
+  rcu_read_lock();
+  mnt = READ_ONCE(fs->root.mnt);
+  if (mnt)
+    chrooted = READ_ONCE(fs->root.dentry) != mnt->mnt_root;
+  rcu_read_unlock();
+  return chrooted;
+}
+
 struct av_fileopen_work {
   struct work_struct work;
   struct pid *target_pid;
   pid_t pid; /* tgid, not thread id - behavior.c keys by thread group */
   int flags;
-  bool sensitive; /* verdict from the entry-rendered path */
+  enum av_path_class cls; /* verdict from the entry-rendered path */
   /* Entry rendering can fail (GFP_ATOMIC kmalloc or d_path() error). In
-   * that case sensitive is not a real "no" verdict but "unknown", and the
-   * worker must not treat it as non-sensitive - see av_fileopen_work_fn().
+   * that case cls is not a real "no" verdict but "unknown", and the
+   * worker must not treat it as AV_PATH_NORMAL - see av_fileopen_work_fn().
    * pseudo/noise have a safe default (false = "not excluded") and need no
    * such flag. */
-  bool sensitive_known;
+  bool cls_known;
   bool pseudo;
   bool noise;
+  bool chrooted; /* the entry path hides what is above the chroot */
   /* Created-vs-existing input for the #256 split in behavior.c:
    * obs->created at entry || FMODE_CREATED at probed-fn exit ||
    * late-set atomic-open creation (see av_finish_open_creates_late()). */
@@ -1832,7 +1858,8 @@ static void av_fileopen_work_fn(struct work_struct *w) {
   char *buf = kmalloc(PATH_MAX, GFP_KERNEL);
   const char *abs_path = NULL;
   bool render_ok = false;
-  bool sensitive;
+  bool pseudo = fw->pseudo;
+  enum av_path_class cls;
   char fallback[128];
 
   if (buf) {
@@ -1854,24 +1881,39 @@ static void av_fileopen_work_fn(struct work_struct *w) {
     abs_path = fallback;
   }
 
-  if (fw->sensitive_known) {
-    sensitive = fw->sensitive;
+  if (fw->cls_known) {
+    cls = fw->cls;
+    /* As for unlink and rename, the higher class of the names inside and
+     * outside a chroot() decides. The hook has already looked for a kill
+     * within the file's own filesystem; this adds the mounts above it. The
+     * name comes from this worker, so it may only raise the frozen class,
+     * never lower it. */
+    if (fw->chrooted && render_ok) {
+      enum av_path_class outside = av_behavior_classify_path(abs_path);
+
+      if (outside == AV_PATH_KILL)
+        pseudo = false; /* as in the hook */
+      cls = max(cls, outside);
+    }
   } else {
     /* The entry handler could not render the path, so it has no policy
      * verdict to freeze. "unknown" must not silently become "not
      * sensitive": a write to /etc/passwd whose GFP_ATOMIC allocation
      * failed would otherwise escape the sensitive-path check. Classify
      * from the late render when it worked (best available information),
-     * and fail closed otherwise so the check still runs. */
-    sensitive = render_ok ? av_behavior_path_is_sensitive(abs_path) : true;
+     * and fail closed otherwise so the check still runs. The late render
+     * uses this worker's root: a chrooted task's /etc/passwd shows up as
+     * /rootfs/etc/passwd, which must not pass for a harmless copy. */
+    cls = render_ok ? av_behavior_classify_unrooted_path(abs_path)
+                    : AV_PATH_KILL;
   }
-  /* 'pseudo' and 'noise' are the entry-time decisions: reapplying either
-   * exclusion to a worker-rendered path would drop a chrooted
-   * /etc/passwd (rendered under /dev/) or turn /documents/fN into a
-   * fake cache path under /.cache/rootfs/. */
+  /* 'noise', and 'pseudo' but for the case above, are the entry-time
+   * decisions: reapplying either exclusion to a worker-rendered path would
+   * drop a chrooted /etc/passwd (rendered under /dev/) or turn
+   * /documents/fN into a fake cache path under /.cache/rootfs/. */
   av_behavior_check_openat_preclassified(fw->pid, abs_path, fw->flags,
-                                         fw->target_pid, sensitive,
-                                         fw->pseudo, fw->noise,
+                                         fw->target_pid, cls,
+                                         pseudo, fw->noise,
                                          fw->path_hash, fw->created,
                                          fw->unlink_identity,
                                          fw->unlink_observed_ns,
@@ -2007,13 +2049,14 @@ static int entry_file_open(struct kretprobe_instance *ri,
     char *buf = kmalloc(PATH_MAX, GFP_ATOMIC);
     const char *entry_path = NULL;
 
+    obs->chrooted = av_task_is_chrooted();
     if (buf) {
       entry_path = d_path(path, buf, PATH_MAX);
       if (IS_ERR(entry_path))
         entry_path = NULL;
     }
     if (entry_path) {
-      obs->sensitive = av_behavior_path_is_sensitive(entry_path);
+      obs->cls = av_behavior_classify_path(entry_path);
       obs->pseudo = av_behavior_path_is_pseudo_fs(entry_path);
       obs->noise = av_behavior_path_is_rapid_write_noise(entry_path);
       /* The counting key must be the observed pathname: a worker that
@@ -2030,7 +2073,7 @@ static int entry_file_open(struct kretprobe_instance *ri,
       snprintf(fallback, sizeof(fallback), "<unresolved:%d:%p>",
                task_tgid_nr(current), path->dentry);
       obs->path_hash = av_behavior_path_hash(fallback);
-      /* 'sensitive' is unknown, not a real "no" verdict: the worker must
+      /* 'cls' is unknown, not a real "no" verdict: the worker must
        * reclassify from its own render or fail closed. The same applies
        * to the two exclusions: kretprobe instances are recycled, so a
        * stale pseudo=true from a previous open would skip BOTH heuristics
@@ -2038,11 +2081,26 @@ static int entry_file_open(struct kretprobe_instance *ri,
        * even when the worker renders this path successfully. When the
        * render succeeded above, keep the entry-time exclusions (the
        * worker's root may give a different, misleading pathname). */
-      obs->sensitive = false;
+      obs->cls = AV_PATH_NORMAL;
       obs->pseudo = false;
       obs->noise = false;
     }
-    obs->sensitive_known = (entry_path != NULL);
+    obs->chrooted |= av_task_is_chrooted();
+    obs->cls_known = (entry_path != NULL);
+    /* The worker classifies the name outside a chroot() as well, but an
+     * ancestor may be renamed before it runs. The path from the root of the
+     * filesystem is available here and shows a ~/.ssh above the chroot. It
+     * leaves out where that filesystem is mounted, so only the credential
+     * directories count, which are the same everywhere. This overwrites
+     * buf, and with it entry_path. */
+    if (entry_path && obs->chrooted && obs->cls != AV_PATH_KILL) {
+      const char *fs_path = dentry_path_raw(path->dentry, buf, PATH_MAX);
+
+      if (!IS_ERR(fs_path) && av_behavior_path_is_credential(fs_path)) {
+        obs->cls = AV_PATH_KILL;
+        obs->pseudo = false; /* ~/.ssh/proc/x is not a pseudo-filesystem */
+      }
+    }
     kfree(buf);
   }
 
@@ -2187,10 +2245,11 @@ static int exit_file_open(struct kretprobe_instance *ri,
   fw->target_pid = get_task_pid(current, PIDTYPE_PID);
   fw->pid = obs->pid;
   fw->flags = obs->flags;
-  fw->sensitive = obs->sensitive;
-  fw->sensitive_known = obs->sensitive_known;
+  fw->cls = obs->cls;
+  fw->cls_known = obs->cls_known;
   fw->pseudo = obs->pseudo;
   fw->noise = obs->noise;
+  fw->chrooted = obs->chrooted;
   /* FMODE_CREATED is visible at entry for security_file_open()/vfs_open(),
    * but for finish_open() it is set by the probed function's own body
    * (or by the filesystem calling it) before do_dentry_open() runs, so
@@ -2492,10 +2551,12 @@ static void av_unregister_open_probe(void) {
  * The parent directories are locked by the caller, so the names cannot
  * change under the handler. The path is rendered right here rather than in
  * the worker, so renaming an ancestor afterwards does not change the
- * verdict. The exception is a caller in a plain chroot(): its path as seen
- * from outside can only be rendered in the worker (d_path() uses the
- * calling task's root, and the kernel exports no form that does not), so an
- * ancestor renamed before the worker runs is seen under its new name. */
+ * verdict. For a caller in a plain chroot() the hook looks above the chroot
+ * as well, but only up to the root of the file's own filesystem
+ * (av_look_above_chroot()). Its full path as seen from outside can only be
+ * rendered in the worker (d_path() uses the calling task's root, and the
+ * kernel exports no form that does not). So a sensitive directory above the
+ * file's mount is missed if an ancestor is renamed before the worker runs. */
 
 /* A rendered directory plus '/' plus one name always fits. */
 #define AV_EVENT_PATH_MAX (PATH_MAX + NAME_MAX + 2)
@@ -2547,33 +2608,35 @@ static void av_render_late(const struct path *dir, const char *entry,
   strscpy(out + len, strrchr(entry, '/') + 1, AV_EVENT_PATH_MAX - len);
 }
 
-/* Whether the caller's root is a plain chroot() into a directory. d_path()
- * then hides everything above it: a process chrooted into ~/.ssh (possible
- * without privileges, in a user namespace) would delete "/id_ed25519". The
- * worker then renders the path from outside as well. A container or a
- * switch_root()ed system has a mount root here instead, and is not affected.
- * The mount is freed after an RCU grace period. A thread sharing this
- * task's fs_struct can chroot() at any time, so callers ask both before and
- * after rendering; only a root changed and changed back between the two
- * goes unnoticed. */
-static bool av_task_is_chrooted(void) {
-  const struct fs_struct *fs = current->fs;
-  const struct vfsmount *mnt;
-  bool chrooted = false;
-
-  if (!fs)
-    return false;
-  rcu_read_lock();
-  mnt = READ_ONCE(fs->root.mnt);
-  if (mnt)
-    chrooted = READ_ONCE(fs->root.dentry) != mnt->mnt_root;
-  rcu_read_unlock();
-  return chrooted;
+/* What removing `path` leads to, as av_behavior_check_unlink() decides it. */
+static enum av_path_class av_removal_class(const char *path) {
+  return av_behavior_path_is_pseudo_fs(path) ? AV_PATH_NORMAL
+                                             : av_behavior_classify_path(path);
 }
 
-static bool av_path_is_flagged(const char *path) {
-  return av_behavior_path_is_sensitive(path) &&
-         !av_behavior_path_is_pseudo_fs(path);
+/* By the time the worker looks from outside a chroot, someone can have
+ * renamed the directory the caller is chrooted into. So look above it in the
+ * hook too, as far as atomic context allows: up to the root of the file's own
+ * filesystem. That leaves out where the filesystem is mounted, so only the
+ * credential directories count, which are the same everywhere. `inside` is
+ * the path within the chroot. Returns the name that kills, for the caller to
+ * kfree(), or NULL if there is none or `inside` kills by itself. */
+static char *av_look_above_chroot(const struct dentry *dentry,
+                                  const char *inside) {
+  char *buf, *p;
+
+  if (av_removal_class(inside) == AV_PATH_KILL)
+    return NULL;
+  buf = kmalloc(PATH_MAX, GFP_ATOMIC);
+  if (!buf)
+    return NULL;
+  p = dentry_path_raw(dentry, buf, PATH_MAX);
+  if (IS_ERR(p) || !av_behavior_path_is_credential(p)) {
+    kfree(buf);
+    return NULL;
+  }
+  memmove(buf, p, strlen(p) + 1);
+  return buf;
 }
 
 struct av_remove_work {
@@ -2589,12 +2652,17 @@ static void av_remove_work_fn(struct work_struct *w) {
   struct av_remove_work *rw = container_of(w, struct av_remove_work, work);
 
   if (rw->late) {
-    if (!av_path_is_flagged(rw->path)) {
+    enum av_path_class cls = av_removal_class(rw->path);
+
+    /* The higher class of the two names decides: one that is only logged
+     * must not hide one that kills. */
+    if (cls != AV_PATH_KILL) {
       char *buf = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
 
       if (buf) {
         av_render_late(&rw->dir, rw->path, buf);
-        strscpy(rw->path, buf, sizeof(rw->path));
+        if (av_removal_class(buf) > cls)
+          strscpy(rw->path, buf, sizeof(rw->path));
         kfree(buf);
       }
     }
@@ -2623,7 +2691,14 @@ static int schedule_remove_work(const struct path *dir,
   rw->late = av_task_is_chrooted();
   av_render_entry(dir, dentry, rw->path);
   rw->late |= av_task_is_chrooted();
-  if ((!rw->late && !av_path_is_flagged(rw->path)) ||
+  if (rw->late) {
+    char *outside = av_look_above_chroot(dentry, rw->path);
+
+    if (outside)
+      strscpy(rw->path, outside, sizeof(rw->path));
+    kfree(outside);
+  }
+  if ((!rw->late && av_removal_class(rw->path) == AV_PATH_NORMAL) ||
       !av_work_admit_nonexec()) {
     kfree(rw);
     return 0;
@@ -2666,29 +2741,36 @@ struct av_rename_work {
   struct path old_dir;    /* both pinned only if `late` */
   struct path new_dir;
   bool late;
+  char *old_outside; /* av_look_above_chroot() results, freed by the worker. */
+  char *new_outside; /* Kept apart from the names below, which the burst
+                      * check and its exclusions need as the caller sees them */
   char oldpath[AV_EVENT_PATH_MAX];
   char newpath[AV_EVENT_PATH_MAX];
 };
 
 static void av_rename_work_fn(struct work_struct *w) {
   struct av_rename_work *rw = container_of(w, struct av_rename_work, work);
-  char *old_late = NULL;
-  char *new_late = NULL;
 
   if (rw->late) {
-    old_late = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
-    new_late = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
-    if (old_late)
-      av_render_late(&rw->old_dir, rw->oldpath, old_late);
-    if (new_late)
-      av_render_late(&rw->new_dir, rw->newpath, new_late);
+    /* A name the hook already found to be sensitive stays as it was. */
+    if (!rw->old_outside) {
+      rw->old_outside = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
+      if (rw->old_outside)
+        av_render_late(&rw->old_dir, rw->oldpath, rw->old_outside);
+    }
+    if (!rw->new_outside) {
+      rw->new_outside = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
+      if (rw->new_outside)
+        av_render_late(&rw->new_dir, rw->newpath, rw->new_outside);
+    }
     path_put(&rw->old_dir);
     path_put(&rw->new_dir);
   }
-  av_behavior_check_rename(rw->pid, rw->oldpath, rw->newpath, old_late,
-                           new_late, rw->target_pid, rw->process_cookie);
-  kfree(new_late);
-  kfree(old_late);
+  av_behavior_check_rename(rw->pid, rw->oldpath, rw->newpath, rw->old_outside,
+                           rw->new_outside, rw->target_pid,
+                           rw->process_cookie);
+  kfree(rw->new_outside);
+  kfree(rw->old_outside);
 
   put_pid(rw->target_pid);
   kfree(rw);
@@ -2725,7 +2807,11 @@ static int handler_pre_path_rename(struct kprobe *p, struct pt_regs *regs) {
   av_render_entry(old_dir, old_dentry, rw->oldpath);
   av_render_entry(new_dir, new_dentry, rw->newpath);
   rw->late |= av_task_is_chrooted();
+  rw->old_outside = NULL;
+  rw->new_outside = NULL;
   if (rw->late) {
+    rw->old_outside = av_look_above_chroot(old_dentry, rw->oldpath);
+    rw->new_outside = av_look_above_chroot(new_dentry, rw->newpath);
     rw->old_dir = *old_dir;
     rw->new_dir = *new_dir;
     path_get(&rw->old_dir);
