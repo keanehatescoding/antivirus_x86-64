@@ -631,13 +631,15 @@ static int ob_tmpfile(int i) {
   return fd < 0 || close(fd) != 0;
 }
 
-/* Create a file, delete it, and open it again through /proc. */
+/* Create a file, delete it, and open it again through /proc. O_EXCL, as
+ * mkstemp() uses: without it, on a guest whose clock only moves once per
+ * tick, creating and then deleting looks like deleting and recreating. */
 static int ob_deleted(int i) {
   char path[64];
   int fd, again;
 
   snprintf(path, sizeof(path), OB_DIR "/d%d", i);
-  fd = open(path, O_CREAT | O_RDWR, 0600);
+  fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
   if (fd < 0 || unlink(path) != 0)
     return 1;
   snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
