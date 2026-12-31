@@ -1156,19 +1156,20 @@ static void av_kill(struct pid *target_pid, const char *path, const char *type,
    * without the dev/ino/size identity fields rather than skipping
    * the kill - inconclusive identity info doesn't mean don't act
    * on the type/reason that got us to av_kill() in the first
-   * place. */
+   * place. target=exited comes before the path: printk cuts a record
+   * off at 1024 bytes, and a path can be longer. */
   if (ident) {
     pr_alert(
         "kernel-av: event=detected action=%s type=%s "
-        "path=\"%s\" reason=\"%s\" pid=%d dev=%u:%u ino=%lu size=%lld%s\n",
-        killed ? "kill" : "none", type, av_log_str(esc_path), reason,
-        pid_nr(target_pid), MAJOR(ident->dev), MINOR(ident->dev), ident->ino,
-        (long long)ident->size, killed ? "" : " target=exited");
+        "path=\"%s\" reason=\"%s\" pid=%d dev=%u:%u ino=%lu size=%lld\n",
+        killed ? "kill" : "none target=exited", type, av_log_str(esc_path),
+        reason, pid_nr(target_pid), MAJOR(ident->dev), MINOR(ident->dev),
+        ident->ino, (long long)ident->size);
   } else {
     pr_alert("kernel-av: event=detected action=%s type=%s "
-             "path=\"%s\" reason=\"%s\" pid=%d%s\n",
-             killed ? "kill" : "none", type, av_log_str(esc_path), reason,
-             pid_nr(target_pid), killed ? "" : " target=exited");
+             "path=\"%s\" reason=\"%s\" pid=%d\n",
+             killed ? "kill" : "none target=exited", type,
+             av_log_str(esc_path), reason, pid_nr(target_pid));
   }
   kfree(esc_path);
 }
