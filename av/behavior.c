@@ -1779,15 +1779,12 @@ static bool is_extension_append_rename(const char *old_path,
  *
  * v1.0.0-merge: structured key=value log format, matching main.c's
  * av_kill - see its comment for why. */
-/* Returns true when the target was found (killed, or suppressed by the
- * PID-1 guard / protected list) and false when it no longer exists, so a
- * caller with a reason worth keeping can log it itself. `image_may_be_gone`
- * is for the self-delete reports: the protected-list lookup then looks
- * through the " (deleted)" suffix, see target_is_protected(). */
-static bool kill_target(struct pid *target_pid, const char *path,
+/* Always writes one record: killed, suppressed by the PID-1 guard or the
+ * protected list, or already gone. `image_may_be_gone` is for the
+ * self-delete reports: the protected-list lookup then looks through the
+ * " (deleted)" suffix, see target_is_protected(). */
+static void kill_target(struct pid *target_pid, const char *path,
                         const char *reason, bool image_may_be_gone) {
-  const struct task_struct *task; /* only tested: kill_pid() takes the pid */
-  bool found = false;
   char *protected_path;
   /* av_log_escape() for path/protected_exe, not %s or %*pE (#166) -
    * same log-injection reasoning as av_kill() in main.c, see its
@@ -1800,7 +1797,7 @@ static bool kill_target(struct pid *target_pid, const char *path,
              "path=\"%s\" reason=\"%s\" pid=1\n",
              av_log_str(esc_path), reason);
     kfree(esc_path);
-    return true;
+    return;
   }
   /* PATH_MAX (4096) is far too large for the kernel stack (typically
    * 8-16KB total, shared with everything else on this call path) -
@@ -1823,36 +1820,30 @@ static bool kill_target(struct pid *target_pid, const char *path,
     kfree(esc_exe);
     kfree(protected_path);
     kfree(esc_path);
-    return true;
+    return;
   }
   kfree(protected_path);
 
-  rcu_read_lock();
-  task = pid_task(target_pid, PIDTYPE_PID);
-  if (task) {
-    /* kill_pid(), not send_sig(): send_sig() is thread-scoped, and to a
-     * thread-group leader that has already exited (a zombie, still the
-     * task a tgid pid names while other threads run) it does not start a
-     * group exit at all, so the rest of the process would carry on.
-     * kill_pid() delivers to the group, picking a live thread. priv=1:
-     * this is the module acting, not a signal from user space, so no
-     * kill() permission check.
-     *
-     * The record is written after the call, from its result: the task
-     * can be reaped between pid_task() above and the signal, and
-     * kill_pid() then returns -ESRCH. That is "no longer exists", not a
-     * kill, so it must not log action=kill and must let a self-delete
-     * caller write its own detection-only record. */
-    if (kill_pid(target_pid, SIGKILL, 1) != -ESRCH) {
-      found = true;
-      pr_alert("kernel-av: event=detected action=kill type=behavioral "
-               "path=\"%s\" reason=\"%s\" pid=%d\n",
-               av_log_str(esc_path), reason, pid_nr(target_pid));
-    }
-  }
-  rcu_read_unlock();
+  /* kill_pid(), not send_sig(): send_sig() is thread-scoped, and to a
+   * thread-group leader that has already exited (a zombie, still the
+   * task a tgid pid names while other threads run) it does not start a
+   * group exit at all, so the rest of the process would carry on.
+   * kill_pid() delivers to the group, picking a live thread. priv=1:
+   * this is the module acting, not a signal from user space, so no
+   * kill() permission check.
+   *
+   * -ESRCH: this runs in a worker, and by now the process exited by
+   * itself or another worker killed it. What it did still happened, so
+   * record it, but without claiming a kill. */
+  if (kill_pid(target_pid, SIGKILL, 1) != -ESRCH)
+    pr_alert("kernel-av: event=detected action=kill type=behavioral "
+             "path=\"%s\" reason=\"%s\" pid=%d\n",
+             av_log_str(esc_path), reason, pid_nr(target_pid));
+  else
+    pr_alert("kernel-av: event=detected action=none type=behavioral "
+             "path=\"%s\" reason=\"%s\" pid=%d target=exited\n",
+             av_log_str(esc_path), reason, pid_nr(target_pid));
   kfree(esc_path);
-  return found;
 }
 
 static void kill_with_reason(struct pid *target_pid, const char *path,
@@ -2737,18 +2728,7 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
 
   reason = overwrite ? "self-overwriting binary (possible dropper/backdoor)"
                      : "self-deleting binary (possible dropper/backdoor)";
-  if (!kill_target(target_pid, path, reason, true)) {
-    /* Another worker (sensitive-path unlink, rapid-write, ...) killed the
-     * process first, or it exited on its own. The detection still
-     * happened and its reason would otherwise vanish from the log, so
-     * record it without claiming a kill. */
-    char *esc_path = av_log_escape(path, GFP_KERNEL);
-
-    pr_alert("kernel-av: event=detected action=none type=behavioral "
-             "path=\"%s\" reason=\"%s\" pid=%d target=exited\n",
-             av_log_str(esc_path), reason, pid);
-    kfree(esc_path);
-  }
+  kill_target(target_pid, path, reason, true);
 }
 
 void av_behavior_check_rename(pid_t pid, const char *oldpath,

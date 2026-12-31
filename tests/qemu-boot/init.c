@@ -653,12 +653,136 @@ static int finish_route_case(const struct route_case *c, pid_t pid) {
   return 0;
 }
 
+/* ---- write-intent open bursts ----
+ *
+ * Opening many existing files for writing is killed as a rapid
+ * modification. Message queues are not files, and an unnamed temporary
+ * file is a new one: bursts of those must survive. Each of these returns
+ * nonzero when the call failed. */
+#define OB_DIR "/tmp/ob"
+#define OB_SSH OB_DIR "/.ssh"
+
+static int ob_existing(int i) {
+  char path[64];
+  int fd;
+
+  snprintf(path, sizeof(path), OB_DIR "/f%d", i);
+  fd = open(path, O_WRONLY);
+  return fd < 0 || close(fd) != 0;
+}
+
+static int ob_mqueue(int i) {
+  struct mq_attr attr = {.mq_maxmsg = 1, .mq_msgsize = 1};
+  char name[32];
+  long fd;
+
+  snprintf(name, sizeof(name), "obq%d", i);
+  fd = syscall(SYS_mq_open, name, O_CREAT | O_RDWR, 0600, &attr);
+  return fd < 0 || close((int)fd) != 0 || syscall(SYS_mq_unlink, name) != 0;
+}
+
+/* The two kinds of O_TMPFILE: without O_EXCL it can be given a name. */
+static int ob_tmpfile(int i) {
+  int fd = open(OB_DIR, O_TMPFILE | O_RDWR | (i % 2 ? O_EXCL : 0), 0600);
+
+  return fd < 0 || close(fd) != 0;
+}
+
+/* Create a file, delete it, and open it again through /proc. O_EXCL, as
+ * mkstemp() uses: without it, on a guest whose clock only moves once per
+ * tick, creating and then deleting looks like deleting and recreating. */
+static int ob_deleted(int i) {
+  char path[64];
+  int fd, again;
+
+  snprintf(path, sizeof(path), OB_DIR "/d%d", i);
+  fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+  if (fd < 0 || unlink(path) != 0)
+    return 1;
+  snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+  again = open(path, O_WRONLY);
+  return again < 0 || close(again) != 0 || close(fd) != 0;
+}
+
+static int ob_sensitive_tmpfile(int i) {
+  int fd = open(OB_SSH, O_TMPFILE | O_RDWR, 0600);
+
+  (void)i;
+  return fd < 0 || close(fd) != 0;
+}
+
+static int check_open_bursts(void) {
+  enum { BURST = 150 };
+  static const struct {
+    const char *name;
+    int (*open_one)(int i);
+    int count;
+    const char *reason; /* NULL: must survive */
+  } cases[] = {
+      {"message queues", ob_mqueue, BURST, NULL},
+      {"unnamed temporary files", ob_tmpfile, BURST, NULL},
+      {"deleted files, reopened", ob_deleted, BURST, NULL},
+      {"existing files", ob_existing, BURST,
+       "rapid file modification (possible ransomware pattern)"},
+      {"one unnamed file in .ssh", ob_sensitive_tmpfile, 1,
+       "write-intent open of sensitive path"},
+  };
+  enum { N = sizeof(cases) / sizeof(cases[0]) };
+  pid_t pids[N];
+  char path[64];
+  int i, failed = 0;
+
+  if (mkdir(OB_DIR, 0755) != 0 || mkdir(OB_SSH, 0700) != 0)
+    die("mkdir " OB_SSH);
+  for (i = 0; i < BURST; i++) {
+    snprintf(path, sizeof(path), OB_DIR "/f%d", i);
+    write_file(path, "x");
+  }
+  for (i = 0; i < N; i++) {
+    pids[i] = fork();
+    if (pids[i] < 0)
+      die("fork(open burst)");
+    if (pids[i] == 0) {
+      int j;
+
+      for (j = 0; j < cases[i].count; j++) {
+        if (cases[i].open_one(j))
+          _exit(45);
+      }
+      sleep_ms(1500); /* let the asynchronous kill land */
+      _exit(43);
+    }
+  }
+  for (i = 0; i < N; i++) {
+    int code, sig, ok;
+
+    wait_for_exit(pids[i], 15000, &code, &sig);
+    if (cases[i].reason) {
+      char needle[160];
+
+      snprintf(needle, sizeof(needle), "reason=\"%s\" pid=%d\n",
+               cases[i].reason, (int)pids[i]);
+      ok = sig == SIGKILL && strstr(read_kernel_log(), needle) != NULL;
+    } else {
+      ok = code == 43 && sig == 0;
+    }
+    outmsg("QEMU_TEST: open burst (%s) -> exit=%d sig=%d\n", cases[i].name,
+           code, sig);
+    if (!ok) {
+      outmsg("QEMU_TEST: FAIL: open burst (%s) should %s (43 = survived, "
+             "45 = a call failed)\n",
+             cases[i].name, cases[i].reason ? "be killed" : "survive");
+      failed = 1;
+    }
+  }
+  return failed;
+}
+
 /* mq_unlink() reaches security_inode_unlink() without security_path_unlink().
  * Before the first real unlink, that must not make av.ko report the path hook
  * as dead. Run right after the module is loaded; returns nonzero on failure. */
 static int check_no_false_dead_hook(void) {
-  /* As small as possible: av.ko's open hook can keep a queue alive for a
-   * moment, and a few default-sized ones reach RLIMIT_MSGQUEUE. */
+  /* As small as possible: a few default-sized ones reach RLIMIT_MSGQUEUE. */
   struct mq_attr attr = {.mq_maxmsg = 1, .mq_msgsize = 1};
   int i;
 
@@ -797,6 +921,94 @@ static int check_thread_cases(void) {
   for (i = 0; i < 5; i++)
     failed |= check_thread_case("sensitive open, then the thread exits",
                                 write_and_exit_thread);
+  return failed;
+}
+
+/* The kernel log line holding `needle`, up to 5 s after the fact, copied to
+ * `line`; returns 0 if there is none. */
+static int find_log_line(const char *needle, char *line, size_t size) {
+  int i;
+
+  for (i = 0; i < 50; i++) {
+    const char *log = read_kernel_log();
+    const char *p = strstr(log, needle);
+
+    if (p) {
+      const char *start = p;
+
+      while (start > log && start[-1] != '\n')
+        start--;
+      snprintf(line, size, "%.*s", (int)strcspn(start, "\n"), start);
+      return 1;
+    }
+    usleep(100 * 1000);
+  }
+  return 0;
+}
+
+/* av.ko's verdict comes from a worker. A process that is gone by then cannot
+ * be killed any more, but what it did must still be in the log, and not as a
+ * kill. */
+static int check_exited_cases(void) {
+  char needle[160], line[1024];
+  int i, status, gone = 0, failed = 0;
+  pid_t pid;
+
+  write_file("/tmp/eicar_gone.com", EICAR);
+  /* Hold the verdict back until the process has been reaped. */
+  write_param_int(TOCTOU_DELAY_PARAM, 500);
+  pid = fork();
+  if (pid < 0)
+    die("fork(exited case)");
+  if (pid == 0) {
+    execl("/tmp/eicar_gone.com", "/tmp/eicar_gone.com", (char *)NULL);
+    _exit(0); /* ENOEXEC: not a program, but av.ko has seen the exec */
+  }
+  if (waitpid(pid, &status, 0) != pid)
+    die("waitpid(exited case)");
+  snprintf(needle, sizeof(needle), " pid=%d dev=", (int)pid);
+  if (!find_log_line(needle, line, sizeof(line)))
+    line[0] = '\0';
+  write_param_int(TOCTOU_DELAY_PARAM, 0);
+  outmsg("QEMU_TEST: exited case (exec): status 0x%x, log: %s\n", status,
+         line);
+  if (status != 0 ||
+      !strstr(line, "event=detected action=none type=signature "
+                    "path=\"/tmp/eicar_gone.com\"") ||
+      !strstr(line, " target=exited")) {
+    outmsg("QEMU_TEST: FAIL: exited case (exec): expected a normal exit and "
+           "an action=none target=exited line\n");
+    failed = 1;
+  }
+
+  /* No way to hold this verdict back, so either side can win. */
+  for (i = 0; i < 20; i++) {
+    int killed, none;
+
+    write_file("/tmp/rt/.ssh/key", "x");
+    pid = fork();
+    if (pid < 0)
+      die("fork(exited case)");
+    if (pid == 0)
+      _exit(unlink("/tmp/rt/.ssh/key") != 0);
+    if (waitpid(pid, &status, 0) != pid)
+      die("waitpid(exited case)");
+    snprintf(needle, sizeof(needle),
+             "reason=\"deletion of sensitive path\" pid=%d", (int)pid);
+    if (!find_log_line(needle, line, sizeof(line)))
+      line[0] = '\0';
+    killed = strstr(line, "action=kill") != NULL;
+    none = strstr(line, "action=none") && strstr(line, " target=exited");
+    gone += none;
+    if (killed == none || (WIFEXITED(status) && WEXITSTATUS(status) != 0)) {
+      outmsg("QEMU_TEST: FAIL: exited case (unlink %d): status 0x%x, log: %s\n",
+             i, status, line);
+      failed = 1;
+    }
+  }
+  outmsg("QEMU_TEST: exited case (unlink): %d of 20 were gone before the "
+         "verdict\n",
+         gone);
   return failed;
 }
 
@@ -1021,6 +1233,12 @@ int main(int argc, char *const argv[]) {
     return 1;
   }
   outmsg("QEMU_TEST: thread check passed\n");
+  if (check_exited_cases()) {
+    outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
+    reboot(RB_POWER_OFF);
+    return 1;
+  }
+  outmsg("QEMU_TEST: exited process check passed\n");
 
   /* ---- regression case: cold-pathname exec (#87) ----
    * The old syscall-entry kprobe copied the pathname with
@@ -1894,6 +2112,13 @@ int main(int argc, char *const argv[]) {
     }
   }
   outmsg("QEMU_TEST: unlink/rmdir/rename route check passed\n");
+
+  if (check_open_bursts()) {
+    outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
+    reboot(RB_POWER_OFF);
+    return 1;
+  }
+  outmsg("QEMU_TEST: open burst check passed\n");
 
   pass_and_poweroff();
   return 0; /* unreached */
