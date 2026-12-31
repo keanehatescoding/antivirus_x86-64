@@ -197,7 +197,11 @@ static struct kprobe kp_inode_rename = {
  * finish_open() kretprobe alongside vfs_open() in that case. finish_open()
  * is reached exactly when the filesystem finishes the open itself, so the
  * two probes are disjoint by construction and need no dedup, and both feed
- * the same av_fileopen_work path. If neither probe can be used,
+ * the same av_fileopen_work path. Since Linux 7.4 do_open() calls
+ * vfs_open_consume() where it called vfs_open(), so that is probed instead
+ * where it exists; everything said about vfs_open() here holds for it too.
+ * What still calls vfs_open() there is O_PATH, nfsd and kernel-internal
+ * opens. If neither probe can be used,
  * write-intent tracking stays off and avctl hook reports NONE - see
  * av_register_open_probe(). */
 struct av_fileopen_work; /* defined with the deferred work item below */
@@ -210,6 +214,13 @@ static struct kretprobe kr_file_open = {
  * (kp.addr, list heads) is left behind. */
 static struct kretprobe kr_file_open_vfs = {
     .kp.symbol_name = "vfs_open",
+    .data_size = sizeof(struct av_fileopen_work *),
+};
+/* The same fallback on Linux 7.4+, with the same two arguments. It takes
+ * over the caller's path reference and clears *path, so argument 0 is only
+ * valid at entry; the exit handler uses file->f_path. */
+static struct kretprobe kr_file_open_consume = {
+    .kp.symbol_name = "vfs_open_consume",
     .data_size = sizeof(struct av_fileopen_work *),
 };
 /* Complement to the vfs_open() fallback: finish_open() is reached exactly
@@ -364,7 +375,8 @@ MODULE_PARM_DESC(av_toctou_test_delay_ms,
 
 /* Force one of the two kretprobes for debugging. 0 (default) = prefer
  * security_file_open, fall back to vfs_open when its self-test fails;
- * 1 = security_file_open only; 2 = vfs_open only. A forced mode that cannot
+ * 1 = security_file_open only; 2 = vfs_open only (vfs_open_consume where
+ * the kernel has it, Linux 7.4+). A forced mode that cannot
  * be used leaves write-intent tracking off (with a loud load-time error);
  * it never silently switches to the other probe. */
 static int av_open_hook; /* 0 = auto, 1 = security_file_open, 2 = vfs_open */
@@ -387,7 +399,7 @@ static const struct kernel_param_ops av_open_hook_ops = {
 };
 module_param_cb(av_open_hook, &av_open_hook_ops, &av_open_hook, 0444);
 MODULE_PARM_DESC(av_open_hook,
-                 "Force a write-intent open kretprobe: 0 = auto (prefer security_file_open, fall back to vfs_open), 1 = security_file_open only, 2 = vfs_open only (default 0; debugging aid; values outside 0..2 are rejected)");
+                 "Force a write-intent open kretprobe: 0 = auto (prefer security_file_open, fall back to vfs_open), 1 = security_file_open only, 2 = vfs_open only, or vfs_open_consume on Linux 7.4+ (default 0; debugging aid; values outside 0..2 are rejected)");
 
 /* Which hook actually won at load, for operators and CI. */
 static const char *av_active_open_hook = "none";
@@ -400,7 +412,7 @@ static const struct kernel_param_ops av_active_open_hook_ops = {
 };
 module_param_cb(av_active_open_hook, &av_active_open_hook_ops, NULL, 0444);
 MODULE_PARM_DESC(av_active_open_hook,
-                 "active write-intent open hook (read-only: security_file_open, vfs_open, or none)");
+                 "active write-intent open hook (read-only: security_file_open, vfs_open_consume, vfs_open, or none)");
 /* Read-only: "yes" when the finish_open() kretprobe complements the
  * vfs_open() fallback (registered at load), "no" otherwise. avctl hook
  * uses it to report whether atomic opens are observed too. */
@@ -1077,10 +1089,14 @@ static struct proc_dir_entry *daemon_policy_proc_entry;
  * v1.0.0-merge: structured key=value log format (event=... type=...
  * etc.) instead of free-form sentences, so dmesg output is grep/awk-
  * parseable for any future log aggregation. Kept on one line per
- * event deliberately. */
+ * event deliberately.
+ *
+ * `target_pid` names the thread group. Never a thread id: exec from a
+ * thread other than the leader takes over the leader's pid and drops its
+ * own, so a pid taken in the exec hook would name nothing by the time a
+ * verdict is in. */
 static void av_kill(struct pid *target_pid, const char *path, const char *type,
                     const char *reason, const struct av_file_identity *ident) {
-  struct task_struct *task;
   char *protected_path;
   char *esc_path;
   /* path/protected_exe go through av_log_escape() (logfmt.c), not a
@@ -1127,9 +1143,9 @@ static void av_kill(struct pid *target_pid, const char *path, const char *type,
   }
   kfree(protected_path);
 
-  rcu_read_lock();
-  task = pid_task(target_pid, PIDTYPE_PID);
-  if (task) {
+  /* kill_pid() signals the whole group through a live thread, and logging
+   * depends on its result: see the same call in behavior.c. */
+  if (kill_pid(target_pid, SIGKILL, 1) != -ESRCH) {
     /* The only current callers always pass &ident (a local struct,
      * never NULL) - but av_kill() takes a pointer and this is a
      * module that SIGKILLs things, so a cheap guard against a future
@@ -1151,9 +1167,7 @@ static void av_kill(struct pid *target_pid, const char *path, const char *type,
                "path=\"%s\" reason=\"%s\" pid=%d\n",
                type, av_log_str(esc_path), reason, pid_nr(target_pid));
     }
-    send_sig(SIGKILL, task, 0);
   }
-  rcu_read_unlock();
   kfree(esc_path);
 }
 
@@ -1455,7 +1469,8 @@ static int handler_pre_bprm_check(struct kprobe *p, struct pt_regs *regs) {
   }
 
   aw->file = get_file(bprm->file);
-  aw->target_pid = get_task_pid(current, PIDTYPE_PID);
+  /* The group, not the thread: see av_kill(). */
+  aw->target_pid = get_pid(task_tgid(current));
   aw->tgid = task_tgid_nr(current);
   aw->start_time = current->group_leader->start_time;
   aw->fail_closed = atomic_read(&av_daemon_fail_closed);
@@ -1761,10 +1776,11 @@ struct av_fileopen_obs {
   const struct file *file; /* borrowed; valid only until probed fn returns */
   pid_t pid;
   int flags;
-  bool sensitive;
-  bool sensitive_known;
+  enum av_path_class cls;
+  bool cls_known;
   bool pseudo;
   bool noise;
+  bool chrooted; /* av_task_is_chrooted() around the entry rendering */
   bool created; /* FMODE_CREATED at entry; consumed by #263's split */
   /* finish_open() only: the dentry argument was negative at entry (not
    * found by lookup). Distinguishes a create attempt from opening an
@@ -1786,20 +1802,45 @@ struct av_fileopen_obs {
   bool has_file;
 };
 
+/* Whether the caller's root is a plain chroot() into a directory. d_path()
+ * then hides everything above it: a process chrooted into ~/.ssh (possible
+ * without privileges, in a user namespace) would delete "/id_ed25519". The
+ * worker then renders the path from outside as well. A container or a
+ * switch_root()ed system has a mount root here instead, and is not affected.
+ * The mount is freed after an RCU grace period. A thread sharing this
+ * task's fs_struct can chroot() at any time, so callers ask both before and
+ * after rendering; only a root changed and changed back between the two
+ * goes unnoticed. */
+static bool av_task_is_chrooted(void) {
+  const struct fs_struct *fs = current->fs;
+  const struct vfsmount *mnt;
+  bool chrooted = false;
+
+  if (!fs)
+    return false;
+  rcu_read_lock();
+  mnt = READ_ONCE(fs->root.mnt);
+  if (mnt)
+    chrooted = READ_ONCE(fs->root.dentry) != mnt->mnt_root;
+  rcu_read_unlock();
+  return chrooted;
+}
+
 struct av_fileopen_work {
   struct work_struct work;
   struct pid *target_pid;
   pid_t pid; /* tgid, not thread id - behavior.c keys by thread group */
   int flags;
-  bool sensitive; /* verdict from the entry-rendered path */
+  enum av_path_class cls; /* verdict from the entry-rendered path */
   /* Entry rendering can fail (GFP_ATOMIC kmalloc or d_path() error). In
-   * that case sensitive is not a real "no" verdict but "unknown", and the
-   * worker must not treat it as non-sensitive - see av_fileopen_work_fn().
+   * that case cls is not a real "no" verdict but "unknown", and the
+   * worker must not treat it as AV_PATH_NORMAL - see av_fileopen_work_fn().
    * pseudo/noise have a safe default (false = "not excluded") and need no
    * such flag. */
-  bool sensitive_known;
+  bool cls_known;
   bool pseudo;
   bool noise;
+  bool chrooted; /* the entry path hides what is above the chroot */
   /* Created-vs-existing input for the #256 split in behavior.c:
    * obs->created at entry || FMODE_CREATED at probed-fn exit ||
    * late-set atomic-open creation (see av_finish_open_creates_late()). */
@@ -1820,7 +1861,8 @@ static void av_fileopen_work_fn(struct work_struct *w) {
   char *buf = kmalloc(PATH_MAX, GFP_KERNEL);
   const char *abs_path = NULL;
   bool render_ok = false;
-  bool sensitive;
+  bool pseudo = fw->pseudo;
+  enum av_path_class cls;
   char fallback[128];
 
   if (buf) {
@@ -1842,24 +1884,39 @@ static void av_fileopen_work_fn(struct work_struct *w) {
     abs_path = fallback;
   }
 
-  if (fw->sensitive_known) {
-    sensitive = fw->sensitive;
+  if (fw->cls_known) {
+    cls = fw->cls;
+    /* As for unlink and rename, the higher class of the names inside and
+     * outside a chroot() decides. The hook has already looked for a kill
+     * within the file's own filesystem; this adds the mounts above it. The
+     * name comes from this worker, so it may only raise the frozen class,
+     * never lower it. */
+    if (fw->chrooted && render_ok) {
+      enum av_path_class outside = av_behavior_classify_path(abs_path);
+
+      if (outside == AV_PATH_KILL)
+        pseudo = false; /* as in the hook */
+      cls = max(cls, outside);
+    }
   } else {
     /* The entry handler could not render the path, so it has no policy
      * verdict to freeze. "unknown" must not silently become "not
      * sensitive": a write to /etc/passwd whose GFP_ATOMIC allocation
      * failed would otherwise escape the sensitive-path check. Classify
      * from the late render when it worked (best available information),
-     * and fail closed otherwise so the check still runs. */
-    sensitive = render_ok ? av_behavior_path_is_sensitive(abs_path) : true;
+     * and fail closed otherwise so the check still runs. The late render
+     * uses this worker's root: a chrooted task's /etc/passwd shows up as
+     * /rootfs/etc/passwd, which must not pass for a harmless copy. */
+    cls = render_ok ? av_behavior_classify_unrooted_path(abs_path)
+                    : AV_PATH_KILL;
   }
-  /* 'pseudo' and 'noise' are the entry-time decisions: reapplying either
-   * exclusion to a worker-rendered path would drop a chrooted
-   * /etc/passwd (rendered under /dev/) or turn /documents/fN into a
-   * fake cache path under /.cache/rootfs/. */
+  /* 'noise', and 'pseudo' but for the case above, are the entry-time
+   * decisions: reapplying either exclusion to a worker-rendered path would
+   * drop a chrooted /etc/passwd (rendered under /dev/) or turn
+   * /documents/fN into a fake cache path under /.cache/rootfs/. */
   av_behavior_check_openat_preclassified(fw->pid, abs_path, fw->flags,
-                                         fw->target_pid, sensitive,
-                                         fw->pseudo, fw->noise,
+                                         fw->target_pid, cls,
+                                         pseudo, fw->noise,
                                          fw->path_hash, fw->created,
                                          fw->unlink_identity,
                                          fw->unlink_observed_ns,
@@ -1903,6 +1960,7 @@ static bool av_finish_open_may_create_late(const struct path *path,
  *  vfs_open(path, file): argument 0 is the resolved path, argument 1 the
  *      file. file->f_path is still uninitialised here, so the path MUST
  *      come from argument 0.
+ *  vfs_open_consume(path, file): same as vfs_open().
  *  finish_open(file, dentry, ...): argument 0 is the file and argument 1
  *      the dentry. At entry the probed function has not stored the dentry
  *      into file->f_path yet (it assigns file->f_path.dentry = dentry in
@@ -1945,7 +2003,8 @@ static int entry_file_open(struct kretprobe_instance *ri,
     file = (const struct file *)regs_get_kernel_argument(regs, 0);
     path = file ? &file->f_path : NULL;
   } else {
-    /* vfs_open(const struct path *path, struct file *file, ...): argument 0
+    /* vfs_open(const struct path *path, struct file *file, ...) and
+     * vfs_open_consume(struct path *path, struct file *file): argument 0
      * is the path; file->f_path is not yet initialised. */
     path = (const struct path *)regs_get_kernel_argument(regs, 0);
     file = (const struct file *)regs_get_kernel_argument(regs, 1);
@@ -1993,13 +2052,14 @@ static int entry_file_open(struct kretprobe_instance *ri,
     char *buf = kmalloc(PATH_MAX, GFP_ATOMIC);
     const char *entry_path = NULL;
 
+    obs->chrooted = av_task_is_chrooted();
     if (buf) {
       entry_path = d_path(path, buf, PATH_MAX);
       if (IS_ERR(entry_path))
         entry_path = NULL;
     }
     if (entry_path) {
-      obs->sensitive = av_behavior_path_is_sensitive(entry_path);
+      obs->cls = av_behavior_classify_path(entry_path);
       obs->pseudo = av_behavior_path_is_pseudo_fs(entry_path);
       obs->noise = av_behavior_path_is_rapid_write_noise(entry_path);
       /* The counting key must be the observed pathname: a worker that
@@ -2016,7 +2076,7 @@ static int entry_file_open(struct kretprobe_instance *ri,
       snprintf(fallback, sizeof(fallback), "<unresolved:%d:%p>",
                task_tgid_nr(current), path->dentry);
       obs->path_hash = av_behavior_path_hash(fallback);
-      /* 'sensitive' is unknown, not a real "no" verdict: the worker must
+      /* 'cls' is unknown, not a real "no" verdict: the worker must
        * reclassify from its own render or fail closed. The same applies
        * to the two exclusions: kretprobe instances are recycled, so a
        * stale pseudo=true from a previous open would skip BOTH heuristics
@@ -2024,11 +2084,26 @@ static int entry_file_open(struct kretprobe_instance *ri,
        * even when the worker renders this path successfully. When the
        * render succeeded above, keep the entry-time exclusions (the
        * worker's root may give a different, misleading pathname). */
-      obs->sensitive = false;
+      obs->cls = AV_PATH_NORMAL;
       obs->pseudo = false;
       obs->noise = false;
     }
-    obs->sensitive_known = (entry_path != NULL);
+    obs->chrooted |= av_task_is_chrooted();
+    obs->cls_known = (entry_path != NULL);
+    /* The worker classifies the name outside a chroot() as well, but an
+     * ancestor may be renamed before it runs. The path from the root of the
+     * filesystem is available here and shows a ~/.ssh above the chroot. It
+     * leaves out where that filesystem is mounted, so only the credential
+     * directories count, which are the same everywhere. This overwrites
+     * buf, and with it entry_path. */
+    if (entry_path && obs->chrooted && obs->cls != AV_PATH_KILL) {
+      const char *fs_path = dentry_path_raw(path->dentry, buf, PATH_MAX);
+
+      if (!IS_ERR(fs_path) && av_behavior_path_is_credential(fs_path)) {
+        obs->cls = AV_PATH_KILL;
+        obs->pseudo = false; /* ~/.ssh/proc/x is not a pseudo-filesystem */
+      }
+    }
     kfree(buf);
   }
 
@@ -2170,13 +2245,16 @@ static int exit_file_open(struct kretprobe_instance *ri,
    * uses the frozen verdicts above and only renders for the log line. */
   fw->path = obs->file->f_path;
   path_get(&fw->path);
-  fw->target_pid = get_task_pid(current, PIDTYPE_PID);
+  /* The group: a thread that exits right after its open must not take the
+   * target with it. */
+  fw->target_pid = get_pid(task_tgid(current));
   fw->pid = obs->pid;
   fw->flags = obs->flags;
-  fw->sensitive = obs->sensitive;
-  fw->sensitive_known = obs->sensitive_known;
+  fw->cls = obs->cls;
+  fw->cls_known = obs->cls_known;
   fw->pseudo = obs->pseudo;
   fw->noise = obs->noise;
+  fw->chrooted = obs->chrooted;
   /* FMODE_CREATED is visible at entry for security_file_open()/vfs_open(),
    * but for finish_open() it is set by the probed function's own body
    * (or by the filesystem calling it) before do_dentry_open() runs, so
@@ -2294,7 +2372,11 @@ static enum av_open_probe_test av_open_probe_selftest(const char *sym) {
 /* Never fails the module load: with no usable probe the module stays up
  * with write-intent tracking off (see the NONE path below). */
 static void av_register_open_probe(void) {
-  int attempt;
+  /* In order of preference. vfs_open_consume() before vfs_open(): where both
+   * exist, ordinary opens only go through the former. */
+  static struct kretprobe *const candidates[] = {
+      &kr_file_open, &kr_file_open_consume, &kr_file_open_vfs};
+  int i;
   int maxactive = av_open_probe_maxactive;
 
   if (maxactive < AV_OPEN_PROBE_MAXACTIVE_MIN ||
@@ -2325,43 +2407,38 @@ static void av_register_open_probe(void) {
   kr_file_open_vfs.data_size = sizeof(struct av_fileopen_obs);
   kr_file_open_vfs.entry_handler = entry_file_open;
   kr_file_open_vfs.handler = exit_file_open;
+  kr_file_open_consume.maxactive = maxactive;
+  kr_file_open_consume.data_size = sizeof(struct av_fileopen_obs);
+  kr_file_open_consume.entry_handler = entry_file_open;
+  kr_file_open_consume.handler = exit_file_open;
   kr_file_open_finish.maxactive = maxactive;
   kr_file_open_finish.data_size = sizeof(struct av_fileopen_obs);
   kr_file_open_finish.entry_handler = entry_file_open;
   kr_file_open_finish.handler = exit_file_open;
 
-  /* At most one kretprobe is ever registered. security_file_open() covers
-   * both normal and atomic opens, so prefer it; vfs_open() is only used
+  /* At most one candidate stays registered. security_file_open() covers
+   * both normal and atomic opens, so prefer it; the others are only used
    * where the LTO kernel has inlined the security hook away. av_open_hook
    * forces either choice for debugging. */
-  for (attempt = 0; attempt < 2; attempt++) {
-    struct kretprobe *rp;
-    const char *sym;
+  for (i = 0; i < ARRAY_SIZE(candidates); i++) {
+    struct kretprobe *rp = candidates[i];
+    const char *sym = rp->kp.symbol_name;
+    bool last = av_open_hook == 1 || i == ARRAY_SIZE(candidates) - 1;
     enum av_open_probe_test test;
     int ret;
 
-    if (av_open_hook == 1) {
-      rp = &kr_file_open;
-      sym = kr_file_open.kp.symbol_name;
-      if (attempt)
-        break;
-    } else if (av_open_hook == 2) {
-      rp = &kr_file_open_vfs;
-      sym = kr_file_open_vfs.kp.symbol_name;
-      if (attempt)
-        break;
-    } else {
-      rp = attempt ? &kr_file_open_vfs : &kr_file_open;
-      sym = rp->kp.symbol_name;
-    }
+    if ((av_open_hook == 1 && rp != &kr_file_open) ||
+        (av_open_hook == 2 && rp == &kr_file_open))
+      continue;
 
     av_open_hook_is_security = (rp == &kr_file_open);
     av_open_nmissed_warned = false;
     ret = register_kretprobe(rp);
+    if (ret == -ENOENT && rp == &kr_file_open_consume)
+      continue; /* before Linux 7.4: use vfs_open() */
     if (ret < 0) {
       pr_warn("kernel-av: register_kretprobe(%s) failed: %d; %s\n", sym, ret,
-              av_open_hook ? "leaving write-intent hook off"
-                           : "trying next hook");
+              last ? "leaving write-intent hook off" : "trying next hook");
       continue;
     }
     WRITE_ONCE(kr_active, rp);
@@ -2396,26 +2473,25 @@ static void av_register_open_probe(void) {
 
         if (ret2 < 0) {
           pr_warn("kernel-av: register_kretprobe(finish_open) failed: %d; "
-                  "atomic opens that skip vfs_open() remain unobserved\n",
-                  ret2);
+                  "atomic opens that skip %s() remain unobserved\n",
+                  ret2, sym);
         } else {
           av_open_hook_is_finish_open = true;
           pr_info("kernel-av: finish_open kretprobe registered alongside "
-                  "vfs_open(): atomic opens completing via "
-                  "->atomic_open()/finish_open() are observed too\n");
+                  "%s(): atomic opens completing via "
+                  "->atomic_open()/finish_open() are observed too\n", sym);
         }
       }
       if (!av_open_hook_is_security && !av_open_hook_is_finish_open)
-        pr_warn("kernel-av: vfs_open fallback active: atomic opens that "
+        pr_warn("kernel-av: %s fallback active: atomic opens that "
                 "set FMODE_OPENED via ->atomic_open()/finish_open() skip "
-                "vfs_open() and are NOT observed; see "
-                "docs/evasion-findings.md\n");
+                "it and are NOT observed; see "
+                "docs/evasion-findings.md\n", sym);
       return;
     }
     WRITE_ONCE(kr_active, NULL);
     pr_warn("kernel-av: %s self-test failed; unregistering and %s\n", sym,
-            av_open_hook ? "leaving write-intent hook off"
-                         : "trying next hook");
+            last ? "leaving write-intent hook off" : "trying next hook");
     unregister_kretprobe(rp);
   }
   av_open_hook_is_security = false;
@@ -2480,10 +2556,12 @@ static void av_unregister_open_probe(void) {
  * The parent directories are locked by the caller, so the names cannot
  * change under the handler. The path is rendered right here rather than in
  * the worker, so renaming an ancestor afterwards does not change the
- * verdict. The exception is a caller in a plain chroot(): its path as seen
- * from outside can only be rendered in the worker (d_path() uses the
- * calling task's root, and the kernel exports no form that does not), so an
- * ancestor renamed before the worker runs is seen under its new name. */
+ * verdict. For a caller in a plain chroot() the hook looks above the chroot
+ * as well, but only up to the root of the file's own filesystem
+ * (av_look_above_chroot()). Its full path as seen from outside can only be
+ * rendered in the worker (d_path() uses the calling task's root, and the
+ * kernel exports no form that does not). So a sensitive directory above the
+ * file's mount is missed if an ancestor is renamed before the worker runs. */
 
 /* A rendered directory plus '/' plus one name always fits. */
 #define AV_EVENT_PATH_MAX (PATH_MAX + NAME_MAX + 2)
@@ -2535,33 +2613,35 @@ static void av_render_late(const struct path *dir, const char *entry,
   strscpy(out + len, strrchr(entry, '/') + 1, AV_EVENT_PATH_MAX - len);
 }
 
-/* Whether the caller's root is a plain chroot() into a directory. d_path()
- * then hides everything above it: a process chrooted into ~/.ssh (possible
- * without privileges, in a user namespace) would delete "/id_ed25519". The
- * worker then renders the path from outside as well. A container or a
- * switch_root()ed system has a mount root here instead, and is not affected.
- * The mount is freed after an RCU grace period. A thread sharing this
- * task's fs_struct can chroot() at any time, so callers ask both before and
- * after rendering; only a root changed and changed back between the two
- * goes unnoticed. */
-static bool av_task_is_chrooted(void) {
-  const struct fs_struct *fs = current->fs;
-  const struct vfsmount *mnt;
-  bool chrooted = false;
-
-  if (!fs)
-    return false;
-  rcu_read_lock();
-  mnt = READ_ONCE(fs->root.mnt);
-  if (mnt)
-    chrooted = READ_ONCE(fs->root.dentry) != mnt->mnt_root;
-  rcu_read_unlock();
-  return chrooted;
+/* What removing `path` leads to, as av_behavior_check_unlink() decides it. */
+static enum av_path_class av_removal_class(const char *path) {
+  return av_behavior_path_is_pseudo_fs(path) ? AV_PATH_NORMAL
+                                             : av_behavior_classify_path(path);
 }
 
-static bool av_path_is_flagged(const char *path) {
-  return av_behavior_path_is_sensitive(path) &&
-         !av_behavior_path_is_pseudo_fs(path);
+/* By the time the worker looks from outside a chroot, someone can have
+ * renamed the directory the caller is chrooted into. So look above it in the
+ * hook too, as far as atomic context allows: up to the root of the file's own
+ * filesystem. That leaves out where the filesystem is mounted, so only the
+ * credential directories count, which are the same everywhere. `inside` is
+ * the path within the chroot. Returns the name that kills, for the caller to
+ * kfree(), or NULL if there is none or `inside` kills by itself. */
+static char *av_look_above_chroot(const struct dentry *dentry,
+                                  const char *inside) {
+  char *buf, *p;
+
+  if (av_removal_class(inside) == AV_PATH_KILL)
+    return NULL;
+  buf = kmalloc(PATH_MAX, GFP_ATOMIC);
+  if (!buf)
+    return NULL;
+  p = dentry_path_raw(dentry, buf, PATH_MAX);
+  if (IS_ERR(p) || !av_behavior_path_is_credential(p)) {
+    kfree(buf);
+    return NULL;
+  }
+  memmove(buf, p, strlen(p) + 1);
+  return buf;
 }
 
 struct av_remove_work {
@@ -2577,12 +2657,17 @@ static void av_remove_work_fn(struct work_struct *w) {
   struct av_remove_work *rw = container_of(w, struct av_remove_work, work);
 
   if (rw->late) {
-    if (!av_path_is_flagged(rw->path)) {
+    enum av_path_class cls = av_removal_class(rw->path);
+
+    /* The higher class of the two names decides: one that is only logged
+     * must not hide one that kills. */
+    if (cls != AV_PATH_KILL) {
       char *buf = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
 
       if (buf) {
         av_render_late(&rw->dir, rw->path, buf);
-        strscpy(rw->path, buf, sizeof(rw->path));
+        if (av_removal_class(buf) > cls)
+          strscpy(rw->path, buf, sizeof(rw->path));
         kfree(buf);
       }
     }
@@ -2611,7 +2696,14 @@ static int schedule_remove_work(const struct path *dir,
   rw->late = av_task_is_chrooted();
   av_render_entry(dir, dentry, rw->path);
   rw->late |= av_task_is_chrooted();
-  if ((!rw->late && !av_path_is_flagged(rw->path)) ||
+  if (rw->late) {
+    char *outside = av_look_above_chroot(dentry, rw->path);
+
+    if (outside)
+      strscpy(rw->path, outside, sizeof(rw->path));
+    kfree(outside);
+  }
+  if ((!rw->late && av_removal_class(rw->path) == AV_PATH_NORMAL) ||
       !av_work_admit_nonexec()) {
     kfree(rw);
     return 0;
@@ -2654,29 +2746,36 @@ struct av_rename_work {
   struct path old_dir;    /* both pinned only if `late` */
   struct path new_dir;
   bool late;
+  char *old_outside; /* av_look_above_chroot() results, freed by the worker. */
+  char *new_outside; /* Kept apart from the names below, which the burst
+                      * check and its exclusions need as the caller sees them */
   char oldpath[AV_EVENT_PATH_MAX];
   char newpath[AV_EVENT_PATH_MAX];
 };
 
 static void av_rename_work_fn(struct work_struct *w) {
   struct av_rename_work *rw = container_of(w, struct av_rename_work, work);
-  char *old_late = NULL;
-  char *new_late = NULL;
 
   if (rw->late) {
-    old_late = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
-    new_late = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
-    if (old_late)
-      av_render_late(&rw->old_dir, rw->oldpath, old_late);
-    if (new_late)
-      av_render_late(&rw->new_dir, rw->newpath, new_late);
+    /* A name the hook already found to be sensitive stays as it was. */
+    if (!rw->old_outside) {
+      rw->old_outside = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
+      if (rw->old_outside)
+        av_render_late(&rw->old_dir, rw->oldpath, rw->old_outside);
+    }
+    if (!rw->new_outside) {
+      rw->new_outside = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
+      if (rw->new_outside)
+        av_render_late(&rw->new_dir, rw->newpath, rw->new_outside);
+    }
     path_put(&rw->old_dir);
     path_put(&rw->new_dir);
   }
-  av_behavior_check_rename(rw->pid, rw->oldpath, rw->newpath, old_late,
-                           new_late, rw->target_pid, rw->process_cookie);
-  kfree(new_late);
-  kfree(old_late);
+  av_behavior_check_rename(rw->pid, rw->oldpath, rw->newpath, rw->old_outside,
+                           rw->new_outside, rw->target_pid,
+                           rw->process_cookie);
+  kfree(rw->new_outside);
+  kfree(rw->old_outside);
 
   put_pid(rw->target_pid);
   kfree(rw);
@@ -2713,7 +2812,11 @@ static int handler_pre_path_rename(struct kprobe *p, struct pt_regs *regs) {
   av_render_entry(old_dir, old_dentry, rw->oldpath);
   av_render_entry(new_dir, new_dentry, rw->newpath);
   rw->late |= av_task_is_chrooted();
+  rw->old_outside = NULL;
+  rw->new_outside = NULL;
   if (rw->late) {
+    rw->old_outside = av_look_above_chroot(old_dentry, rw->oldpath);
+    rw->new_outside = av_look_above_chroot(new_dentry, rw->newpath);
     rw->old_dir = *old_dir;
     rw->new_dir = *new_dir;
     path_get(&rw->old_dir);
