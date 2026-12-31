@@ -212,6 +212,13 @@ later by `security_file_post_open()`, so a zero return is not a final
 guarantee. `av_file_open_nmissed` cannot detect a never-entered probe;
 it counts only missed return instances.
 
+A file without a name (`O_TMPFILE`, or a deleted file reopened through
+`/proc`) counts as a new file, so a burst of them is logged and not
+killed. POSIX message queues, which the kernel implements as files, are
+not counted. The remaining gap is the one new files already have: a
+program that writes its output to unnamed files, gives them names with
+`linkat()` and deletes the originals is only logged.
+
 The entry handler deliberately takes **no** path, pid or work-slot
 reference: it stores only a borrowed `struct file` pointer in `ri->data`,
 and the return handler pins the path and admits work once the open is
