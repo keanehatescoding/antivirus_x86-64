@@ -70,10 +70,11 @@ dmesg | tail -20
 sudo rmmod av
 ```
 
-Targets x86_64 kernels 6.12+ only, built with `CONFIG_SECURITY=y` (exec is
-intercepted by a kprobe on `security_bprm_check`; the behavioral hooks
-still probe `__x64_sys_*` by symbol name — see the wiki's Architecture
-page for the arm64 note and why it isn't supported). `make CC=clang LLVM=1` builds against a Clang-built kernel.
+Targets x86_64 kernels 6.12+ only, built with `CONFIG_SECURITY=y` and
+`CONFIG_SECURITY_PATH=y` (exec is intercepted by a kprobe on
+`security_bprm_check`; deletes and renames by kprobes on
+`security_path_unlink`, `security_path_rmdir` and `security_path_rename`).
+Other architectures are untested, so the build refuses them. `make CC=clang LLVM=1` builds against a Clang-built kernel.
 
 ## Running the full stack
 
