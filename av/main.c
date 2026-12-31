@@ -1753,7 +1753,9 @@ static int handler_pre_inode_rename(struct kprobe *p, struct pt_regs *regs) {
  * Skipped: kernel threads, O_PATH, and FMODE_BACKING files (overlayfs
  * opens a backing file for every overlay open; the overlay file itself
  * is the one the user sees, and counting both would double every open in
- * a container toward the rapid-write threshold).
+ * a container toward the rapid-write threshold), and POSIX message
+ * queues, which are files only inside the kernel. A file without a name
+ * (O_TMPFILE) counts as a new file, see av_open_is_unnamed().
  *
  * entry_file_open() freezes f_flags (O_CREAT/O_EXCL/O_TRUNC), FMODE_CREATED
  * (as seen at entry) and the entry-rendered path verdicts; the exit handler
@@ -1954,6 +1956,23 @@ static bool av_finish_open_may_create_late(const struct path *path,
   return magic == V9FS_MAGIC || magic == VBOXSF_SUPER_MAGIC;
 }
 
+/* mq_open() reaches the open hooks through dentry_open(), with a path like
+ * "/name" on the kernel's own mount of this filesystem. A queue is IPC, not
+ * a file being modified. MQUEUE_MAGIC is private to ipc/mqueue.c. */
+#define AV_MQUEUE_MAGIC 0x19800202
+
+/* True for a file that has no name: O_TMPFILE, or already deleted and
+ * reopened through /proc. Each O_TMPFILE file has a path of its own
+ * ("/tmp/#123 (deleted)") and FMODE_CREATED is not set for it, so a burst
+ * looked like as many existing files being overwritten. Nothing that
+ * existed is modified; counting it as a creation logs the burst instead
+ * of killing for it. The sensitive-path check still applies. */
+static bool av_open_is_unnamed(const struct dentry *dentry) {
+  const struct inode *inode = d_inode(dentry);
+
+  return inode && !inode->i_nlink && d_unhashed(dentry);
+}
+
 /* Entry half for whichever kretprobe won at load:
  *  security_file_open(file, cred): argument 0 is the file. do_dentry_open()
  *      has already set file->f_path before the LSM call, so use it.
@@ -1978,6 +1997,7 @@ static int entry_file_open(struct kretprobe_instance *ri,
   struct av_fileopen_obs *obs = (struct av_fileopen_obs *)ri->data;
   unsigned int flags;
   struct path finish_path; /* finish_open(): local path from mnt + arg 1 */
+  bool unnamed = false;
 
   obs->has_file = false;
   obs->entry_negative = false;
@@ -2032,6 +2052,9 @@ static int entry_file_open(struct kretprobe_instance *ri,
 
     if (inode && S_ISFIFO(inode->i_mode))
       return 1;
+    if (path->dentry->d_sb->s_magic == AV_MQUEUE_MAGIC)
+      return 1;
+    unnamed = av_open_is_unnamed(path->dentry);
   }
   av_open_hook_count_hit();
 
@@ -2113,7 +2136,10 @@ static int entry_file_open(struct kretprobe_instance *ri,
    * probe time, so a worker that runs late still compares against when
    * the unlink and the open actually happened. group_leader's start_time
    * is shared by every thread of the process and differs on pid reuse. */
-  obs->unlink_identity = av_behavior_dentry_identity(path->dentry);
+  /* 0 = matches no unlink: reopening a file this process has deleted does
+   * not recreate its name. */
+  obs->unlink_identity =
+      unnamed ? 0 : av_behavior_dentry_identity(path->dentry);
   obs->process_cookie = current->group_leader->start_time;
   obs->observed_ns = ktime_get_ns();
   obs->observed = jiffies;
@@ -2144,8 +2170,9 @@ static int entry_file_open(struct kretprobe_instance *ri,
   obs->file = file;
   obs->flags = (int)flags;
   /* FMODE_CREATED is set before both security_file_open() and vfs_open()
-   * run (namei.c do_open()), so it is valid at kretprobe entry. */
-  obs->created = !!(file->f_mode & FMODE_CREATED);
+   * run (namei.c do_open()), so it is valid at kretprobe entry.
+   * A file without a name counts as created too. */
+  obs->created = unnamed || (file->f_mode & FMODE_CREATED);
   obs->pid = task_tgid_nr(current);
   obs->has_file = true;
   /* Per the kretprobe contract, 0 means the return handler runs. It is
