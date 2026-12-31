@@ -58,6 +58,11 @@ echo "### test_quarantine_meta_escape.sh (hostile filenames survive the quaranti
 "$REPO_ROOT/tests/test_quarantine_meta_escape.sh" || FAIL=1
 
 echo
+echo "### test_quarantine_restore_mode.sh (restore keeps set-uid, never on a file it could not chown) ###"
+# Builds avd's restore functions into a harness; no root, no module, no VM.
+"$REPO_ROOT/tests/test_quarantine_restore_mode.sh" || FAIL=1
+
+echo
 echo "### test_quarantine_restore_dest.sh (restore is not redirected by a user's symlink) ###"
 # Builds avd's open_restore_dir() into a harness; no root, no module, no VM.
 "$REPO_ROOT/tests/test_quarantine_restore_dest.sh" || FAIL=1
@@ -67,6 +72,12 @@ echo "### test_sliding_window.sh (recreate window is arrival-order independent, 
 # Extracts sliding_window_note() from av/behavior.c into a userspace
 # harness; no module, no VM, no root.
 "$REPO_ROOT/tests/test_sliding_window.sh" || FAIL=1
+
+echo ""
+echo "### test_path_class.sh (which paths are killed for, logged or ignored, #334) ###"
+# Extracts av_behavior_classify_path() and its lists from av/behavior.c into
+# a userspace harness, same as test_sliding_window.sh. No root needed.
+"$REPO_ROOT/tests/test_path_class.sh" || FAIL=1
 
 echo
 echo "### test_quarantine_dirfd.sh (quarantine created through the pinned dirfd, #231) ###"

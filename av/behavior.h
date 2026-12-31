@@ -84,12 +84,28 @@ void av_behavior_record_exec(pid_t pid, const char *path,
                               const struct dentry *dentry,
                               const char *sha256_hex, u64 start_time);
 
+/* What a write, delete or rename on a path leads to. Ordered: of two paths
+ * (a rename), the higher value decides. */
+enum av_path_class {
+  AV_PATH_NORMAL = 0,
+  AV_PATH_LOG,  /* logged with action=log, the process goes on */
+  AV_PATH_KILL, /* logged and the process is killed */
+};
+
 /* Classifications exposed for the write-intent open kretprobe. It renders
  * the kernel's pathname in its kretprobe entry handler and freezes all
  * three verdicts there: deferring the decision lets another thread rename
  * an ancestor (e.g. .ssh -> stash) before the worker runs, which would
  * hide the write that was observed. */
-bool av_behavior_path_is_sensitive(const char *path);
+enum av_path_class av_behavior_classify_path(const char *path);
+/* For a path rendered outside the observed task's root, when rendering it
+ * inside that root failed: "/x/etc/passwd" may then be the task's own
+ * /etc/passwd, so a copy of an account file is AV_PATH_KILL here. */
+enum av_path_class av_behavior_classify_unrooted_path(const char *path);
+/* Only the kill rules that hold wherever a filesystem is mounted: ~/.ssh and
+ * the like. For a path that starts at the root of some filesystem, where
+ * "/etc/passwd" may be /mnt/image/etc/passwd. */
+bool av_behavior_path_is_credential(const char *path);
 bool av_behavior_path_is_pseudo_fs(const char *path);
 bool av_behavior_path_is_rapid_write_noise(const char *path);
 u32 av_behavior_path_hash(const char *path);
@@ -159,13 +175,15 @@ u64 av_behavior_unlink_observation_lookup(pid_t pid, u64 process_cookie,
  * the FMODE_CREATED bit. `pid` is the tgid. */
 void av_behavior_check_openat_preclassified(
     pid_t pid, const char *path, int flags, struct pid *target_pid,
-    bool sensitive, bool pseudo, bool noise, u32 path_hash, bool created,
-    u64 unlink_identity, u64 unlink_observed_ns, u64 process_cookie,
+    enum av_path_class cls, bool pseudo, bool noise, u32 path_hash,
+    bool created, u64 unlink_identity, u64 unlink_observed_ns,
+    u64 process_cookie,
     u64 observed_ns, unsigned long observed);
 
-/* Called from the unlink/unlinkat work handler. Kills target_pid if
- * `path` (the normalized absolute target) is on the sensitive-path
- * list. Trust status does NOT exempt this check. The unlink-then-
+/* Called from the unlink/rmdir path-hook work handler. Kills target_pid if
+ * `path` (the absolute path of the entry the kernel resolved) is
+ * AV_PATH_KILL, only logs if it is AV_PATH_LOG. Trust status does NOT exempt
+ * this check. The unlink-then-
  * recreate evidence is NOT recorded here: it is captured synchronously
  * in the inode-level probe, see av_behavior_note_unlink_observed().
  * The self-delete heuristic is not here either: it is decided on the
@@ -204,7 +222,7 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
                                     char *path, size_t path_len,
                                     bool overwrite, struct pid *target_pid);
 
-/* Called from the rename/renameat/renameat2 work handler. Flags a
+/* Called from the rename path-hook work handler. Flags a
  * burst of "extension-append" renames (oldpath's basename with a
  * non-empty ".something" suffix tacked on - e.g. document.docx ->
  * document.docx.crypt) within a short window against DISTINCT source
@@ -219,14 +237,18 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
  * initializes/validates the entry's incarnation (see
  * entry_begin_incarnation in behavior.c) so rename activity recorded
  * before the first exec/open is preserved, and a deferred worker from
- * a previous incarnation of the pid cannot record into the entry. */
+ * a previous incarnation of the pid cannot record into the entry.
+ * `old_outside`/`new_outside` are the same names as seen from outside the
+ * caller's chroot(), or NULL; they are used for the sensitive-path check
+ * only. */
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
-                               const char *newpath, struct pid *target_pid,
-                               u64 process_cookie);
+                              const char *newpath, const char *old_outside,
+                              const char *new_outside, struct pid *target_pid,
+                              u64 process_cookie);
 
 /* #263: log-only accounting for a rename that replaced an EXISTING regular
  * file. Called from the work item queued by the security_inode_rename kprobe
- * in main.c, never from the syscall rename hooks (those keep feeding
+ * in main.c, never from the rename path hook (that keeps feeding
  * av_behavior_check_rename()). Emits at most one event=bulk-replace line per
  * process incarnation; there is deliberately no kill path. `pid` is the
  * tgid - see the note above. `path` is the hook-time rendering of the new
