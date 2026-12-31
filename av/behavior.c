@@ -1840,8 +1840,8 @@ static void kill_target(struct pid *target_pid, const char *path,
              "path=\"%s\" reason=\"%s\" pid=%d\n",
              av_log_str(esc_path), reason, pid_nr(target_pid));
   else
-    pr_alert("kernel-av: event=detected action=none type=behavioral "
-             "path=\"%s\" reason=\"%s\" pid=%d target=exited\n",
+    pr_alert("kernel-av: event=detected action=none target=exited "
+             "type=behavioral path=\"%s\" reason=\"%s\" pid=%d\n",
              av_log_str(esc_path), reason, pid_nr(target_pid));
   kfree(esc_path);
 }
