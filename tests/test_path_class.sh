@@ -16,14 +16,14 @@ trap 'rm -rf "$WORK"' EXIT
 
 awk '
   /^static const char \*const (sensitive_etc_files|sensitive_path_substrings|sensitive_path_prefixes|log_only_path_prefixes)\[\]/ {p=1}
-  /^static bool (path_has_bounded_substring|path_has_prefix_in|path_is_unresolved)\(/ {p=1}
+  /^static bool (path_has_bounded_substring|path_has_prefix_in)\(/ {p=1}
   /^enum av_path_class av_behavior_classify_(unrooted_)?path\(/ {p=1}
   p {print}
   p && /^}/ {p=0}
 ' "$SRC" >"$WORK/fn.inc"
 awk '/^enum av_path_class \{/{p=1} p{print} p&&/^}/{exit}' \
   "$ROOT/av/behavior.h" >"$WORK/enum.inc"
-if [ "$(grep -c '^}' "$WORK/fn.inc")" -ne 9 ] || ! [ -s "$WORK/enum.inc" ]; then
+if [ "$(grep -c '^}' "$WORK/fn.inc")" -ne 8 ] || ! [ -s "$WORK/enum.inc" ]; then
   echo "FAIL: could not extract the path classifier from $SRC"
   exit 1
 fi
@@ -63,12 +63,6 @@ static const struct {
     {"/etc/ssh/ssh_host_ed25519_key", AV_PATH_LOG},
     {"/tmp/mkinitcpio.u6OkG0/root/etc/passwd", AV_PATH_LOG},
     {"/tmp/mkinitcpio.u6OkG0/root/etc/shadow", AV_PATH_LOG},
-    /* not resolved, so possibly the real file */
-    {"/tmp/d/../../etc/passwd", AV_PATH_KILL},
-    {"/tmp/d/../../etc/shadow", AV_PATH_KILL},
-    {"../../etc/shadow", AV_PATH_KILL},
-    {"/tmp/d/../../etc/hosts", AV_PATH_NORMAL},
-    {"/tmp/a..b/etc/passwd", AV_PATH_LOG},
     /* neither */
     {"/etc/passwd.bak", AV_PATH_NORMAL},
     {"/etc/shadow.new", AV_PATH_NORMAL},

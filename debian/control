@@ -37,8 +37,8 @@ Description: HyprAV kprobe-based execve/file-event kernel module (DKMS)
  fuzzy hashing). Ships as DKMS source and is rebuilt automatically
  against every installed kernel.
  .
- x86_64 only as shipped - the module hooks __x64_sys_execve by symbol
- name; arm64 needs source changes to hook __arm64_sys_execve instead.
+ x86_64 only - the module is untested on other architectures and refuses
+ to build there.
 
 Package: hyprav
 Architecture: amd64

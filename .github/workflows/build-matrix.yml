@@ -119,13 +119,9 @@ jobs:
           make $LLVM_ARG tinyconfig
           # tinyconfig is allnoconfig-based, and CONFIG_64BIT's Kconfig
           # default doesn't survive that on x86 - it silently comes out
-          # as a 32-bit (CONFIG_X86_32) build otherwise. On 32-bit,
-          # struct pt_regs has no r8-r15 fields at all, so every module
-          # here that reads real_regs->r8/r10/etc (execveat/openat/
-          # rename's raw-syscall-register hooks) fails to compile with
-          # "no member named 'rN' in 'struct pt_regs'" - not a real
-          # compatibility break, just this matrix quietly building the
-          # wrong word size. Force it explicitly rather than relying on
+          # as a 32-bit (CONFIG_X86_32) build otherwise, which av/main.c
+          # refuses (#error) - not a real compatibility break, just this
+          # matrix quietly building the wrong word size. Force it explicitly rather than relying on
           # tinyconfig's default.
           ./scripts/config --enable CONFIG_64BIT
           ./scripts/config --enable CONFIG_MODULES
@@ -153,18 +149,17 @@ jobs:
           ./scripts/config --enable CONFIG_SYSFS
           ./scripts/config --enable CONFIG_MULTIUSER
           ./scripts/config --enable CONFIG_SECURITY
+          # ... and the unlink/rename hooks probe security_path_*(), which
+          # exist only with CONFIG_SECURITY_PATH=y (also #error'd).
+          ./scripts/config --enable CONFIG_SECURITY_PATH
           # Same explicit-value-wins trap as CONFIG_64BIT above:
           # lib/Kconfig.debug's own default is "2048 if 64BIT", but
           # tinyconfig bakes in "1024 if !64BIT" as a concrete .config
           # value before the CONFIG_64BIT override above lands, and
           # olddefconfig won't recompute a default over an existing
-          # explicit value. Left at 1024, av/main.c's
-          # normalize_abs_path() (a 128-entry pointer array, ~1032
-          # bytes of frame) trips -Wframe-larger-than= on every kernel
-          # version here even though it's well under what any real
-          # 64-bit kernel actually warns at - confirmed by building
-          # this matrix's kernel versions locally with tinyconfig
-          # (warns at the default 1024) vs pinned to 2048 (clean).
+          # explicit value. At 1024, functions whose frame is well
+          # under what any real 64-bit kernel warns at would still trip
+          # -Wframe-larger-than=.
           # Pin it to the real-world default so build-av's -Werror
           # below reflects genuine warnings, not a tinyconfig artifact.
           ./scripts/config --set-val CONFIG_FRAME_WARN 2048

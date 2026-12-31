@@ -51,6 +51,11 @@
  * counting, and sensitive-path check. See behavior.h/behavior.c and
  * README.md for the detection design.
  *
+ * Since then, every behavioral hook has moved off the syscall entry
+ * points: opens to security_file_open(), and unlink/rename to the
+ * security_path_*() hooks (see "path hooks" below), which also see
+ * io_uring and 32-bit calls.
+ *
  * Build:   make
  * Load:    sudo insmod av.ko
  * Seed:    a default EICAR SHA-256 signature is added at module load
@@ -84,6 +89,7 @@
 #include <linux/proc_fs.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/task_stack.h> /* task_pt_regs() needs task_stack_page() */
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -95,21 +101,13 @@
 #include "netlink_proto.h"
 #include "sigtable.h"
 
-/* x86_64 only, for now (see CONTRIBUTING.md) - every behavioral hook
- * below (openat/unlink/rename) is registered by hardcoded __x64_sys_*
- * symbol name. The exec hook is not: it probes security_bprm_check,
- * which is arch-independent. On an arch using a
- * different wrapper naming (e.g. arm64's __arm64_sys_*), those symbols
- * don't exist: register_kprobe() would fail for each hook in turn and
- * av_init() unwinds and refuses to load, so this was never actually a
- * silent-inertness risk at runtime - but that failure mode only shows
- * up as a handful of "register_kprobe(execve) failed: -22" dmesg lines
- * with no indication of *why*, on a kernel someone spent real time
- * building this module against. Fail at compile time instead, with an
- * explicit reason, rather than letting a builder discover the
- * architecture mismatch via cryptic runtime errors. */
+/* x86_64 only, for now (see CONTRIBUTING.md). No hook depends on it any
+ * more: all of them probe arch-neutral functions and read arguments with
+ * regs_get_kernel_argument(). But the module has never been loaded on
+ * another architecture, and CI neither builds nor boots one, so refuse at
+ * compile time rather than ship an untested detector (#261). */
 #ifndef CONFIG_X86_64
-#error "av.ko is x86_64-only for now - it resolves __x64_sys_* symbols by name; porting to another arch means finding the equivalent wrapper symbols throughout, not just relaxing this check (see CONTRIBUTING.md)"
+#error "av.ko is x86_64-only for now - it has not been tested on any other architecture (see CONTRIBUTING.md)"
 #endif
 
 /* The exec hook probes security_bprm_check() (#87, #102), not the
@@ -129,6 +127,11 @@
  * CI's tinyconfig kernels enable it explicitly. */
 #ifndef CONFIG_SECURITY
 #error "av.ko needs CONFIG_SECURITY=y: the exec hook probes security_bprm_check(), which is an inline stub without it"
+#endif
+/* Same for the unlink/rmdir/rename hooks, which need the path-based LSM
+ * hooks specifically. AppArmor, TOMOYO and Landlock all select this. */
+#ifndef CONFIG_SECURITY_PATH
+#error "av.ko needs CONFIG_SECURITY_PATH=y: the unlink/rename hooks probe security_path_unlink(), security_path_rmdir() and security_path_rename(), which are inline stubs without it"
 #endif
 #define AV_EXEC_HOOK_SYMBOL "security_bprm_check"
 #define READ_CHUNK_SIZE 4096
@@ -231,25 +234,20 @@ static bool av_open_hook_is_security;
  * entry handler reads it without locking. Mutually exclusive with
  * av_open_hook_is_security. */
 static bool av_open_hook_is_finish_open;
-static struct kprobe kp_unlink = {
-    .symbol_name = "__x64_sys_unlink",
+/* Sensitive-path removal and rename tracking - see "path hooks" below. */
+static struct kprobe kp_path_unlink = {
+    .symbol_name = "security_path_unlink",
 };
-static struct kprobe kp_unlinkat = {
-    .symbol_name = "__x64_sys_unlinkat",
+static struct kprobe kp_path_rmdir = {
+    .symbol_name = "security_path_rmdir",
 };
-static struct kprobe kp_rename = {
-    .symbol_name = "__x64_sys_rename",
-};
-static struct kprobe kp_renameat = {
-    .symbol_name = "__x64_sys_renameat",
-};
-static struct kprobe kp_renameat2 = {
-    .symbol_name = "__x64_sys_renameat2",
+static struct kprobe kp_path_rename = {
+    .symbol_name = "security_path_rename",
 };
 
 static struct workqueue_struct *av_wq;
 
-/* Bound on struct av_work / av_fileopen_work / av_unlink_work /
+/* Bound on struct av_work / av_fileopen_work / av_remove_work /
  * av_rename_work allocations currently in flight - kmalloc'd by a
  * kprobe *_pre handler in atomic context, not yet kfree'd by the
  * matching *_work_fn() once it runs on av_wq. Each of these structs
@@ -565,6 +563,81 @@ module_param_cb(av_inode_rename_hits, &av_inode_rename_hits_ops, NULL, 0444);
 MODULE_PARM_DESC(av_inode_rename_hits,
                  "security_inode_rename kprobe hits since load (read-only; zero after a known rename means the probe is dead on this kernel)");
 
+/* The same liveness counters for the three path hooks. A kprobe can
+ * register and never fire: on a Clang thin-LTO 7.4 kernel the former
+ * __x64_sys_unlink probe did exactly that, with nothing logged. There is
+ * no side-effect-free way to reach these hooks from module init (no
+ * exported function calls them), so there is no load-time self-test;
+ * av_path_hook_check() catches a dead unlink or rename probe at run time
+ * instead. */
+static atomic_t av_path_unlink_hits = ATOMIC_INIT(0);
+static atomic_t av_path_rmdir_hits = ATOMIC_INIT(0);
+static atomic_t av_path_rename_hits = ATOMIC_INIT(0);
+
+static int av_path_hits_get(char *buffer, const struct kernel_param *kp) {
+  return sprintf(buffer, "%d\n", atomic_read((const atomic_t *)kp->arg));
+}
+static const struct kernel_param_ops av_path_hits_ops = {
+    .get = av_path_hits_get,
+};
+module_param_cb(av_path_unlink_hits, &av_path_hits_ops, &av_path_unlink_hits,
+                0444);
+MODULE_PARM_DESC(av_path_unlink_hits,
+                 "security_path_unlink kprobe hits since load (read-only; zero after a known unlink means the probe is dead on this kernel)");
+module_param_cb(av_path_rmdir_hits, &av_path_hits_ops, &av_path_rmdir_hits,
+                0444);
+MODULE_PARM_DESC(av_path_rmdir_hits,
+                 "security_path_rmdir kprobe hits since load (read-only; zero after a known rmdir means the probe is dead on this kernel)");
+module_param_cb(av_path_rename_hits, &av_path_hits_ops, &av_path_rename_hits,
+                0444);
+MODULE_PARM_DESC(av_path_rename_hits,
+                 "security_path_rename kprobe hits since load (read-only; zero after a known rename means the probe is dead on this kernel)");
+
+/* Whether current is in a system call that cannot have reached the inode
+ * hook without passing the path hook first. The inode hook alone proves
+ * nothing: mq_unlink() and overlayfs reach it without the path hook, but
+ * under other system calls (overlayfs renames a directory into place when it
+ * copies it up, and a whiteout when a lower file is unlinked).
+ * unlinkat(AT_REMOVEDIR) is left out because overlayfs can unlink whiteouts
+ * while it removes a directory.
+ * 32-bit calls have other numbers and are not counted, nor is io_uring. */
+static bool av_in_unlink_syscall(void) {
+  const struct pt_regs *regs = task_pt_regs(current);
+
+  if (in_ia32_syscall())
+    return false;
+  return regs->orig_ax == __NR_unlink ||
+         (regs->orig_ax == __NR_unlinkat && !(regs->dx & AT_REMOVEDIR));
+}
+
+static bool av_in_rename_syscall(void) {
+  const struct pt_regs *regs = task_pt_regs(current);
+
+  if (in_ia32_syscall())
+    return false;
+  return regs->orig_ax == __NR_rename || regs->orig_ax == __NR_renameat ||
+         regs->orig_ax == __NR_renameat2;
+}
+
+/* Called from the matching security_inode_*() probe, which runs after the
+ * path hook in every unlink and rename system call. If a number of those
+ * calls arrive while the path probe has never fired, it is dead on this
+ * kernel: say so once, since nothing else would. More than one, because
+ * calls already past the path hook when its probe was registered arrive
+ * here unmatched. This cannot help if the inode hook is inlined away as
+ * well; the counters above still show it. */
+#define AV_PATH_HOOK_DEAD_AFTER 16
+static void av_path_hook_check(const atomic_t *path_hits, atomic_t *unmatched,
+                               bool (*in_syscall)(void), const char *sym) {
+  if (likely(atomic_read(path_hits)) || (current->flags & PF_KTHREAD) ||
+      !in_syscall())
+    return;
+  if (atomic_inc_return(unmatched) == AV_PATH_HOOK_DEAD_AFTER)
+    pr_err("kernel-av: %s hook registered but never fires on this kernel; "
+           "sensitive-path detection for it is INACTIVE\n",
+           sym);
+}
+
 static inline bool av_work_admit_capped(unsigned int cap) {
   if (atomic_inc_return(&av_inflight_work) > cap) {
     atomic_dec(&av_inflight_work);
@@ -584,8 +657,8 @@ static inline bool av_work_admit(void) {
   return av_work_admit_capped(AV_MAX_INFLIGHT_WORK);
 }
 
-/* Same contract as av_work_admit(), for the non-exec hooks (openat/
- * unlink/unlinkat/rename/renameat/renameat2) - capped short of the
+/* Same contract as av_work_admit(), for the non-exec hooks (open/
+ * unlink/rmdir/rename) - capped short of the
  * full budget so those always leave AV_EXEC_RESERVED_WORK slots for
  * exec detection. */
 static inline bool av_work_admit_nonexec(void) {
@@ -609,205 +682,6 @@ static inline bool av_selfdel_admit(void) {
 
 static inline void av_selfdel_release(void) {
   atomic_dec(&av_inflight_selfdel);
-}
-
-/* Resolves a syscall's `dfd` argument into a struct path suitable as
- * the base for a later relative-path lookup. Callable from ATOMIC
- * (kprobe) context: AT_FDCWD is by far the common case (plain
- * openat/unlink/rename with no real base fd) and just reuses the same
- * cwd capture; a real fd only needs fget_raw() to look up the
- * descriptor table entry and bump its refcount - no I/O, no sleeping,
- * same atomic-safety class as get_fs_pwd(). Uses fget_raw()/fput()
- * rather than the newer fdget_raw()/fdput() struct-fd pair: the latter
- * isn't EXPORT_SYMBOL'd for out-of-tree modules on every kernel (it
- * modpost-failed as an undefined symbol on 7.1.6-cachyos), while
- * fget_raw() is the long-standing exported entry point for exactly
- * this "look up a file by fd, take a real reference" use case - same
- * underlying RCU/refcount lookup, just a plain struct file* instead of
- * struct fd. This is the fix for the
- * dfd-ignored evasion: openat(fd_for_/etc, "shadow", ...) previously
- * reached behavior.c as bare "shadow", which trivially bypassed every
- * sensitive-path check. `out` is populated with a path reference the
- * caller must path_put() - released in each work_fn's cleanup, same
- * lifetime discipline for every hook that uses it. Returns false
- * (nothing to put) if dfd is a real fd but doesn't resolve to an open
- * file - e.g. a bogus/already-closed fd racing the syscall itself. */
-static bool resolve_dfd_path(int dfd, struct path *out) {
-  if (dfd == AT_FDCWD) {
-    get_fs_pwd(current->fs, out);
-    return true;
-  }
-
-  {
-    struct file *f = fget_raw(dfd);
-
-    if (!f)
-      return false;
-
-    *out = f->f_path;
-    path_get(out);
-    fput(f);
-  }
-
-  return true;
-}
-/* Lexically collapses "." / ".." components and duplicate '/'
- * separators in `path` (which must already start with '/'), rewriting
- * it in place. Pure string manipulation - matches what the shell/
- * kernel do lexically, not a filesystem operation: by the time
- * resolve_absolute_path() calls this the target may not exist yet
- * (rename()'s newpath, an O_CREAT openat target) or may be a symlink
- * unlink() must not follow, so this deliberately never touches the
- * filesystem or resolves symlinks. Its only job is making two
- * differently-spelled-but-lexically-identical paths (e.g.
- * "/cwd/./foo" and "/cwd/foo") compare equal via strcmp() - see the
- * prefix/substring matching referenced in resolve_absolute_path()'s
- * comment below,
- * which this now actually delivers on. A ".." that would walk above
- * the leading "/" is dropped rather than treated as an error - same
- * as normal path semantics ("/.." collapses to "/"). On allocation
- * failure, leaves `path` as the unnormalized (pre-fix) string rather
- * than crashing or truncating it. */
-static void normalize_abs_path(char *path, size_t path_len) {
-  char *stack[128];
-  int depth = 0;
-  char *tmp, *saveptr, *tok;
-  bool overflowed = false;
-
-  tmp = kstrdup(path, GFP_KERNEL);
-  if (!tmp)
-    return;
-
-  saveptr = tmp;
-  while ((tok = strsep(&saveptr, "/")) != NULL) {
-    if (tok[0] == '\0' || (tok[0] == '.' && tok[1] == '\0'))
-      continue;
-    if (tok[0] == '.' && tok[1] == '.' && tok[2] == '\0') {
-      if (depth > 0)
-        depth--;
-      continue;
-    }
-    if (depth < ARRAY_SIZE(stack)) {
-      stack[depth++] = tok;
-    } else {
-      /* Path has more components than we can track. Silently
-       * dropping the excess would collapse two genuinely different
-       * deep paths onto the same normalized string (e.g. two
-       * distinct files under a shared >128-component prefix), which
-       * downstream path checks (sensitive-path, rename/write-open
-       * dedup) compare by string. Bail out instead of producing a
-       * lossy, potentially colliding result - leave `path` untouched
-       * (still the original, un-normalized string) so callers compare
-       * the real path rather than a truncated stand-in. */
-      overflowed = true;
-      break;
-    }
-  }
-
-  if (overflowed) {
-    kfree(tmp);
-    return;
-  }
-
-  path[0] = '\0';
-  if (depth == 0)
-    strlcat(path, "/", path_len);
-  for (int i = 0; i < depth; i++) {
-    strlcat(path, "/", path_len);
-    strlcat(path, stack[i], path_len);
-  }
-
-  kfree(tmp);
-}
-
-/* Resolves `path` into a NUL-terminated absolute path string written
- * into `out` (capacity out_len), using `base` (captured by
- * resolve_dfd_path() above, in atomic context, back when `path` was
- * still meaningful relative to the calling process) when `path` itself
- * isn't already absolute. Must run from SLEEPABLE context - d_path()
- * can be called under most locks but the whole point here is to be
- * called from the workqueue, consistent with every other non-atomic-
- * safe operation in this file.
- *
- * Deliberately does NOT use vfs_path_lookup()/full canonicalization:
- * rename's newpath and an O_CREAT openat target may not exist yet, and
- * unlink's target may be a symlink we must NOT follow. (The exec hook
- * doesn't come through here at all - it has the kernel's own resolved
- * struct file and d_path()s that directly, see av_work_fn().) Instead this resolves only the base directory (dfd)
- * to its absolute path via d_path() and string-concatenates the
- * (still possibly containing "." / ".." components) relative
- * remainder onto it. That's sufficient for behavior.c's prefix/
- * substring matching once normalize_abs_path() (below) collapses
- * those components - lexical
- * normalization only, not a canonical realpath() (no symlink
- * resolution, no filesystem access to confirm anything exists). On any
- * failure this falls back to copying `path` through unresolved rather
- * than dropping the event - a degraded (pre-fix) check on this one
- * call is better than silently skipping it. */
-static void resolve_absolute_path(const char *path, const struct path *base,
-                                  char *out, size_t out_len) {
-  char *tmp;
-  char *dirpath;
-
-  if (path[0] == '/') {
-    strscpy(out, path, out_len);
-    normalize_abs_path(out, out_len);
-    return;
-  }
-
-  tmp = kmalloc(PATH_MAX, GFP_KERNEL);
-  if (!tmp) {
-    strscpy(out, path, out_len);
-    return;
-  }
-
-  dirpath = d_path(base, tmp, PATH_MAX);
-  if (IS_ERR(dirpath))
-    strscpy(out, path, out_len);
-  else {
-    /* snprintf()'s return value is how many bytes WOULD have been
-     * written absent truncation - checking it against out_len catches
-     * silent truncation the assignment-and-move-on version above
-     * couldn't. Two distinct, deeply-nested files whose combined
-     * dirpath+path exceeds out_len would otherwise truncate to the
-     * identical string, which any strcmp() on this output would
-     * then treat as the same file -
-     * same lossy-result-is-dangerous reasoning as normalize_abs_path()'s
-     * own >128-component bail-out above. Falling back to the
-     * unresolved relative path (not absolute, but not truncated
-     * either) matches this function's existing degraded-not-dropped
-     * fallback stance for the d_path() failure case just above - it
-     * doesn't fully rule out a collision between two different
-     * fallback results. (Self-delete correlation, the one caller that
-     * used to compare two of these with strcmp(), now matches on the
-     * resolved dentry instead - see struct av_exec_ident in
-     * behavior.c.)
-     *
-     * Known, accepted tradeoff: av_behavior_classify_path() in behavior.c
-     * also runs against this output, and its "/boot/" prefix check
-     * (and, in practice, its "/etc/passwd"-shaped substring checks
-     * too, whenever the sensitive directory context lived in `dirpath`
-     * rather than the trailing `path` component - the common shape
-     * for this overflow case, e.g. a deeply nested ~/.ssh/... tree)
-     * can no longer fire once `dirpath` is discarded here. Before this
-     * truncation guard existed, the (collision-prone) truncated-but-
-     * still-absolute result could still trigger that detection if the
-     * sensitive segment survived truncation. There's no single output
-     * string that's simultaneously safe for strcmp()-based identity
-     * comparison AND guaranteed to retain sensitive-path context once
-     * `dirpath` no longer fits - collision-safety was judged worth
-     * more than sensitive-path recall in this narrow (approaching
-     * PATH_MAX nesting depth), rarely-hit fallback, not a change made
-     * without noticing the cost. */
-    int need = snprintf(out, out_len, "%s/%s", dirpath, path);
-
-    if (need < 0 || (size_t)need >= out_len)
-      strscpy(out, path, out_len);
-    else
-      normalize_abs_path(out, out_len);
-  }
-
-  kfree(tmp);
 }
 
 struct av_work {
@@ -1711,10 +1585,13 @@ static void schedule_selfdel_work(const struct inode *dir,
  * filesystem refusing); the attempt is what is flagged, as with the
  * syscall-level hook before. */
 static int handler_pre_inode_unlink(struct kprobe *p, struct pt_regs *regs) {
+  static atomic_t unmatched = ATOMIC_INIT(0);
   const struct inode *dir =
       (const struct inode *)regs_get_kernel_argument(regs, 0);
   struct dentry *dentry = (struct dentry *)regs_get_kernel_argument(regs, 1);
 
+  av_path_hook_check(&av_path_unlink_hits, &unmatched, av_in_unlink_syscall,
+                     "security_path_unlink");
   if (dentry) {
     schedule_selfdel_work(dir, dentry, false);
     /* #266: record the unlink observation HERE, synchronously, on the
@@ -1736,7 +1613,7 @@ static int handler_pre_inode_unlink(struct kprobe *p, struct pt_regs *regs) {
  * security_inode_rename sees EVERY rename in the system, including the
  * thousands of temp-file replacements a package update or rsync performs.
  * This work item feeds only the new log-only ring in behavior.c;
- * av_behavior_check_rename() stays on the syscall-hook path, so each
+ * av_behavior_check_rename() stays on the path hook, so each
  * replacement is counted exactly once and no kill path is touched.
  *
  * The cheap checks (RENAME_EXCHANGE, positive target dentry, regular
@@ -1810,6 +1687,7 @@ static void schedule_replace_work(struct dentry *dentry) {
  * a dropper replaces itself with a decoy; the protected-exe list is the
  * per-binary escape hatch, as for every behavioral kill. */
 static int handler_pre_inode_rename(struct kprobe *p, struct pt_regs *regs) {
+  static atomic_t unmatched = ATOMIC_INIT(0);
   const struct dentry *old_dentry =
       (const struct dentry *)regs_get_kernel_argument(regs, 1);
   const struct inode *new_dir =
@@ -1818,6 +1696,8 @@ static int handler_pre_inode_rename(struct kprobe *p, struct pt_regs *regs) {
   unsigned int flags = (unsigned int)regs_get_kernel_argument(regs, 4);
 
   atomic_inc(&av_inode_rename_hits);
+  av_path_hook_check(&av_path_rename_hits, &unmatched, av_in_rename_syscall,
+                     "security_path_rename");
   if (!new_dentry || (flags & RENAME_EXCHANGE) || !d_is_positive(new_dentry))
     return 0;
   schedule_selfdel_work(new_dir, new_dentry, true);
@@ -1849,8 +1729,7 @@ static int handler_pre_inode_rename(struct kprobe *p, struct pt_regs *regs) {
  *   - Every spelling of open is seen: open(), creat(), openat2(),
  *     io_uring, not just openat().
  *   - The path is canonical (symlinks followed, no "..", no dfd/cwd
- *     resolution to get wrong), unlike resolve_absolute_path()'s purely
- *     lexical result.
+ *     resolution to get wrong).
  *   - Only opens that passed the permission checks are seen: a denied
  *     write to a sensitive path is no longer counted. That is deliberate:
  *     a write the kernel refused did no harm, and counting it only adds
@@ -2578,287 +2457,283 @@ static void av_unregister_open_probe(void) {
   av_open_hook_is_security = false;
 }
 
-/* ---- unlink/unlinkat: sensitive-path deletion (self-delete is the
- * inode-level probe above) ---- */
+/* ---- path hooks: sensitive-path removal, and rename tracking ----
+ *
+ * security_path_unlink/rmdir(dir, dentry) and security_path_rename(
+ * old_dir, old_dentry, new_dir, new_dentry, flags), called by the kernel's
+ * common unlink/rmdir/rename code. (Self-delete is the inode-level probe
+ * above.) They replace kprobes on the __x64_sys_* wrappers, which had
+ * holes no wrapper-level probe can close:
+ *   - io_uring and 32-bit (int 0x80) calls never go through them, and on
+ *     a Clang thin-LTO kernel plain unlink() did not either. Every route
+ *     reaches these hooks.
+ *   - They copied the name with strncpy_from_user() in atomic context,
+ *     which drops the event if the page is not resident and reads the
+ *     string before the kernel does, so another thread could change it.
+ *   - They only had a string. Here the kernel has resolved the name, so a
+ *     symlinked directory or ".." cannot disguise it.
+ *
+ * What is NOT seen, unlike before: calls that fail before the hook - a
+ * missing file or directory, no search permission, a read-only filesystem.
+ * They removed nothing. Calls refused after it (no write permission on the
+ * directory, sticky or immutable) are still seen and still counted.
+ * Nor is a sensitive directory bind-mounted elsewhere recognized: the path
+ * is the one through the mount in use.
+ *
+ * The parent directories are locked by the caller, so the names cannot
+ * change under the handler. The path is rendered right here rather than in
+ * the worker, so renaming an ancestor afterwards does not change the
+ * verdict. The exception is a caller in a plain chroot(): its path as seen
+ * from outside can only be rendered in the worker (d_path() uses the
+ * calling task's root, and the kernel exports no form that does not), so an
+ * ancestor renamed before the worker runs is seen under its new name. */
 
-struct av_unlink_work {
-  struct work_struct work;
-  struct pid *target_pid;
-  struct path base; /* dfd resolved at kprobe time - see
-                     * resolve_dfd_path(). For plain unlink() (no
-                     * dfd arg) this is always the cwd capture, same
-                     * as AT_FDCWD would give unlinkat(). Released
-                     * via path_put() in av_unlink_work_fn(). */
-  char path[PATH_MAX];
-};
+/* A rendered directory plus '/' plus one name always fits. */
+#define AV_EVENT_PATH_MAX (PATH_MAX + NAME_MAX + 2)
 
-static void av_unlink_work_fn(struct work_struct *w) {
-  struct av_unlink_work *uw = container_of(w, struct av_unlink_work, work);
-  char *abs_path = kmalloc(PATH_MAX, GFP_KERNEL);
+/* Writes `dir`'s path into `out` (AV_EVENT_PATH_MAX bytes) followed by '/'
+ * and leaves room for a name. Returns the offset to write that at. d_path()
+ * is RCU/seqcount based and safe in atomic context; it renders relative to
+ * the calling task's root. It fails for a directory more than PATH_MAX deep,
+ * which becomes "?": every path on the sensitive list is far shorter, so
+ * only something buried that deep below one goes unmatched, and a rename
+ * still counts towards the burst check. */
+static size_t av_render_dir(const struct path *dir, char *out) {
+  const char *p = d_path(dir, out, PATH_MAX);
+  size_t len;
 
-  if (!abs_path) {
-    path_put(&uw->base);
-    put_pid(uw->target_pid);
-    kfree(uw);
-    av_work_release();
-    return;
+  if (IS_ERR(p)) {
+    strscpy(out, "?/", AV_EVENT_PATH_MAX);
+    return 2;
   }
-
-  resolve_absolute_path(uw->path, &uw->base, abs_path, PATH_MAX);
-  av_behavior_check_unlink(abs_path, uw->target_pid);
-
-  kfree(abs_path);
-  path_put(&uw->base);
-  put_pid(uw->target_pid);
-  kfree(uw);
-  av_work_release();
+  len = strlen(p);
+  memmove(out, p, len);
+  if (!len || out[len - 1] != '/')
+    out[len++] = '/';
+  return len;
 }
 
-/* `dfd` should be AT_FDCWD for plain unlink() (no base fd of its own -
- * always cwd-relative) or the real dfd argument for unlinkat(). Same
- * dfd-ignored evasion fix as openat: unlinkat(fd_for_/etc, "shadow", 0)
- * previously reached behavior.c as bare "shadow", so it could never
- * match /etc/shadow's sensitive-path check. */
-static int schedule_unlink_work(const char __user *user_path, int dfd) {
-  struct av_unlink_work *uw;
-  struct path base;
+/* Hook-time rendering of entry `dentry` of `dir`. Atomic context. The path
+ * is built from the parent, not the entry, because a rename's target may
+ * not exist, and d_path() marks an unhashed entry "(deleted)". */
+static void av_render_entry(const struct path *dir, struct dentry *dentry,
+                            char *out) {
+  size_t len = av_render_dir(dir, out);
+  size_t name_len;
 
-  if (!user_path)
-    return 0;
+  spin_lock(&dentry->d_lock);
+  name_len = min_t(size_t, dentry->d_name.len, NAME_MAX);
+  memcpy(out + len, dentry->d_name.name, name_len);
+  spin_unlock(&dentry->d_lock);
+  out[len + name_len] = '\0';
+}
 
-  if (!resolve_dfd_path(dfd, &base))
-    return 0;
+/* Worker-time rendering of the same entry: the pinned directory from the
+ * worker's root, plus the name `entry` (an av_render_entry() result) ends
+ * in. */
+static void av_render_late(const struct path *dir, const char *entry,
+                           char *out) {
+  size_t len = av_render_dir(dir, out);
 
-  if (!av_work_admit_nonexec()) {
-    path_put(&base);
-    return 0;
-  }
+  strscpy(out + len, strrchr(entry, '/') + 1, AV_EVENT_PATH_MAX - len);
+}
 
-  uw = kmalloc(sizeof(*uw), GFP_ATOMIC);
-  if (!uw) {
-    path_put(&base);
-    av_work_release();
-    return 0;
-  }
-  uw->base = base;
+/* Whether the caller's root is a plain chroot() into a directory. d_path()
+ * then hides everything above it: a process chrooted into ~/.ssh (possible
+ * without privileges, in a user namespace) would delete "/id_ed25519". The
+ * worker then renders the path from outside as well. A container or a
+ * switch_root()ed system has a mount root here instead, and is not affected.
+ * The mount is freed after an RCU grace period. A thread sharing this
+ * task's fs_struct can chroot() at any time, so callers ask both before and
+ * after rendering; only a root changed and changed back between the two
+ * goes unnoticed. */
+static bool av_task_is_chrooted(void) {
+  const struct fs_struct *fs = current->fs;
+  const struct vfsmount *mnt;
+  bool chrooted = false;
 
-  {
-    ssize_t path_len = strncpy_from_user(uw->path, user_path, PATH_MAX);
+  if (!fs)
+    return false;
+  rcu_read_lock();
+  mnt = READ_ONCE(fs->root.mnt);
+  if (mnt)
+    chrooted = READ_ONCE(fs->root.dentry) != mnt->mnt_root;
+  rcu_read_unlock();
+  return chrooted;
+}
 
-    if (path_len <= 0 || path_len >= PATH_MAX) {
-      path_put(&uw->base);
-      kfree(uw);
-      av_work_release();
-      return 0;
+/* What removing `path` leads to, as av_behavior_check_unlink() decides it. */
+static enum av_path_class av_removal_class(const char *path) {
+  return av_behavior_path_is_pseudo_fs(path) ? AV_PATH_NORMAL
+                                             : av_behavior_classify_path(path);
+}
+
+struct av_remove_work {
+  struct work_struct work;
+  struct pid *target_pid; /* the thread group: an io_uring worker thread
+                           * may be the one running, and may exit first */
+  struct path dir; /* pinned only if `late`; released by the worker */
+  bool late;       /* av_task_is_chrooted(): render from outside too */
+  char path[AV_EVENT_PATH_MAX];
+};
+
+static void av_remove_work_fn(struct work_struct *w) {
+  struct av_remove_work *rw = container_of(w, struct av_remove_work, work);
+
+  if (rw->late) {
+    enum av_path_class cls = av_removal_class(rw->path);
+
+    /* The higher class of the two names decides: one that is only logged
+     * must not hide one that kills. */
+    if (cls != AV_PATH_KILL) {
+      char *buf = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
+
+      if (buf) {
+        av_render_late(&rw->dir, rw->path, buf);
+        if (av_removal_class(buf) > cls)
+          strscpy(rw->path, buf, sizeof(rw->path));
+        kfree(buf);
+      }
     }
+    path_put(&rw->dir);
   }
+  av_behavior_check_unlink(rw->path, rw->target_pid);
 
-  uw->target_pid = get_task_pid(current, PIDTYPE_PID);
-  INIT_WORK(&uw->work, av_unlink_work_fn);
-  queue_work(av_wq, &uw->work);
-
-  return 0;
-}
-
-/* unlink(const char *pathname) - pathname is the first (and only)
- * argument, same register position as execve's filename. No dfd of
- * its own, so always resolves relative to cwd (AT_FDCWD). */
-static int handler_pre_unlink(struct kprobe *p, struct pt_regs *regs) {
-  const struct pt_regs *real_regs = (struct pt_regs *)regs->di;
-
-  if (!real_regs)
-    return 0;
-  return schedule_unlink_work((const char __user *)real_regs->di, AT_FDCWD);
-}
-
-/* unlinkat(int dfd, const char *pathname, int flag) - dfd is the FIRST
- * argument (regs->di), pathname is the SECOND (regs->si), same
- * position as openat's filename. */
-static int handler_pre_unlinkat(struct kprobe *p, struct pt_regs *regs) {
-  const struct pt_regs *real_regs = (struct pt_regs *)regs->di;
-
-  if (!real_regs)
-    return 0;
-  return schedule_unlink_work((const char __user *)real_regs->si,
-                              (int)real_regs->di);
-}
-
-/* ---- rename/renameat/renameat2: extension-append burst + sensitive-
- * path rename tracking. Same atomic-context discipline as every other
- * hook here: pre-handlers only copy TWO path strings (GFP_ATOMIC) and
- * schedule work; all logic lives in av_behavior_check_rename(). ---- */
-
-struct av_rename_work {
-  struct work_struct work;
-  struct pid *target_pid;
-  pid_t pid;            /* tgid, not thread pid - behavior.c keys by thread
-                         * group, so the rename counter is shared across a
-                         * process's threads, like every other heuristic. */
-  u64 process_cookie;   /* renaming thread group's leader start_time,
-                         * captured at probe time like the open probe's:
-                         * initializes/validates the entry incarnation in
-                         * behavior.c (see av_behavior_check_rename()). */
-  struct path old_base; /* olddfd resolved at kprobe time (AT_FDCWD
-                         * for rename(), which has no dfd args of
-                         * its own). old_base/new_base are
-                         * deliberately independent - renameat()
-                         * allows olddfd and newdfd to name
-                         * different directories entirely, so
-                         * oldpath and newpath cannot share a single
-                         * resolved base the way openat/unlink can.
-                         * Released via path_put() in
-                         * av_rename_work_fn(). */
-  struct path new_base; /* newdfd resolved at kprobe time - see
-                         * old_base above. */
-  char oldpath[PATH_MAX];
-  char newpath[PATH_MAX];
-};
-
-static void av_rename_work_fn(struct work_struct *w) {
-  struct av_rename_work *rw = container_of(w, struct av_rename_work, work);
-  char *abs_old = kmalloc(PATH_MAX, GFP_KERNEL);
-  char *abs_new;
-
-  if (!abs_old) {
-    path_put(&rw->old_base);
-    path_put(&rw->new_base);
-    put_pid(rw->target_pid);
-    kfree(rw);
-    av_work_release();
-    return;
-  }
-  abs_new = kmalloc(PATH_MAX, GFP_KERNEL);
-  if (!abs_new) {
-    kfree(abs_old);
-    path_put(&rw->old_base);
-    path_put(&rw->new_base);
-    put_pid(rw->target_pid);
-    kfree(rw);
-    av_work_release();
-    return;
-  }
-
-  resolve_absolute_path(rw->oldpath, &rw->old_base, abs_old, PATH_MAX);
-  resolve_absolute_path(rw->newpath, &rw->new_base, abs_new, PATH_MAX);
-  av_behavior_check_rename(rw->pid, abs_old, abs_new, rw->target_pid,
-                           rw->process_cookie);
-
-  kfree(abs_new);
-  kfree(abs_old);
-  path_put(&rw->old_base);
-  path_put(&rw->new_base);
   put_pid(rw->target_pid);
   kfree(rw);
   av_work_release();
 }
 
-/* `olddfd`/`newdfd` should each be AT_FDCWD for rename() (no dfd args
- * of its own - both ends are always cwd-relative) or the real dfd
- * arguments for renameat()/renameat2(). Same dfd-ignored evasion fix
- * as openat/unlink: renameat(fd_for_/etc, "shadow", fd_for_/tmp,
- * "leaked") previously reached behavior.c as bare "shadow"/"leaked",
- * bypassing the sensitive-path check on the oldpath end entirely. */
-static int schedule_rename_work(const char __user *user_oldpath, int olddfd,
-                                const char __user *user_newpath, int newdfd) {
-  struct av_rename_work *rw;
-  struct path old_base, new_base;
+/* Sensitive paths are the only thing a removal is checked for, so the
+ * verdict is reached here and the vast majority of removals queue nothing:
+ * an rm -rf cannot use up the work budget. */
+static int schedule_remove_work(const struct path *dir,
+                                struct dentry *dentry) {
+  struct av_remove_work *rw;
 
-  if (!user_oldpath || !user_newpath)
+  if (!dir || !dentry || (current->flags & PF_KTHREAD))
     return 0;
-
-  if (!resolve_dfd_path(olddfd, &old_base))
-    return 0;
-  if (!resolve_dfd_path(newdfd, &new_base)) {
-    path_put(&old_base);
-    return 0;
-  }
-
-  if (!av_work_admit_nonexec()) {
-    path_put(&old_base);
-    path_put(&new_base);
-    return 0;
-  }
 
   rw = kmalloc(sizeof(*rw), GFP_ATOMIC);
-  if (!rw) {
-    path_put(&old_base);
-    path_put(&new_base);
-    av_work_release();
+  if (!rw)
+    return 0;
+  rw->late = av_task_is_chrooted();
+  av_render_entry(dir, dentry, rw->path);
+  rw->late |= av_task_is_chrooted();
+  if ((!rw->late && av_removal_class(rw->path) == AV_PATH_NORMAL) ||
+      !av_work_admit_nonexec()) {
+    kfree(rw);
     return 0;
   }
-  rw->old_base = old_base;
-  rw->new_base = new_base;
-
-  {
-    ssize_t path_len;
-
-    path_len = strncpy_from_user(rw->oldpath, user_oldpath, PATH_MAX);
-    if (path_len <= 0 || path_len >= PATH_MAX) {
-      path_put(&rw->old_base);
-      path_put(&rw->new_base);
-      kfree(rw);
-      av_work_release();
-      return 0;
-    }
-    path_len = strncpy_from_user(rw->newpath, user_newpath, PATH_MAX);
-    if (path_len <= 0 || path_len >= PATH_MAX) {
-      path_put(&rw->old_base);
-      path_put(&rw->new_base);
-      kfree(rw);
-      av_work_release();
-      return 0;
-    }
+  if (rw->late) {
+    rw->dir = *dir;
+    path_get(&rw->dir);
   }
-
-  rw->pid = task_tgid_nr(current);
-  rw->process_cookie = current->group_leader->start_time;
-  rw->target_pid = get_task_pid(current, PIDTYPE_PID);
-  INIT_WORK(&rw->work, av_rename_work_fn);
+  rw->target_pid = get_pid(task_tgid(current));
+  INIT_WORK(&rw->work, av_remove_work_fn);
   queue_work(av_wq, &rw->work);
-
   return 0;
 }
 
-/* rename(const char *oldname, const char *newname) - same register
- * shape as unlink's single-arg case, just two of them: oldname is the
- * first arg (di), newname is the second (si). No dfd args of its own,
- * so both resolve relative to cwd (AT_FDCWD). */
-static int handler_pre_rename(struct kprobe *p, struct pt_regs *regs) {
-  const struct pt_regs *real_regs = (struct pt_regs *)regs->di;
-
-  if (!real_regs)
-    return 0;
-  return schedule_rename_work((const char __user *)real_regs->di, AT_FDCWD,
-                              (const char __user *)real_regs->si, AT_FDCWD);
+static int handler_pre_path_unlink(struct kprobe *p, struct pt_regs *regs) {
+  atomic_inc(&av_path_unlink_hits);
+  return schedule_remove_work(
+      (const struct path *)regs_get_kernel_argument(regs, 0),
+      (struct dentry *)regs_get_kernel_argument(regs, 1));
 }
 
-/* renameat(int olddfd, const char *oldname, int newdfd, const char *newname)
- * - olddfd is the FIRST arg (di), oldname the SECOND (si), newdfd the
- * THIRD (dx), newname the FOURTH (r10, not r8 - standard x86_64
- * syscall arg order is di/si/dx/r10/r8/r9, since r10 substitutes for
- * rcx which the SYSCALL instruction itself clobbers). */
-static int handler_pre_renameat(struct kprobe *p, struct pt_regs *regs) {
-  const struct pt_regs *real_regs = (struct pt_regs *)regs->di;
-
-  if (!real_regs)
-    return 0;
-  return schedule_rename_work(
-      (const char __user *)real_regs->si, (int)real_regs->di,
-      (const char __user *)real_regs->r10, (int)real_regs->dx);
+/* unlinkat(AT_REMOVEDIR), rmdir() and their io_uring form. */
+static int handler_pre_path_rmdir(struct kprobe *p, struct pt_regs *regs) {
+  atomic_inc(&av_path_rmdir_hits);
+  return schedule_remove_work(
+      (const struct path *)regs_get_kernel_argument(regs, 0),
+      (struct dentry *)regs_get_kernel_argument(regs, 1));
 }
 
-/* renameat2(int olddfd, const char *oldname, int newdfd, const char *newname,
- * unsigned int flags) - same first four args as renameat (flags, the
- * fifth/r8, isn't currently used - RENAME_EXCHANGE/RENAME_NOREPLACE/
- * RENAME_WHITEOUT aren't distinguished by this heuristic today). */
-static int handler_pre_renameat2(struct kprobe *p, struct pt_regs *regs) {
-  const struct pt_regs *real_regs = (struct pt_regs *)regs->di;
+/* Extension-append burst + sensitive-path rename tracking; the logic
+ * lives in av_behavior_check_rename(). */
+struct av_rename_work {
+  struct work_struct work;
+  struct pid *target_pid; /* the thread group, as in av_remove_work */
+  pid_t pid;              /* tgid - behavior.c keys by thread group */
+  u64 process_cookie;     /* renaming thread group's leader start_time,
+                           * captured at probe time like the open probe's:
+                           * initializes/validates the entry incarnation in
+                           * behavior.c (see av_behavior_check_rename()). */
+  struct path old_dir;    /* both pinned only if `late` */
+  struct path new_dir;
+  bool late;
+  char oldpath[AV_EVENT_PATH_MAX];
+  char newpath[AV_EVENT_PATH_MAX];
+};
 
-  if (!real_regs)
+static void av_rename_work_fn(struct work_struct *w) {
+  struct av_rename_work *rw = container_of(w, struct av_rename_work, work);
+  char *old_late = NULL;
+  char *new_late = NULL;
+
+  if (rw->late) {
+    old_late = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
+    new_late = kmalloc(AV_EVENT_PATH_MAX, GFP_KERNEL);
+    if (old_late)
+      av_render_late(&rw->old_dir, rw->oldpath, old_late);
+    if (new_late)
+      av_render_late(&rw->new_dir, rw->newpath, new_late);
+    path_put(&rw->old_dir);
+    path_put(&rw->new_dir);
+  }
+  av_behavior_check_rename(rw->pid, rw->oldpath, rw->newpath, old_late,
+                           new_late, rw->target_pid, rw->process_cookie);
+  kfree(new_late);
+  kfree(old_late);
+
+  put_pid(rw->target_pid);
+  kfree(rw);
+  av_work_release();
+}
+
+/* flags are not used: RENAME_EXCHANGE and RENAME_NOREPLACE are not
+ * distinguished by this heuristic. */
+static int handler_pre_path_rename(struct kprobe *p, struct pt_regs *regs) {
+  const struct path *old_dir =
+      (const struct path *)regs_get_kernel_argument(regs, 0);
+  struct dentry *old_dentry =
+      (struct dentry *)regs_get_kernel_argument(regs, 1);
+  const struct path *new_dir =
+      (const struct path *)regs_get_kernel_argument(regs, 2);
+  struct dentry *new_dentry =
+      (struct dentry *)regs_get_kernel_argument(regs, 3);
+  struct av_rename_work *rw;
+
+  atomic_inc(&av_path_rename_hits);
+  if (!old_dir || !old_dentry || !new_dir || !new_dentry ||
+      (current->flags & PF_KTHREAD))
     return 0;
-  return schedule_rename_work(
-      (const char __user *)real_regs->si, (int)real_regs->di,
-      (const char __user *)real_regs->r10, (int)real_regs->dx);
+
+  if (!av_work_admit_nonexec())
+    return 0;
+  rw = kmalloc(sizeof(*rw), GFP_ATOMIC);
+  if (!rw) {
+    av_work_release();
+    return 0;
+  }
+
+  rw->late = av_task_is_chrooted();
+  av_render_entry(old_dir, old_dentry, rw->oldpath);
+  av_render_entry(new_dir, new_dentry, rw->newpath);
+  rw->late |= av_task_is_chrooted();
+  if (rw->late) {
+    rw->old_dir = *old_dir;
+    rw->new_dir = *new_dir;
+    path_get(&rw->old_dir);
+    path_get(&rw->new_dir);
+  }
+  rw->pid = task_tgid_nr(current);
+  rw->process_cookie = current->group_leader->start_time;
+  rw->target_pid = get_pid(task_tgid(current));
+  INIT_WORK(&rw->work, av_rename_work_fn);
+  queue_work(av_wq, &rw->work);
+  return 0;
 }
 
 /* ---- pre-existing kernel taint check ----
@@ -3055,39 +2930,28 @@ static int __init av_init(void) {
 
   av_register_open_probe();
 
-  kp_unlink.pre_handler = handler_pre_unlink;
-  ret = register_kprobe(&kp_unlink);
+  kp_path_unlink.pre_handler = handler_pre_path_unlink;
+  ret = register_kprobe(&kp_path_unlink);
   if (ret < 0) {
-    pr_err("kernel-av: register_kprobe(unlink) failed: %d\n", ret);
+    pr_err("kernel-av: register_kprobe(security_path_unlink) failed: %d\n",
+           ret);
     goto err_open_probe;
   }
 
-  kp_unlinkat.pre_handler = handler_pre_unlinkat;
-  ret = register_kprobe(&kp_unlinkat);
+  kp_path_rmdir.pre_handler = handler_pre_path_rmdir;
+  ret = register_kprobe(&kp_path_rmdir);
   if (ret < 0) {
-    pr_err("kernel-av: register_kprobe(unlinkat) failed: %d\n", ret);
-    goto err_kp_unlink;
+    pr_err("kernel-av: register_kprobe(security_path_rmdir) failed: %d\n",
+           ret);
+    goto err_kp_path_unlink;
   }
 
-  kp_rename.pre_handler = handler_pre_rename;
-  ret = register_kprobe(&kp_rename);
+  kp_path_rename.pre_handler = handler_pre_path_rename;
+  ret = register_kprobe(&kp_path_rename);
   if (ret < 0) {
-    pr_err("kernel-av: register_kprobe(rename) failed: %d\n", ret);
-    goto err_kp_unlinkat;
-  }
-
-  kp_renameat.pre_handler = handler_pre_renameat;
-  ret = register_kprobe(&kp_renameat);
-  if (ret < 0) {
-    pr_err("kernel-av: register_kprobe(renameat) failed: %d\n", ret);
-    goto err_kp_rename;
-  }
-
-  kp_renameat2.pre_handler = handler_pre_renameat2;
-  ret = register_kprobe(&kp_renameat2);
-  if (ret < 0) {
-    pr_err("kernel-av: register_kprobe(renameat2) failed: %d\n", ret);
-    goto err_kp_renameat;
+    pr_err("kernel-av: register_kprobe(security_path_rename) failed: %d\n",
+           ret);
+    goto err_kp_path_rmdir;
   }
 
   kp_bprm_committing.pre_handler = handler_pre_bprm_committing;
@@ -3096,7 +2960,7 @@ static int __init av_init(void) {
     pr_err("kernel-av: register_kprobe(security_bprm_committing_creds) "
            "failed: %d\n",
            ret);
-    goto err_kp_renameat2;
+    goto err_kp_path_rename;
   }
 
   kp_inode_unlink.pre_handler = handler_pre_inode_unlink;
@@ -3122,16 +2986,12 @@ err_kp_inode_unlink:
   unregister_kprobe(&kp_inode_unlink);
 err_kp_bprm_committing:
   unregister_kprobe(&kp_bprm_committing);
-err_kp_renameat2:
-  unregister_kprobe(&kp_renameat2);
-err_kp_renameat:
-  unregister_kprobe(&kp_renameat);
-err_kp_rename:
-  unregister_kprobe(&kp_rename);
-err_kp_unlinkat:
-  unregister_kprobe(&kp_unlinkat);
-err_kp_unlink:
-  unregister_kprobe(&kp_unlink);
+err_kp_path_rename:
+  unregister_kprobe(&kp_path_rename);
+err_kp_path_rmdir:
+  unregister_kprobe(&kp_path_rmdir);
+err_kp_path_unlink:
+  unregister_kprobe(&kp_path_unlink);
 err_open_probe:
   av_unregister_open_probe();
   unregister_kprobe(&kp_bprm_check);
@@ -3157,11 +3017,9 @@ static void __exit av_exit(void) {
   unregister_kprobe(&kp_inode_rename);
   unregister_kprobe(&kp_inode_unlink);
   unregister_kprobe(&kp_bprm_committing);
-  unregister_kprobe(&kp_renameat2);
-  unregister_kprobe(&kp_renameat);
-  unregister_kprobe(&kp_rename);
-  unregister_kprobe(&kp_unlinkat);
-  unregister_kprobe(&kp_unlink);
+  unregister_kprobe(&kp_path_rename);
+  unregister_kprobe(&kp_path_rmdir);
+  unregister_kprobe(&kp_path_unlink);
   av_unregister_open_probe();
   unregister_kprobe(&kp_bprm_check);
   /* destroy_workqueue() flushes all pending work first, so no work

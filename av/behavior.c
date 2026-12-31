@@ -1678,13 +1678,6 @@ static bool path_has_prefix_in(const char *path, const char *const *list,
   return false;
 }
 
-/* Whether `path` is still as the caller spelled it: relative because its
- * directory could not be resolved, or too deep for normalize_abs_path() to
- * collapse its ".." components (main.c). It can then name any file. */
-static bool path_is_unresolved(const char *path) {
-  return path[0] != '/' || strstr(path, "/../") != NULL;
-}
-
 enum av_path_class av_behavior_classify_path(const char *path) {
   enum av_path_class cls = AV_PATH_NORMAL;
   size_t i;
@@ -1706,12 +1699,8 @@ enum av_path_class av_behavior_classify_path(const char *path) {
     if (!strncmp(path, sensitive_etc_files[i], len) &&
         (path[len] == '\0' || path[len] == '/'))
       return AV_PATH_KILL;
-    if (path_has_bounded_substring(path, sensitive_etc_files[i])) {
-      /* May be the real file rather than a copy: do not let it off. */
-      if (path_is_unresolved(path))
-        return AV_PATH_KILL;
+    if (path_has_bounded_substring(path, sensitive_etc_files[i]))
       cls = AV_PATH_LOG;
-    }
   }
 
   if (path_has_prefix_in(path, log_only_path_prefixes,
@@ -2755,10 +2744,13 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
 }
 
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
-                              const char *newpath, struct pid *target_pid,
+                              const char *newpath, const char *old_outside,
+                              const char *new_outside, struct pid *target_pid,
                               u64 process_cookie) {
   struct av_behavior_entry *e;
-  enum av_path_class cls;
+  const char *logged_old = oldpath;
+  const char *logged = newpath;
+  enum av_path_class cls, outside = AV_PATH_NORMAL;
   bool rapid = false;
 
   /* Sensitive-path check applies to either end - renaming FROM a
@@ -2773,6 +2765,21 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
    * pseudo-fs match on one end says nothing about the other end. */
   cls = max(av_behavior_classify_path(oldpath),
             av_behavior_classify_path(newpath));
+
+  /* The names seen from outside a chroot count for this check only. The
+   * exclusions below must not see them: a chroot under a "/.cache/"
+   * directory would exempt every rename made inside it. */
+  if (old_outside)
+    outside = av_behavior_classify_path(old_outside);
+  if (new_outside)
+    outside = max(outside, av_behavior_classify_path(new_outside));
+  if (outside > cls) {
+    cls = outside;
+    if (old_outside)
+      logged_old = old_outside;
+    if (new_outside)
+      logged = new_outside;
+  }
 
   /* Pseudo-filesystem/device paths never count toward the volume-based
    * heuristic - same reasoning as av_behavior_check_openat_preclassified.
@@ -2807,11 +2814,11 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
 
   /* A log-only path still counts toward the rename heuristic below. */
   if (cls == AV_PATH_LOG)
-    log_sensitive(target_pid, oldpath, newpath,
+    log_sensitive(target_pid, logged_old, logged,
                   "rename involving sensitive path");
 
   if (cls == AV_PATH_KILL)
-    kill_with_reason(target_pid, newpath, "rename involving sensitive path");
+    kill_with_reason(target_pid, logged, "rename involving sensitive path");
   else if (rapid)
     kill_with_reason(
         target_pid, newpath,
@@ -2820,7 +2827,7 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
 
 /* #263: log-only accounting for renames that REPLACE an existing regular
  * file. Called from the work item queued by main.c's security_inode_rename
- * kprobe - NEVER from the syscall rename hooks, which continue to drive
+ * kprobe - NEVER from the rename path hook, which continues to drive
  * av_behavior_check_rename() (extension-append kill + sensitive-path check)
  * unchanged. Feeding one replacement from both paths would double-count it.
  *
