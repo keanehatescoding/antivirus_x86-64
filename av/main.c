@@ -1872,13 +1872,15 @@ static void av_fileopen_work_fn(struct work_struct *w) {
   if (fw->cls_known) {
     cls = fw->cls;
     /* As for unlink and rename, the higher class of the names inside and
-     * outside a chroot() decides. The outside name comes from this worker,
-     * so it may only raise the frozen class, never lower it. */
+     * outside a chroot() decides. The hook has already looked for a kill
+     * within the file's own filesystem; this adds the mounts above it. The
+     * name comes from this worker, so it may only raise the frozen class,
+     * never lower it. */
     if (fw->chrooted && render_ok) {
       enum av_path_class outside = av_behavior_classify_path(abs_path);
 
       if (outside == AV_PATH_KILL)
-        pseudo = false; /* ~/.ssh/proc/x is not a pseudo-filesystem */
+        pseudo = false; /* as in the hook */
       cls = max(cls, outside);
     }
   } else {
@@ -2071,6 +2073,20 @@ static int entry_file_open(struct kretprobe_instance *ri,
     }
     obs->chrooted |= av_task_is_chrooted();
     obs->cls_known = (entry_path != NULL);
+    /* The worker classifies the name outside a chroot() as well, but an
+     * ancestor may be renamed before it runs. The path from the root of the
+     * filesystem is available here and shows a ~/.ssh above the chroot. It
+     * leaves out where that filesystem is mounted, so only a kill counts.
+     * This overwrites buf, and with it entry_path. */
+    if (entry_path && obs->chrooted && obs->cls != AV_PATH_KILL) {
+      const char *fs_path = dentry_path_raw(path->dentry, buf, PATH_MAX);
+
+      if (!IS_ERR(fs_path) &&
+          av_behavior_classify_path(fs_path) == AV_PATH_KILL) {
+        obs->cls = AV_PATH_KILL;
+        obs->pseudo = false; /* ~/.ssh/proc/x is not a pseudo-filesystem */
+      }
+    }
     kfree(buf);
   }
 
