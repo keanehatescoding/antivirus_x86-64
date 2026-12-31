@@ -1099,6 +1099,7 @@ static void av_kill(struct pid *target_pid, const char *path, const char *type,
                     const char *reason, const struct av_file_identity *ident) {
   char *protected_path;
   char *esc_path;
+  bool killed;
   /* path/protected_exe go through av_log_escape() (logfmt.c), not a
    * bare %s or %*pE, in every log line here (#166): a filename can
    * contain quotes or newlines, which would otherwise forge extra
@@ -1143,30 +1144,31 @@ static void av_kill(struct pid *target_pid, const char *path, const char *type,
   }
   kfree(protected_path);
 
-  /* kill_pid() signals the whole group through a live thread, and logging
-   * depends on its result: see the same call in behavior.c. */
-  if (kill_pid(target_pid, SIGKILL, 1) != -ESRCH) {
-    /* The only current callers always pass &ident (a local struct,
-     * never NULL) - but av_kill() takes a pointer and this is a
-     * module that SIGKILLs things, so a cheap guard against a future
-     * caller passing NULL (or ident becoming optional) is worth it
-     * over a kernel NULL-deref here. Falls back to a log line
-     * without the dev/ino/size identity fields rather than skipping
-     * the kill - inconclusive identity info doesn't mean don't act
-     * on the type/reason that got us to av_kill() in the first
-     * place. */
-    if (ident) {
-      pr_alert(
-          "kernel-av: event=detected action=kill type=%s "
-          "path=\"%s\" reason=\"%s\" pid=%d dev=%u:%u ino=%lu size=%lld\n",
-          type, av_log_str(esc_path), reason, pid_nr(target_pid),
-          MAJOR(ident->dev), MINOR(ident->dev), ident->ino,
-          (long long)ident->size);
-    } else {
-      pr_alert("kernel-av: event=detected action=kill type=%s "
-               "path=\"%s\" reason=\"%s\" pid=%d\n",
-               type, av_log_str(esc_path), reason, pid_nr(target_pid));
-    }
+  /* Signals the whole group through a live thread. If the process is
+   * already gone, the detection is still logged: see the same call in
+   * behavior.c. */
+  killed = kill_pid(target_pid, SIGKILL, 1) != -ESRCH;
+  /* The only current callers always pass &ident (a local struct,
+   * never NULL) - but av_kill() takes a pointer and this is a
+   * module that SIGKILLs things, so a cheap guard against a future
+   * caller passing NULL (or ident becoming optional) is worth it
+   * over a kernel NULL-deref here. Falls back to a log line
+   * without the dev/ino/size identity fields rather than skipping
+   * the kill - inconclusive identity info doesn't mean don't act
+   * on the type/reason that got us to av_kill() in the first
+   * place. */
+  if (ident) {
+    pr_alert(
+        "kernel-av: event=detected action=%s type=%s "
+        "path=\"%s\" reason=\"%s\" pid=%d dev=%u:%u ino=%lu size=%lld%s\n",
+        killed ? "kill" : "none", type, av_log_str(esc_path), reason,
+        pid_nr(target_pid), MAJOR(ident->dev), MINOR(ident->dev), ident->ino,
+        (long long)ident->size, killed ? "" : " target=exited");
+  } else {
+    pr_alert("kernel-av: event=detected action=%s type=%s "
+             "path=\"%s\" reason=\"%s\" pid=%d%s\n",
+             killed ? "kill" : "none", type, av_log_str(esc_path), reason,
+             pid_nr(target_pid), killed ? "" : " target=exited");
   }
   kfree(esc_path);
 }
