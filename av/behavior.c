@@ -1734,7 +1734,7 @@ static bool is_extension_append_rename(const char *old_path,
 
 /* Shared kill-and-log helper - same pid_task/rcu_read_lock pattern as
  * main.c's execve path (av_kill()), duplicated here rather than shared
- * across modules to keep behavior.c self-contained. Unlike av_kill() it
+ * across modules to keep behavior.c self-contained. Like av_kill() it
  * kills through kill_pid(), i.e. the whole thread group, so a tgid
  * target works even when its leader has exited.
  *

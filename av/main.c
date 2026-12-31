@@ -1077,10 +1077,14 @@ static struct proc_dir_entry *daemon_policy_proc_entry;
  * v1.0.0-merge: structured key=value log format (event=... type=...
  * etc.) instead of free-form sentences, so dmesg output is grep/awk-
  * parseable for any future log aggregation. Kept on one line per
- * event deliberately. */
+ * event deliberately.
+ *
+ * `target_pid` names the thread group. Never a thread id: exec from a
+ * thread other than the leader takes over the leader's pid and drops its
+ * own, so a pid taken in the exec hook would name nothing by the time a
+ * verdict is in. */
 static void av_kill(struct pid *target_pid, const char *path, const char *type,
                     const char *reason, const struct av_file_identity *ident) {
-  struct task_struct *task;
   char *protected_path;
   char *esc_path;
   /* path/protected_exe go through av_log_escape() (logfmt.c), not a
@@ -1127,9 +1131,9 @@ static void av_kill(struct pid *target_pid, const char *path, const char *type,
   }
   kfree(protected_path);
 
-  rcu_read_lock();
-  task = pid_task(target_pid, PIDTYPE_PID);
-  if (task) {
+  /* kill_pid() signals the whole group through a live thread, and logging
+   * depends on its result: see the same call in behavior.c. */
+  if (kill_pid(target_pid, SIGKILL, 1) != -ESRCH) {
     /* The only current callers always pass &ident (a local struct,
      * never NULL) - but av_kill() takes a pointer and this is a
      * module that SIGKILLs things, so a cheap guard against a future
@@ -1151,9 +1155,7 @@ static void av_kill(struct pid *target_pid, const char *path, const char *type,
                "path=\"%s\" reason=\"%s\" pid=%d\n",
                type, av_log_str(esc_path), reason, pid_nr(target_pid));
     }
-    send_sig(SIGKILL, task, 0);
   }
-  rcu_read_unlock();
   kfree(esc_path);
 }
 
@@ -1455,7 +1457,8 @@ static int handler_pre_bprm_check(struct kprobe *p, struct pt_regs *regs) {
   }
 
   aw->file = get_file(bprm->file);
-  aw->target_pid = get_task_pid(current, PIDTYPE_PID);
+  /* The group, not the thread: see av_kill(). */
+  aw->target_pid = get_pid(task_tgid(current));
   aw->tgid = task_tgid_nr(current);
   aw->start_time = current->group_leader->start_time;
   aw->fail_closed = atomic_read(&av_daemon_fail_closed);
@@ -2170,7 +2173,9 @@ static int exit_file_open(struct kretprobe_instance *ri,
    * uses the frozen verdicts above and only renders for the log line. */
   fw->path = obs->file->f_path;
   path_get(&fw->path);
-  fw->target_pid = get_task_pid(current, PIDTYPE_PID);
+  /* The group: a thread that exits right after its open must not take the
+   * target with it. */
+  fw->target_pid = get_pid(task_tgid(current));
   fw->pid = obs->pid;
   fw->flags = obs->flags;
   fw->sensitive = obs->sensitive;
