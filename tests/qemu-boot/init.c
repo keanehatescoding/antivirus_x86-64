@@ -37,6 +37,7 @@
 #include <fcntl.h>
 #include <mqueue.h>
 #include <linux/reboot.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -152,8 +153,13 @@ static void run_and_wait(const char *path, const char *arg1,
  * mechanism `dmesg` uses - no /dev/kmsg or dmesg binary needed. */
 static char *read_kernel_log(void) {
   static char buf[65536];
-  int n = syscall(SYS_syslog, /* SYSLOG_ACTION_READ_ALL */ 3, buf,
-                  sizeof(buf) - 1);
+  int n;
+
+  /* av.ko logs a kill right after sending the signal, so the target can be
+   * reaped a moment before its line is there. */
+  usleep(50 * 1000);
+  n = syscall(SYS_syslog, /* SYSLOG_ACTION_READ_ALL */ 3, buf,
+              sizeof(buf) - 1);
   if (n < 0)
     die("syslog(SYSLOG_ACTION_READ_ALL)");
   buf[n] = '\0';
@@ -841,9 +847,91 @@ static int check_chroot_rename_burst(void) {
 #undef BURST_ROOT
 }
 
+/* ---- a second thread does it, not the thread group leader ----
+ *
+ * An execve() from such a thread takes over the leader's pid and drops the
+ * thread's own, and a thread can also exit right after the call. A kill aimed
+ * at the thread id then finds nobody, and the process gets away. */
+#define FLAGGED_SCRIPT "/tmp/flagged"
+#define FLAGGED_SCRIPT_TEXT "#!/init --await-kill\n"
+#define FLAGGED_SCRIPT_SHA256                                                  \
+  "aaf7a65a8f202c435ed030fc4493170f5d606b32261614a3310389d0b4ce6272"
+
+static void *exec_thread(void *arg) {
+  (void)arg;
+  execl(FLAGGED_SCRIPT, FLAGGED_SCRIPT, (char *)NULL);
+  _exit(45);
+}
+
+static void *write_and_exit_thread(void *arg) {
+  struct sched_param sp = {.sched_priority = 1};
+
+  (void)arg;
+  /* So that on a one-CPU guest av.ko's worker runs only once this thread is
+   * gone. */
+  if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0)
+    _exit(44);
+  if (open("/tmp/rt/.ssh/key", O_WRONLY) < 0)
+    _exit(45);
+  syscall(SYS_exit, 0); /* this thread only; _exit() is exit_group() */
+  return NULL;
+}
+
+static int check_thread_case(const char *what, void *(*fn)(void *)) {
+  int code, sig;
+  pid_t pid = fork();
+
+  if (pid < 0)
+    die("fork(thread case)");
+  if (pid == 0) {
+    pthread_t t;
+
+    if (pthread_create(&t, NULL, fn, NULL) != 0)
+      _exit(44);
+    sleep(5);
+    _exit(43);
+  }
+  wait_for_exit(pid, 15000, &code, &sig);
+  outmsg("QEMU_TEST: thread case (%s) -> exit=%d sig=%d\n", what, code, sig);
+  if (sig != SIGKILL) {
+    outmsg("QEMU_TEST: FAIL: thread case (%s) was not killed (43 = survived, "
+           "44 = setup broke, 45 = the call failed)\n",
+           what);
+    return 1;
+  }
+  return 0;
+}
+
+static int check_thread_cases(void) {
+  int i, failed;
+
+  write_file(FLAGGED_SCRIPT, FLAGGED_SCRIPT_TEXT);
+  write_file("/proc/kernel_av_signatures",
+             "add sha256 " FLAGGED_SCRIPT_SHA256 " boot-test-script\n");
+  /* Hold the verdict back until the exec is through. */
+  write_param_int(TOCTOU_DELAY_PARAM, 500);
+  failed = check_thread_case("exec of a flagged file", exec_thread);
+  write_param_int(TOCTOU_DELAY_PARAM, 0);
+
+  if ((mkdir("/tmp/rt", 0755) != 0 && errno != EEXIST) ||
+      (mkdir("/tmp/rt/.ssh", 0755) != 0 && errno != EEXIST))
+    die("thread case fixtures");
+  write_file("/tmp/rt/.ssh/key", "x");
+  /* With more CPUs it is a race against the worker, so more than once. */
+  for (i = 0; i < 5; i++)
+    failed |= check_thread_case("sensitive open, then the thread exits",
+                                write_and_exit_thread);
+  return failed;
+}
+
 int main(int argc, char *const argv[]) {
   if (argc > 1 && !strcmp(argv[1], "--clean-marker")) {
     _exit(42);
+  }
+  /* What FLAGGED_SCRIPT runs. */
+  if (argc > 1 && !strcmp(argv[1], "--await-kill")) {
+    sleep(5);
+    _exit(43);
   }
   /* Child halves of the self-delete cases below, run as a COPY of this
    * binary. Each blocks until the parent writes one byte to fd 3 (it
@@ -1050,6 +1138,13 @@ int main(int argc, char *const argv[]) {
     }
   }
   outmsg("QEMU_TEST: EICAR detection check passed\n");
+
+  if (check_thread_cases()) {
+    outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
+    reboot(RB_POWER_OFF);
+    return 1;
+  }
+  outmsg("QEMU_TEST: thread check passed\n");
 
   /* ---- regression case: cold-pathname exec (#87) ----
    * The old syscall-entry kprobe copied the pathname with
