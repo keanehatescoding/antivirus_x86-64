@@ -20,11 +20,18 @@
  */
 
 #include <linux/ctype.h>
-#include <linux/limits.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 
 #include "logfmt.h"
+
+/* printk cuts a record off at 1024 bytes. The fields after a long path
+ * (reason=, pid=) are then lost, and so is the newline, without which the
+ * record stays unreadable until the next one is logged. With these limits on
+ * the escaped form, two paths, a reason and the fixed text of any of our lines
+ * fit in one record. */
+#define AV_LOG_PATH_HEAD 100
+#define AV_LOG_PATH_TAIL 196
 
 static size_t escaped_len(unsigned char c) {
   if (c == '"' || c == '\\')
@@ -32,21 +39,10 @@ static size_t escaped_len(unsigned char c) {
   return isprint(c) ? 1 : 4;
 }
 
-char *av_log_escape(const char *s, gfp_t gfp) {
-  size_t n = strnlen(s, PATH_MAX);
-  size_t i, len = 0;
-  char *out, *p;
+/* Writes the escaped form of the @n bytes at @s to @p; returns its end. */
+static char *put_escaped(char *p, const char *s, size_t n) {
+  size_t i;
 
-  /* Two passes (size, then fill) so a typical path costs a small
-   * allocation, not the 4 * PATH_MAX worst case. */
-  for (i = 0; i < n; i++)
-    len += escaped_len((unsigned char)s[i]);
-
-  out = kmalloc(len + 1, gfp);
-  if (!out)
-    return NULL;
-
-  p = out;
   for (i = 0; i < n; i++) {
     unsigned char c = (unsigned char)s[i];
 
@@ -61,6 +57,45 @@ char *av_log_escape(const char *s, gfp_t gfp) {
       *p++ = '0' + ((c >> 3) & 7);
       *p++ = '0' + (c & 7);
     }
+  }
+  return p;
+}
+
+char *av_log_escape(const char *s, gfp_t gfp) {
+  size_t n = strlen(s), head = n, tail = n;
+  size_t i, len = 0;
+  char *out, *p;
+
+  /* Two passes (size, then fill) so a typical path costs a small
+   * allocation. */
+  for (i = 0; i < n; i++)
+    len += escaped_len((unsigned char)s[i]);
+
+  /* Too long: keep s[0..head) and s[tail..n). */
+  if (len > AV_LOG_PATH_HEAD + AV_LOG_PATH_TAIL + 4) {
+    size_t l;
+
+    for (head = 0, l = 0; ; head++) {
+      l += escaped_len((unsigned char)s[head]);
+      if (l > AV_LOG_PATH_HEAD)
+        break;
+    }
+    for (l = 0; ; tail--) {
+      l += escaped_len((unsigned char)s[tail - 1]);
+      if (l > AV_LOG_PATH_TAIL)
+        break;
+    }
+    len = AV_LOG_PATH_HEAD + AV_LOG_PATH_TAIL + 4;
+  }
+
+  out = kmalloc(len + 1, gfp);
+  if (!out)
+    return NULL;
+
+  p = put_escaped(out, s, head);
+  if (head < n) {
+    memcpy(p, "\\...", 4);
+    p = put_escaped(p + 4, s + tail, n - tail);
   }
   *p = '\0';
   return out;
