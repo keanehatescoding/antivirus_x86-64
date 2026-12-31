@@ -102,6 +102,10 @@ enum av_path_class av_behavior_classify_path(const char *path);
  * inside that root failed: "/x/etc/passwd" may then be the task's own
  * /etc/passwd, so a copy of an account file is AV_PATH_KILL here. */
 enum av_path_class av_behavior_classify_unrooted_path(const char *path);
+/* Only the kill rules that hold wherever a filesystem is mounted: ~/.ssh and
+ * the like. For a path that starts at the root of some filesystem, where
+ * "/etc/passwd" may be /mnt/image/etc/passwd. */
+bool av_behavior_path_is_credential(const char *path);
 bool av_behavior_path_is_pseudo_fs(const char *path);
 bool av_behavior_path_is_rapid_write_noise(const char *path);
 u32 av_behavior_path_hash(const char *path);

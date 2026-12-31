@@ -566,13 +566,21 @@ static long do_route(const struct route_case *c) {
   return neg_errno(syscall(c->op == OP_RMDIR ? SYS_rmdir : SYS_unlink, c->a));
 }
 
+/* A filesystem of its own below the harmless chroot /tmp/rt, like a mounted
+ * disk image. Seen from its root, its files are in /etc/sudoers.d; from
+ * anywhere else they are not. */
+#define IMG "/tmp/rt/mnt"
+
 /* Starts one case and returns the child's pid. The fixtures are remade each
  * time, by PID 1, which av.ko never kills. */
 static pid_t start_route_case(const struct route_case *c) {
   static const char *const files[] = {"/tmp/rt/.ssh/key", "/tmp/rt/.ssh/boot/x",
                                       "/tmp/rt/plain", "/tmp/rt/plain2",
                                       "/tmp/rt/plain3", "/tmp/rt/plain4",
-                                      "/tmp/rt/plain5", "/tmp/rt/.ssh/proc/x"};
+                                      "/tmp/rt/plain5", "/tmp/rt/.ssh/proc/x",
+                                      IMG "/etc/sudoers.d/a",
+                                      IMG "/etc/sudoers.d/b",
+                                      IMG "/etc/sudoers.d/c"};
   size_t i;
   pid_t pid;
 
@@ -585,6 +593,14 @@ static pid_t start_route_case(const struct route_case *c) {
       (mkdir("/tmp/rt/other", 0755) != 0 && errno != EEXIST) ||
       (symlink(".ssh", "/tmp/rt/alias") != 0 && errno != EEXIST))
     die("route case fixtures");
+  if (mkdir(IMG, 0755) == 0) {
+    if (mount("tmpfs", IMG, "tmpfs", 0, NULL) != 0 ||
+        mkdir(IMG "/etc", 0755) != 0 ||
+        mkdir(IMG "/etc/sudoers.d", 0755) != 0)
+      die("route case image");
+  } else if (errno != EEXIST) {
+    die("route case image");
+  }
   for (i = 0; i < sizeof(files) / sizeof(files[0]); i++)
     write_file(files[i], "x");
 
@@ -1742,6 +1758,14 @@ int main(int argc, char *const argv[]) {
          "/plain3", 0, 0, "/tmp/rt", 0, 0, 0},
         {"control: write in a harmless chroot", R_SYSCALL, OP_WRITE, 0,
          "/plain5", 0, 0, "/tmp/rt", 0, 0, 0},
+        /* Sensitive only as seen from the root of the image's filesystem. */
+        {"control: unlink in a mounted image", R_SYSCALL, OP_UNLINK, 0,
+         "/mnt/etc/sudoers.d/a", 0, 0, "/tmp/rt", 0, 0, 0},
+        {"control: rename in a mounted image", R_SYSCALL, OP_RENAME, 0,
+         "/mnt/etc/sudoers.d/b", "/mnt/etc/sudoers.d/b2", 0, "/tmp/rt", 0, 0,
+         0},
+        {"control: write in a mounted image", R_SYSCALL, OP_WRITE, 0,
+         "/mnt/etc/sudoers.d/c", 0, 0, "/tmp/rt", 0, 0, 0},
         {"control: unlink via .ssh/..", R_SYSCALL, OP_UNLINK, 0,
          "/tmp/rt/.ssh/../plain4", 0, 0, 0, 0, 0, 0},
         {"control: unlink of a missing sensitive name", R_SYSCALL, OP_UNLINK,

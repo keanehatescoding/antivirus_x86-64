@@ -2076,13 +2076,13 @@ static int entry_file_open(struct kretprobe_instance *ri,
     /* The worker classifies the name outside a chroot() as well, but an
      * ancestor may be renamed before it runs. The path from the root of the
      * filesystem is available here and shows a ~/.ssh above the chroot. It
-     * leaves out where that filesystem is mounted, so only a kill counts.
-     * This overwrites buf, and with it entry_path. */
+     * leaves out where that filesystem is mounted, so only the credential
+     * directories count, which are the same everywhere. This overwrites
+     * buf, and with it entry_path. */
     if (entry_path && obs->chrooted && obs->cls != AV_PATH_KILL) {
       const char *fs_path = dentry_path_raw(path->dentry, buf, PATH_MAX);
 
-      if (!IS_ERR(fs_path) &&
-          av_behavior_classify_path(fs_path) == AV_PATH_KILL) {
+      if (!IS_ERR(fs_path) && av_behavior_path_is_credential(fs_path)) {
         obs->cls = AV_PATH_KILL;
         obs->pseudo = false; /* ~/.ssh/proc/x is not a pseudo-filesystem */
       }
@@ -2605,10 +2605,10 @@ static enum av_path_class av_removal_class(const char *path) {
 /* By the time the worker looks from outside a chroot, someone can have
  * renamed the directory the caller is chrooted into. So look above it in the
  * hook too, as far as atomic context allows: up to the root of the file's own
- * filesystem. That leaves out where the filesystem is mounted, so only a kill
- * counts. `inside` is the path within the chroot. Returns the name that
- * kills, for the caller to kfree(), or NULL if there is none or `inside`
- * kills by itself. */
+ * filesystem. That leaves out where the filesystem is mounted, so only the
+ * credential directories count, which are the same everywhere. `inside` is
+ * the path within the chroot. Returns the name that kills, for the caller to
+ * kfree(), or NULL if there is none or `inside` kills by itself. */
 static char *av_look_above_chroot(const struct dentry *dentry,
                                   const char *inside) {
   char *buf, *p;
@@ -2619,7 +2619,7 @@ static char *av_look_above_chroot(const struct dentry *dentry,
   if (!buf)
     return NULL;
   p = dentry_path_raw(dentry, buf, PATH_MAX);
-  if (IS_ERR(p) || av_behavior_classify_path(p) != AV_PATH_KILL) {
+  if (IS_ERR(p) || !av_behavior_path_is_credential(p)) {
     kfree(buf);
     return NULL;
   }

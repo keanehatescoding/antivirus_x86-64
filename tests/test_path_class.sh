@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
 # tests/test_path_class.sh - which paths av/behavior.c kills for, which it
-# only logs, and which it ignores (av_behavior_classify_path() and
-# av_behavior_classify_unrooted_path(), #334).
+# only logs, and which it ignores (av_behavior_classify_path(),
+# av_behavior_classify_unrooted_path() and av_behavior_path_is_credential(),
+# #334).
 #
 # Extracts the path lists and the classifier verbatim from av/behavior.c into
 # a userspace harness. Needs only a C compiler; no root, no kernel headers.
@@ -17,13 +18,14 @@ trap 'rm -rf "$WORK"' EXIT
 awk '
   /^static const char \*const (sensitive_etc_files|sensitive_path_substrings|sensitive_path_prefixes|log_only_path_prefixes)\[\]/ {p=1}
   /^static bool (path_has_bounded_substring|path_has_prefix_in)\(/ {p=1}
+  /^bool av_behavior_path_is_credential\(/ {p=1}
   /^enum av_path_class av_behavior_classify_(unrooted_)?path\(/ {p=1}
   p {print}
   p && /^}/ {p=0}
 ' "$SRC" >"$WORK/fn.inc"
 awk '/^enum av_path_class \{/{p=1} p{print} p&&/^}/{exit}' \
   "$ROOT/av/behavior.h" >"$WORK/enum.inc"
-if [ "$(grep -c '^}' "$WORK/fn.inc")" -ne 8 ] || ! [ -s "$WORK/enum.inc" ]; then
+if [ "$(grep -c '^}' "$WORK/fn.inc")" -ne 9 ] || ! [ -s "$WORK/enum.inc" ]; then
   echo "FAIL: could not extract the path classifier from $SRC"
   exit 1
 fi
@@ -91,9 +93,23 @@ static const struct {
     {"/etc/hosts", AV_PATH_NORMAL},
 };
 
+/* Seen from the root of some filesystem: only the rules that hold wherever it
+ * is mounted. */
+static const struct {
+  const char *path;
+  bool want;
+} credential_cases[] = {
+    {"/.ssh/id", true},
+    {"/home/u/.ssh/boot/x", true},
+    {"/u/.config/gcloud/x", true},
+    {"/etc/passwd", false},
+    {"/etc/sudoers.d/99-x", false},
+    {"/boot/vmlinuz-linux", false},
+};
+
 int main(void) {
   static const char *const names[] = {"normal", "log", "kill"};
-  unsigned int i, fails = 0;
+  unsigned int i, total, fails = 0;
 
   for (i = 0; i < ARRAY_SIZE(cases); i++) {
     enum av_path_class got = av_behavior_classify_path(cases[i].path);
@@ -119,7 +135,18 @@ int main(void) {
     }
   }
   i += ARRAY_SIZE(cases);
-  printf("path class tests: %u passed, %u failed\n", i - fails, fails);
+  total = i + ARRAY_SIZE(credential_cases);
+  for (i = 0; i < ARRAY_SIZE(credential_cases); i++) {
+    const char *path = credential_cases[i].path;
+    bool got = av_behavior_path_is_credential(path);
+
+    printf("  %s: \"%s\" is %sa credential path on any mount\n",
+           got == credential_cases[i].want ? "PASS" : "FAIL", path,
+           got ? "" : "not ");
+    fails += got != credential_cases[i].want;
+  }
+  printf("path class tests: %u passed, %u failed\n", total - fails,
+         fails);
   return fails != 0;
 }
 CEOF

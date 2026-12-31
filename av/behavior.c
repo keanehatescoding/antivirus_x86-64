@@ -1678,20 +1678,28 @@ static bool path_has_prefix_in(const char *path, const char *const *list,
   return false;
 }
 
+bool av_behavior_path_is_credential(const char *path) {
+  size_t i;
+
+  for (i = 0; i < ARRAY_SIZE(sensitive_path_substrings); i++) {
+    if (path_has_bounded_substring(path, sensitive_path_substrings[i]))
+      return true;
+  }
+  return false;
+}
+
 enum av_path_class av_behavior_classify_path(const char *path) {
   enum av_path_class cls = AV_PATH_NORMAL;
   size_t i;
 
   /* Every AV_PATH_KILL rule is tried before settling for AV_PATH_LOG, so a
    * path matching both (/boot/x/.ssh/id) is still a kill. */
+  if (av_behavior_path_is_credential(path))
+    return AV_PATH_KILL;
+
   if (path_has_prefix_in(path, sensitive_path_prefixes,
                          ARRAY_SIZE(sensitive_path_prefixes)))
     return AV_PATH_KILL;
-
-  for (i = 0; i < ARRAY_SIZE(sensitive_path_substrings); i++) {
-    if (path_has_bounded_substring(path, sensitive_path_substrings[i]))
-      return AV_PATH_KILL;
-  }
 
   for (i = 0; i < ARRAY_SIZE(sensitive_etc_files); i++) {
     size_t len = strlen(sensitive_etc_files[i]);
