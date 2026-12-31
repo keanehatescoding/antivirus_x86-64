@@ -73,6 +73,12 @@ echo "### test_sliding_window.sh (recreate window is arrival-order independent, 
 # harness; no module, no VM, no root.
 "$REPO_ROOT/tests/test_sliding_window.sh" || FAIL=1
 
+echo ""
+echo "### test_path_class.sh (which paths are killed for, logged or ignored, #334) ###"
+# Extracts av_behavior_classify_path() and its lists from av/behavior.c into
+# a userspace harness, same as test_sliding_window.sh. No root needed.
+"$REPO_ROOT/tests/test_path_class.sh" || FAIL=1
+
 echo
 echo "### test_quarantine_dirfd.sh (quarantine created through the pinned dirfd, #231) ###"
 # Same no-root-needed reasoning as test_sha256.sh above - pure
