@@ -2246,30 +2246,32 @@ static int do_hook(void)
         printf("COVERAGE: UNAVAILABLE\n");
     } else {
         printf("ACTIVE OPEN HOOK: %s\n", hook_buf);
-        if (!strcmp(hook_buf, "vfs_open")) {
+        if (!strcmp(hook_buf, "vfs_open") ||
+            !strcmp(hook_buf, "vfs_open_consume")) {
             bool finish_yes = finish_read && !strcmp(finish_buf, "yes");
             bool test_inconclusive =
                 test_read && !strcmp(test_buf, "inconclusive");
 
             if (finish_yes && !test_inconclusive)
-                printf("COVERAGE: COMPLETE - vfs_open() handles regular "
+                printf("COVERAGE: COMPLETE - %s() handles regular "
                        "path opens and the finish_open() kretprobe covers "
                        "atomic opens (->atomic_open()/finish_open()) that "
-                       "skip vfs_open(); the two probes are disjoint\n");
+                       "skip it; the two probes are disjoint\n", hook_buf);
             else if (finish_yes)
                 /* The finish probe is registered but its coverage was not
                  * confirmed by the self-test: say so instead of printing
                  * COMPLETE right above a SELF-TEST: inconclusive line. */
-                printf("COVERAGE: UNCONFIRMED - vfs_open() handles regular "
+                printf("COVERAGE: UNCONFIRMED - %s() handles regular "
                        "path opens and the finish_open() kretprobe covers "
                        "atomic opens (->atomic_open()/finish_open()) that "
-                       "skip vfs_open(), but the self-test was "
+                       "skip it, but the self-test was "
                        "inconclusive; check the hit count under real write "
-                       "activity\n");
+                       "activity\n", hook_buf);
             else
                 printf("COVERAGE: PARTIAL - atomic opens completed by "
-                       "->atomic_open()/finish_open() skip vfs_open() and are "
-                       "NOT observed; see docs/evasion-findings.md\n");
+                       "->atomic_open()/finish_open() skip %s() and are "
+                       "NOT observed; see docs/evasion-findings.md\n",
+                       hook_buf);
         }
         else if (!strcmp(hook_buf, "none"))
             printf("COVERAGE: NONE - write-intent heuristics are OFF\n");
