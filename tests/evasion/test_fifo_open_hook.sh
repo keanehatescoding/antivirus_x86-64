@@ -34,7 +34,7 @@ fi
 HOOK="$(cat /sys/module/av/parameters/av_active_open_hook 2>/dev/null || echo unavailable)"
 echo "active open hook: $HOOK"
 case "$HOOK" in
-    security_file_open|vfs_open) ;;
+    security_file_open|vfs_open|vfs_open_consume) ;;
     *)
         echo "SKIP: the FIFO filter lives in the kretprobes; active hook is '$HOOK'."
         exit 2

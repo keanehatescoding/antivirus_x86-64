@@ -203,6 +203,16 @@ escape hatch: if neither probe can be used the module still loads (the
 exec, unlink and rename probes stay live), but write-intent heuristics
 are off and `avctl hook` reports `COVERAGE: NONE`.
 
+**Linux 7.4 moved ordinary opens to `vfs_open_consume()`.** `do_open()`
+calls it where it used to call `vfs_open()`, so on the Clang thin-LTO
+7.4.0-6-cachyos build neither probe fired and write-intent heuristics were
+off. The module now tries `security_file_open()`, then
+`vfs_open_consume()`, then `vfs_open()`; `av_open_hook=2` means either of
+the last two. The arguments are the same, and so is everything said about
+the `vfs_open()` fallback below, including the `finish_open()` complement.
+In the v7.4 sources the remaining `vfs_open()` callers are `O_PATH`, nfsd
+and kernel-internal opens such as `dentry_open()`.
+
 `security_file_open()` sees both normal opens (`vfs_open()` →
 `do_dentry_open()`) and atomic opens (`->atomic_open()` → `finish_open()`
 → `do_dentry_open()`). The work item freezes `f_flags`, `FMODE_CREATED`
@@ -297,15 +307,14 @@ Enough of them would starve later regular-file opens of instances
 entirely and make unlink/rename work fail admission. FIFOs are IPC, not
 file modifications, so `entry_file_open()` drops them before counting,
 admission and allocation; regular-file write tracking is unchanged. This
-exclusion applies to both write-intent kretprobes, `security_file_open`
-and `vfs_open`. (The preferred `security_file_open()` probe returns before
+exclusion applies to every write-intent kretprobe. (The preferred `security_file_open()` probe returns before
 the blocking `->open()` callback, so it never held the instance across
 that wait anyway.)
 
 Three observability signals exist:
 
 - `av_active_open_hook` (read-only) reports the winner:
-  `security_file_open`, `vfs_open`, or `none`.
+  `security_file_open`, `vfs_open_consume`, `vfs_open`, or `none`.
   Check this before attributing any result to a particular probe.
 - `av_open_hook_hits` (read-only) counts write-intent opens seen by the
   **currently active** hook's entry handler, before work admission. Hits
@@ -321,7 +330,8 @@ Three observability signals exist:
   resolves to a character device, and opens with `O_NONBLOCK`, so a
   stray FIFO at `/dev/null` in the loader's root cannot hang module
   load. `security_file_open` is tried first; if it registers but never
-  fires, it is unregistered and `vfs_open` is tried. If neither works,
+  fires, it is unregistered and `vfs_open_consume` (Linux 7.4+), then
+  `vfs_open`, is tried. If none works,
   the module loads with `av_active_open_hook=none`, logs an error, and
   leaves write-intent heuristics off. If the test target itself is
   unavailable, **that is not a probe failure**: the candidate stays
