@@ -423,7 +423,7 @@ static void move_sd_x_image(void) {
  * forks a child that makes one call; the exec machinery is not involved. */
 
 enum route { R_SYSCALL, R_IO_URING, R_COMPAT };
-enum path_op { OP_UNLINK, OP_RMDIR, OP_RENAME };
+enum path_op { OP_UNLINK, OP_RMDIR, OP_RENAME, OP_WRITE };
 
 static long neg_errno(long ret) { return ret < 0 ? -errno : ret; }
 
@@ -528,6 +528,14 @@ static long do_route(const struct route_case *c) {
 
     return int80(nr, (long)low_copy(c->a), c->b ? (long)low_copy(c->b) : 0);
   }
+  if (c->op == OP_WRITE) {
+    int fd = open(c->a, O_WRONLY);
+
+    if (fd < 0)
+      return -errno;
+    close(fd);
+    return 0;
+  }
   /* syscall(), not the libc wrappers: which entry point is used is the
    * whole point. */
   if (c->op == OP_RENAME)
@@ -545,13 +553,15 @@ static long do_route(const struct route_case *c) {
 static pid_t start_route_case(const struct route_case *c) {
   static const char *const files[] = {"/tmp/rt/.ssh/key", "/tmp/rt/.ssh/boot/x",
                                       "/tmp/rt/plain", "/tmp/rt/plain2",
-                                      "/tmp/rt/plain3", "/tmp/rt/plain4"};
+                                      "/tmp/rt/plain3", "/tmp/rt/plain4",
+                                      "/tmp/rt/plain5", "/tmp/rt/.ssh/proc/x"};
   size_t i;
   pid_t pid;
 
   if ((mkdir("/tmp/rt", 0755) != 0 && errno != EEXIST) ||
       (mkdir("/tmp/rt/.ssh", 0755) != 0 && errno != EEXIST) ||
       (mkdir("/tmp/rt/.ssh/boot", 0755) != 0 && errno != EEXIST) ||
+      (mkdir("/tmp/rt/.ssh/proc", 0755) != 0 && errno != EEXIST) ||
       (mkdir("/tmp/rt/.ssh/dir", 0755) != 0 && errno != EEXIST) ||
       (mkdir("/tmp/rt/dir", 0755) != 0 && errno != EEXIST) ||
       (symlink(".ssh", "/tmp/rt/alias") != 0 && errno != EEXIST))
@@ -580,7 +590,8 @@ static int finish_route_case(const struct route_case *c, pid_t pid) {
   wait_for_exit(pid, 15000, &code, &sig);
   killed = sig == SIGKILL;
   snprintf(needle, sizeof(needle), "reason=\"%s\" pid=%d\n",
-           c->op == OP_RENAME ? "rename involving sensitive path"
+           c->op == OP_RENAME  ? "rename involving sensitive path"
+           : c->op == OP_WRITE ? "write-intent open of sensitive path"
                               : "deletion of sensitive path",
            (int)pid);
   logged = strstr(read_kernel_log(), needle) != NULL;
@@ -1677,6 +1688,12 @@ int main(int argc, char *const argv[]) {
          "/boot/x", 0, 0, "/tmp/rt/.ssh", 0, 1},
         {"rename of /boot/x inside a chroot", R_SYSCALL, OP_RENAME, 0,
          "/boot/x", "/boot/y", 0, "/tmp/rt/.ssh", 0, 1},
+        {"write to /boot/x inside a chroot", R_SYSCALL, OP_WRITE, 0,
+         "/boot/x", 0, 0, "/tmp/rt/.ssh", 0, 1},
+        {"write to /proc/x inside a chroot", R_SYSCALL, OP_WRITE, 0,
+         "/proc/x", 0, 0, "/tmp/rt/.ssh", 0, 1},
+        {"write inside a chroot", R_SYSCALL, OP_WRITE, 0, "/key", 0, 0,
+         "/tmp/rt/.ssh", 0, 1},
         /* And what must be left alone. These run side by side, each on a
          * file of its own, since every one of them sits out its full wait. */
         {"control: unlink", R_SYSCALL, OP_UNLINK, 0, "/tmp/rt/plain", 0, 0, 0,
@@ -1687,6 +1704,8 @@ int main(int argc, char *const argv[]) {
          0, 0},
         {"control: unlink in a harmless chroot", R_SYSCALL, OP_UNLINK, 0,
          "/plain3", 0, 0, "/tmp/rt", 0, 0},
+        {"control: write in a harmless chroot", R_SYSCALL, OP_WRITE, 0,
+         "/plain5", 0, 0, "/tmp/rt", 0, 0},
         {"control: unlink via .ssh/..", R_SYSCALL, OP_UNLINK, 0,
          "/tmp/rt/.ssh/../plain4", 0, 0, 0, 0, 0},
         {"control: unlink of a missing sensitive name", R_SYSCALL, OP_UNLINK,

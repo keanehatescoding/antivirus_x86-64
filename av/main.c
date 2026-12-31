@@ -1765,6 +1765,7 @@ struct av_fileopen_obs {
   bool cls_known;
   bool pseudo;
   bool noise;
+  bool chrooted; /* av_task_is_chrooted() around the entry rendering */
   bool created; /* FMODE_CREATED at entry; consumed by #263's split */
   /* finish_open() only: the dentry argument was negative at entry (not
    * found by lookup). Distinguishes a create attempt from opening an
@@ -1786,6 +1787,30 @@ struct av_fileopen_obs {
   bool has_file;
 };
 
+/* Whether the caller's root is a plain chroot() into a directory. d_path()
+ * then hides everything above it: a process chrooted into ~/.ssh (possible
+ * without privileges, in a user namespace) would delete "/id_ed25519". The
+ * worker then renders the path from outside as well. A container or a
+ * switch_root()ed system has a mount root here instead, and is not affected.
+ * The mount is freed after an RCU grace period. A thread sharing this
+ * task's fs_struct can chroot() at any time, so callers ask both before and
+ * after rendering; only a root changed and changed back between the two
+ * goes unnoticed. */
+static bool av_task_is_chrooted(void) {
+  const struct fs_struct *fs = current->fs;
+  const struct vfsmount *mnt;
+  bool chrooted = false;
+
+  if (!fs)
+    return false;
+  rcu_read_lock();
+  mnt = READ_ONCE(fs->root.mnt);
+  if (mnt)
+    chrooted = READ_ONCE(fs->root.dentry) != mnt->mnt_root;
+  rcu_read_unlock();
+  return chrooted;
+}
+
 struct av_fileopen_work {
   struct work_struct work;
   struct pid *target_pid;
@@ -1800,6 +1825,7 @@ struct av_fileopen_work {
   bool cls_known;
   bool pseudo;
   bool noise;
+  bool chrooted; /* the entry path hides what is above the chroot */
   /* Created-vs-existing input for the #256 split in behavior.c:
    * obs->created at entry || FMODE_CREATED at probed-fn exit ||
    * late-set atomic-open creation (see av_finish_open_creates_late()). */
@@ -1820,6 +1846,7 @@ static void av_fileopen_work_fn(struct work_struct *w) {
   char *buf = kmalloc(PATH_MAX, GFP_KERNEL);
   const char *abs_path = NULL;
   bool render_ok = false;
+  bool pseudo = fw->pseudo;
   enum av_path_class cls;
   char fallback[128];
 
@@ -1844,6 +1871,16 @@ static void av_fileopen_work_fn(struct work_struct *w) {
 
   if (fw->cls_known) {
     cls = fw->cls;
+    /* As for unlink and rename, the higher class of the names inside and
+     * outside a chroot() decides. The outside name comes from this worker,
+     * so it may only raise the frozen class, never lower it. */
+    if (fw->chrooted && render_ok) {
+      enum av_path_class outside = av_behavior_classify_path(abs_path);
+
+      if (outside == AV_PATH_KILL)
+        pseudo = false; /* ~/.ssh/proc/x is not a pseudo-filesystem */
+      cls = max(cls, outside);
+    }
   } else {
     /* The entry handler could not render the path, so it has no policy
      * verdict to freeze. "unknown" must not silently become "not
@@ -1856,13 +1893,13 @@ static void av_fileopen_work_fn(struct work_struct *w) {
     cls = render_ok ? av_behavior_classify_unrooted_path(abs_path)
                     : AV_PATH_KILL;
   }
-  /* 'pseudo' and 'noise' are the entry-time decisions: reapplying either
-   * exclusion to a worker-rendered path would drop a chrooted
-   * /etc/passwd (rendered under /dev/) or turn /documents/fN into a
-   * fake cache path under /.cache/rootfs/. */
+  /* 'noise', and 'pseudo' but for the case above, are the entry-time
+   * decisions: reapplying either exclusion to a worker-rendered path would
+   * drop a chrooted /etc/passwd (rendered under /dev/) or turn
+   * /documents/fN into a fake cache path under /.cache/rootfs/. */
   av_behavior_check_openat_preclassified(fw->pid, abs_path, fw->flags,
                                          fw->target_pid, cls,
-                                         fw->pseudo, fw->noise,
+                                         pseudo, fw->noise,
                                          fw->path_hash, fw->created,
                                          fw->unlink_identity,
                                          fw->unlink_observed_ns,
@@ -1996,6 +2033,7 @@ static int entry_file_open(struct kretprobe_instance *ri,
     char *buf = kmalloc(PATH_MAX, GFP_ATOMIC);
     const char *entry_path = NULL;
 
+    obs->chrooted = av_task_is_chrooted();
     if (buf) {
       entry_path = d_path(path, buf, PATH_MAX);
       if (IS_ERR(entry_path))
@@ -2031,6 +2069,7 @@ static int entry_file_open(struct kretprobe_instance *ri,
       obs->pseudo = false;
       obs->noise = false;
     }
+    obs->chrooted |= av_task_is_chrooted();
     obs->cls_known = (entry_path != NULL);
     kfree(buf);
   }
@@ -2180,6 +2219,7 @@ static int exit_file_open(struct kretprobe_instance *ri,
   fw->cls_known = obs->cls_known;
   fw->pseudo = obs->pseudo;
   fw->noise = obs->noise;
+  fw->chrooted = obs->chrooted;
   /* FMODE_CREATED is visible at entry for security_file_open()/vfs_open(),
    * but for finish_open() it is set by the probed function's own body
    * (or by the filesystem calling it) before do_dentry_open() runs, so
@@ -2536,30 +2576,6 @@ static void av_render_late(const struct path *dir, const char *entry,
   size_t len = av_render_dir(dir, out);
 
   strscpy(out + len, strrchr(entry, '/') + 1, AV_EVENT_PATH_MAX - len);
-}
-
-/* Whether the caller's root is a plain chroot() into a directory. d_path()
- * then hides everything above it: a process chrooted into ~/.ssh (possible
- * without privileges, in a user namespace) would delete "/id_ed25519". The
- * worker then renders the path from outside as well. A container or a
- * switch_root()ed system has a mount root here instead, and is not affected.
- * The mount is freed after an RCU grace period. A thread sharing this
- * task's fs_struct can chroot() at any time, so callers ask both before and
- * after rendering; only a root changed and changed back between the two
- * goes unnoticed. */
-static bool av_task_is_chrooted(void) {
-  const struct fs_struct *fs = current->fs;
-  const struct vfsmount *mnt;
-  bool chrooted = false;
-
-  if (!fs)
-    return false;
-  rcu_read_lock();
-  mnt = READ_ONCE(fs->root.mnt);
-  if (mnt)
-    chrooted = READ_ONCE(fs->root.dentry) != mnt->mnt_root;
-  rcu_read_unlock();
-  return chrooted;
 }
 
 /* What removing `path` leads to, as av_behavior_check_unlink() decides it. */
