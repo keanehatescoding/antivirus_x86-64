@@ -24,6 +24,8 @@
 # Exit: 0 all checks passed, 1 a check failed, 2 prerequisites/inconclusive.
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/../color.sh"
 
 if ! lsmod 2>/dev/null | grep -q '^av '; then
     echo "The av kernel module is not loaded (lsmod shows no 'av')."
@@ -68,6 +70,7 @@ cat > "$TESTDIR/openprobe.c" <<'EOF'
 /* Exit codes: 0 opened and survived, 2 open failed. A kill is 137. */
 int main(int argc, char **argv)
 {
+	setvbuf(stdout, NULL, _IOLBF, 0);
 	int fd;
 
 	if (argc != 3)

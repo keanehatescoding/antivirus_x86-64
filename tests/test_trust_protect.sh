@@ -19,6 +19,8 @@
 #   ../../tests/test_trust_protect.sh
 #
 set -uo pipefail
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 AVCTL="$(cd "$(dirname "${BASH_SOURCE[0]}")/../userspace/avctl" && pwd)/avctl"
 TRUST_PROC_PATH="/proc/kernel_av_trusted"
@@ -202,7 +204,7 @@ section "unprivileged users cannot read the entries (#143)"
 # a host where it is, the read would rightly succeed and the probe
 # would false-fail despite correct permissions.
 if [ "$(id -u)" -eq 0 ] && command -v runuser >/dev/null 2>&1 && id nobody >/dev/null 2>&1; then
-    if id -nG nobody 2>/dev/null | tr ' ' '\n' | grep -qx hyprav; then
+    if grep -qx hyprav < <(id -nG nobody 2>/dev/null | tr ' ' '\n'); then
         echo "  SKIP: nobody is a hyprav member on this machine - denial not probeable"
     else
         if runuser -u nobody -- cat "$TRUST_PROC_PATH" >/dev/null 2>&1; then

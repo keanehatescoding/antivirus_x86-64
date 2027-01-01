@@ -15,6 +15,8 @@
 #   tests/test_quarantine_restore_dest.sh
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AVD="$REPO_ROOT/userspace/avd/avd.c"
@@ -160,6 +162,7 @@ static void check(const char *path, const char *want, const char *what) {
 }
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   char longpath[PATH_MAX + 8];
   int before, after;
 
