@@ -24,7 +24,7 @@ if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ -z "${AV_TEST_COLOR:-}" ] &&
         exec sed -u -E \
             -e "s/^([[:space:]]*)(PASS)\\b/\\1$_g\\2$_n/" \
             -e "s/^([[:space:]]*)(FAIL(ED)?)\\b/\\1$_r\\2$_n/" \
-            -e "s/\\b([0-9]+ passed)\\b/$_g\\1$_n/" \
+            -e "s/\\b([1-9][0-9]* passed)\\b/$_g\\1$_n/" \
             -e "s/\\b([1-9][0-9]* failed)\\b/$_r\\1$_n/" \
             -e "s/(all test suites passed)\$/$_g\\1$_n/" \
             -e "s/(one or more test suites FAILED)\$/$_r\\1$_n/"
