@@ -36,6 +36,8 @@
 # Usage: sudo tests/test_netlink.sh
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "This script needs root (insmod/rmmod, CAP_NET_ADMIN netlink"

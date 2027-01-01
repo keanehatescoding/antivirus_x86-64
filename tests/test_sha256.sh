@@ -16,6 +16,8 @@
 #   tests/test_sha256.sh
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AVD_DIR="$REPO_ROOT/userspace/avd"
@@ -83,6 +85,7 @@ static void check_fd(const char *label, int fd, const char *expected) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     static const unsigned char two_block[] =
         "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
 

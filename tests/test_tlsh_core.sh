@@ -22,6 +22,8 @@
 #   tests/test_tlsh_core.sh
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AVD_DIR="$REPO_ROOT/userspace/avd"
@@ -118,6 +120,7 @@ static void check_diff(const char *label, const char *hash_a,
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     static const char hash_a[] =
         "6DF023C4F665119516E9040C435E7572D1EC8A045313F63050745183205C1734CF06B5";
     static const char hash_b[] =

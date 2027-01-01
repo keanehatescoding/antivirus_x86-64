@@ -23,6 +23,8 @@
 #   tests/test_privsep_proto.sh
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/av_test_privsep_proto.XXXXXX")" || exit 1
@@ -93,6 +95,7 @@ static uint32_t rnd(void) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     struct ps_reply r;
     struct ps_verdict v;
     struct ps_request rq;

@@ -17,6 +17,8 @@
 # the two implementations cannot drift apart silently.
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AVD_DIR="$REPO_ROOT/userspace/avd"
@@ -84,6 +86,7 @@ static void check_roundtrip(const char *label, const unsigned char *data,
 }
 
 int main(void) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   /* Ordinary paths are byte-identical on the wire (backward
    * compatible with pre-escape rows/sidecars). */
   check_escape("plain", "/var/lib/av-quarantine/1_2_eicar.quarantined",

@@ -11,6 +11,8 @@
 #   tests/test_fan_parse.sh
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/av_test_fan_parse.XXXXXX")" || exit 1
@@ -55,6 +57,7 @@ static struct mi mi_parse(const char *in) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     struct mi r;
 
     printf("=== mountinfo ===\n");

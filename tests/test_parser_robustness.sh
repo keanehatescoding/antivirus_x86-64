@@ -23,6 +23,8 @@
 #   tests/test_parser_robustness.sh
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/av_test_parser.XXXXXX")" || exit 1
@@ -84,6 +86,7 @@ static ssize_t read_line_once(const char *data, size_t len, char *out, size_t ou
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     unsigned long n;
     char buf[64];
 
