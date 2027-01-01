@@ -106,8 +106,12 @@ io_uring directory removal, which were missed before.
 
   Rename matched for the two cases tried: it fires without write permission
   on the directory and does not for a missing source.
-- **Atomic context.** The probe handlers are atomic. They take references and
-  leave path resolution to the workqueue. A port has to keep it that way.
+- **Atomic context.** The probe handlers are atomic and must not sleep. They
+  still build the path of a removed or renamed entry on the spot
+  (`av_render_entry()`), because a later rename could change it. The removal
+  hooks queue work only if that path is sensitive or the process is in a
+  chroot; the rest, including a second look at the path for a chroot, happens
+  in the workqueue. A port has to keep that split.
 - **Inlining.** As with `security_file_open()` on Clang thin-LTO kernels
   (see the comment above `kr_file_open`), these functions can be
   inlined into the LSM stack. Both unlink and rename hooks fired on the
@@ -115,7 +119,14 @@ io_uring directory removal, which were missed before.
   `__x64_sys_unlink` probe showed. That is what the two syscall checks above
   are for: they let the module report a path hook that never fires. A port
   without them would lose that warning, and #261 requires a gap to be
-  explicit.
+  explicit. The warning has limits: it covers the unlink and rename hooks but
+  not `security_path_rmdir()`, it needs the matching `security_inode_*()` probe
+  to fire, and it appears only after 16 native (not 32-bit or io_uring) calls
+  have gone unseen. Otherwise the only sign of a dead probe is a hit counter
+  that stays at zero. The three path hooks and the inode rename probe have one
+  (`av_path_unlink_hits`, `av_path_rmdir_hits`, `av_path_rename_hits`,
+  `av_inode_rename_hits`, readable as module parameters); the inode unlink
+  probe has none.
 - **Other arches.** With the `#error` disabled and the two syscall checks
   stubbed out, the module at `aadb24d` builds for arm64 against a full Linux
   6.12.123 build (GCC). Without the stubs, those two functions are the only
