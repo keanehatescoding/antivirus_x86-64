@@ -27,6 +27,8 @@ if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ -z "${AV_TEST_COLOR:-}" ] &&
             -e "s/\\b([1-9][0-9]* failed)\\b/$_r\\1$_n/" \
             -e "s/(all test suites passed)\$/$_g\\1$_n/" \
             -e "s/(one or more test suites FAILED)\$/$_r\\1$_n/"
-    ) 2>&1
+    )
+    # Keeps errors in order, but 2>file still gets them.
+    if [ -t 2 ]; then exec 2>&1; fi
     exec bash "$0" "$@"
 fi
