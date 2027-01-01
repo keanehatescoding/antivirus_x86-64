@@ -784,6 +784,9 @@ static int load_rules(const char *dir) {
   struct dirent *entry;
   int loaded = 0;
   int total_errors = 0;
+  char **loaded_paths = NULL;
+  size_t loaded_cap = 0;
+  size_t loaded_n = 0;
 
   if (yr_initialize() != ERROR_SUCCESS) {
     fprintf(stderr, "avd: yr_initialize failed\n");
@@ -840,15 +843,108 @@ static int load_rules(const char *dir) {
     fclose(fp);
 
     if (errors > 0) {
+      size_t i;
+      YR_COMPILER *fresh = NULL;
+
       fprintf(stderr, "avd: %d error(s) compiling %s - skipping\n", errors,
               filepath);
       total_errors += errors;
+
+      /*
+       * libyara asserts (compiler->errors == 0) on the next
+       * yr_compiler_add_file() / yr_compiler_get_rules() once a file
+       * has produced errors, so this compiler can no longer be used
+       * (#353). Discard it and rebuild from the files that already
+       * compiled cleanly.
+       */
+      yr_compiler_destroy(compiler);
+      compiler = NULL;
+      if (yr_compiler_create(&fresh) != ERROR_SUCCESS) {
+        fprintf(stderr,
+                "avd: yr_compiler_create failed while recovering from %s\n",
+                filepath);
+        for (i = 0; i < loaded_n; i++)
+          free(loaded_paths[i]);
+        free(loaded_paths);
+        closedir(d);
+        yr_finalize();
+        return -1;
+      }
+      compiler = fresh;
+      for (i = 0; i < loaded_n; i++) {
+        FILE *rfp = fopen(loaded_paths[i], "r");
+        int rerrs;
+
+        if (!rfp) {
+          fprintf(stderr,
+                  "avd: could not reopen previously loaded rule file %s: %s\n",
+                  loaded_paths[i], strerror(errno));
+          for (size_t j = 0; j < loaded_n; j++)
+            free(loaded_paths[j]);
+          free(loaded_paths);
+          yr_compiler_destroy(compiler);
+          closedir(d);
+          yr_finalize();
+          return -1;
+        }
+        rerrs = yr_compiler_add_file(compiler, rfp, NULL, loaded_paths[i]);
+        fclose(rfp);
+        if (rerrs > 0) {
+          fprintf(stderr,
+                  "avd: previously loaded rule file %s failed to recompile\n",
+                  loaded_paths[i]);
+          for (size_t j = 0; j < loaded_n; j++)
+            free(loaded_paths[j]);
+          free(loaded_paths);
+          yr_compiler_destroy(compiler);
+          closedir(d);
+          yr_finalize();
+          return -1;
+        }
+      }
     } else {
+      char *saved;
+
       printf("avd: loaded rules from %s\n", filepath);
+
+      if (loaded_n == loaded_cap) {
+        size_t new_cap = loaded_cap ? loaded_cap * 2 : 8;
+        char **new_paths = realloc(loaded_paths, new_cap * sizeof(*new_paths));
+
+        if (!new_paths) {
+          fprintf(stderr, "avd: out of memory recording loaded rule path\n");
+          for (size_t i = 0; i < loaded_n; i++)
+            free(loaded_paths[i]);
+          free(loaded_paths);
+          yr_compiler_destroy(compiler);
+          closedir(d);
+          yr_finalize();
+          return -1;
+        }
+        loaded_paths = new_paths;
+        loaded_cap = new_cap;
+      }
+
+      saved = strdup(filepath);
+      if (!saved) {
+        fprintf(stderr, "avd: out of memory recording loaded rule path\n");
+        for (size_t i = 0; i < loaded_n; i++)
+          free(loaded_paths[i]);
+        free(loaded_paths);
+        yr_compiler_destroy(compiler);
+        closedir(d);
+        yr_finalize();
+        return -1;
+      }
+      loaded_paths[loaded_n++] = saved;
       loaded++;
     }
   }
   closedir(d);
+
+  for (size_t i = 0; i < loaded_n; i++)
+    free(loaded_paths[i]);
+  free(loaded_paths);
 
   if (loaded == 0)
     fprintf(stderr,
