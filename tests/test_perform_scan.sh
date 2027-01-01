@@ -23,6 +23,8 @@
 #   tests/test_perform_scan.sh
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AVD_DIR="$REPO_ROOT/userspace/avd"
@@ -166,6 +168,7 @@ static void count_quarantine(const char *dir) {
 }
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   char p[PATH_MAX], rules[PATH_MAX], qdir[PATH_MAX], fz[PATH_MAX],
       tl[PATH_MAX], hash[512], sha[65];
   const char *w;

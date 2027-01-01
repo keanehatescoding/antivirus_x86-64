@@ -13,6 +13,8 @@
 #   ../../tests/test_sigtable.sh
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 AVCTL="$(cd "$(dirname "${BASH_SOURCE[0]}")/../userspace/avctl" && pwd)/avctl"
 PROC_PATH="/proc/kernel_av_signatures"

@@ -39,6 +39,8 @@
 #   sudo tests/test_fanotify_exec.sh [--privsep]
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 PRIVSEP="${AV_TEST_PRIVSEP:-0}"
 # AV_TEST_PRIVSEP_SECCOMP=log runs avd's main-process filter in log mode.

@@ -12,6 +12,8 @@
 #     sudo tests/test_privsep_parent.sh
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_DIR="${PS_SRC_DIR:-$REPO_ROOT/userspace/avd}"
@@ -291,6 +293,7 @@ static int parent_caps_available(void) {
 }
 
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     int root = geteuid() == 0;
     int caps = root && parent_caps_available();
     struct { const char *label; int (*fn)(void); } t[] = {

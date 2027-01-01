@@ -21,6 +21,8 @@
 #   tests/test_quarantine_meta_escape.sh
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AVD="$REPO_ROOT/userspace/avd/avd.c"
@@ -93,6 +95,7 @@ static int read_with(const char *dir, const char *numeric,
 }
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   const char *dir = argv[1];
   const char *hostile = "/tmp/a\tb\nc\rd%41e/x\x01y";
   const char *rule = "R\tule\nX";

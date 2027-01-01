@@ -15,6 +15,8 @@
 # Needs root; prints SKIP and exits 0 otherwise. Usage: sudo tests/test_privsep_worker_inherit.sh
 #
 set -u
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/color.sh"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "  SKIP: needs root (credential change, capabilities)"
@@ -83,6 +85,7 @@ static int run(enum pre pre, bool inherited) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     printf("privsep worker: creds_inherited\n");
     CHECK(run(PRE_ALL, true) == 0, "dropped beforehand + inherited: hardened");
     CHECK(run(PRE_NONE, true) == PS_H_BOUNDING_SET,

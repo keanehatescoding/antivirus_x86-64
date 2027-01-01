@@ -45,6 +45,8 @@
 # NEEDS THE LIVE KERNEL MODULE - run this in your VM, not standalone.
 #
 set -euo pipefail
+# shellcheck disable=SC1091 # sourced at runtime; lint it on its own
+. "$(dirname "${BASH_SOURCE[0]}")/../color.sh"
 
 if [ "$(id -u)" -ne 0 ]; then
 	echo "This script needs root to check dmesg meaningfully after the test."
@@ -151,7 +153,7 @@ chmod +x "$TESTDIR/eicar.com"
 # longer appears anywhere in the module.
 check_detected() {
 	local expect_path="$1"
-	if dmesg | tail -20 | grep -q "event=detected.*action=kill.*path=\"$expect_path\""; then
+	if grep -q "event=detected.*action=kill.*path=\"$expect_path\"" < <(dmesg | tail -20); then
 		return 0
 	fi
 	return 1
@@ -220,7 +222,7 @@ sleep 1
 # the same "(deleted)" suffix d_path() appends for any unlinked-but-
 # still-open file). That is not a bug or a loose match - it is the
 # correct, expected representation of a fileless exec target.
-if dmesg | tail -10 | grep -q 'event=detected.*action=kill.*path="/memfd:execveat_test'; then
+if grep -q 'event=detected.*action=kill.*path="/memfd:execveat_test' < <(dmesg | tail -10); then
 	echo "PASS: fileless exec (memfd + AT_EMPTY_PATH) detected and killed"
 	PASS=$((PASS + 1))
 else
@@ -275,7 +277,7 @@ if [ "$rc" -ne "$ENOENT" ]; then
 	echo "FAIL: execveat_runner exited $rc, expected ENOENT ($ENOENT) - either it never"
 	echo "      reached the syscall, or the syscall didn't fail the way this case requires"
 	FAIL=$((FAIL + 1))
-elif dmesg | tail -10 | grep -q 'event=detected.*action=kill'; then
+elif grep -q 'event=detected.*action=kill' < <(dmesg | tail -10); then
 	echo "FAIL: a kill event fired for a syscall that should have failed with ENOENT -"
 	echo "      the exec hook scanned something for an exec that never opened a file"
 	dmesg | tail -10
