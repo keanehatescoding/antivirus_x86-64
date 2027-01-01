@@ -91,6 +91,7 @@ static long long now_ms(void) {
   return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   int i, mode = (argc > 2) ? atoi(argv[2]) : 0, create = (mode == 1);
   long long start;
   int opens_2s = 0;

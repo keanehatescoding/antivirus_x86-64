@@ -156,6 +156,7 @@ static int legacy_unlink(const char *path, const struct stat *want) {
 }
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   char path[PATH_MAX];
   struct stat st;
   int fd, rc;

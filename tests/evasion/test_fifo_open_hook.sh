@@ -70,6 +70,7 @@ cat > "$TESTDIR/openprobe.c" <<'EOF'
 /* Exit codes: 0 opened and survived, 2 open failed. A kill is 137. */
 int main(int argc, char **argv)
 {
+	setvbuf(stdout, NULL, _IOLBF, 0);
 	int fd;
 
 	if (argc != 3)

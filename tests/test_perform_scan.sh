@@ -168,6 +168,7 @@ static void count_quarantine(const char *dir) {
 }
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   char p[PATH_MAX], rules[PATH_MAX], qdir[PATH_MAX], fz[PATH_MAX],
       tl[PATH_MAX], hash[512], sha[65];
   const char *w;

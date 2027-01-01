@@ -57,6 +57,7 @@ static void check(const char *name, unsigned int got, unsigned int want) {
 }
 
 int main(void) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   struct ring r;
   unsigned int i, v = 0;
 

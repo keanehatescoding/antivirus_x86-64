@@ -193,6 +193,7 @@ static int sweep(uint32_t deny) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     struct ps_parent_filter f = {SELF, SPAWNER, WAKE, FAN, false};
     struct ps_parent_filter g;
     size_t n;
@@ -771,6 +772,7 @@ static int c_ordinary(void) {
 }
 
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     struct { const char *label; int (*fn)(void); int want; } t[] = {
         {"installing without NO_NEW_PRIVS fails with EPERM", c_needs_nnp, 0},
         {"self_pid 0 fails with E2BIG and installs nothing", c_bad_self, 0},

@@ -95,6 +95,7 @@ static int read_with(const char *dir, const char *numeric,
 }
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   const char *dir = argv[1];
   const char *hostile = "/tmp/a\tb\nc\rd%41e/x\x01y";
   const char *rule = "R\tule\nX";

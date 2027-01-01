@@ -86,6 +86,7 @@ static ssize_t read_line_once(const char *data, size_t len, char *out, size_t ou
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     unsigned long n;
     char buf[64];
 

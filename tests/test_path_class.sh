@@ -110,6 +110,7 @@ static const struct {
 };
 
 int main(void) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   static const char *const names[] = {"normal", "log", "kill"};
   unsigned int i, total, fails = 0;
 

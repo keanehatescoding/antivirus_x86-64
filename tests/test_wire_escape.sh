@@ -86,6 +86,7 @@ static void check_roundtrip(const char *label, const unsigned char *data,
 }
 
 int main(void) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   /* Ordinary paths are byte-identical on the wire (backward
    * compatible with pre-escape rows/sidecars). */
   check_escape("plain", "/var/lib/av-quarantine/1_2_eicar.quarantined",

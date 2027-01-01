@@ -85,6 +85,7 @@ static int run(enum pre pre, bool inherited) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     printf("privsep worker: creds_inherited\n");
     CHECK(run(PRE_ALL, true) == 0, "dropped beforehand + inherited: hardened");
     CHECK(run(PRE_NONE, true) == PS_H_BOUNDING_SET,

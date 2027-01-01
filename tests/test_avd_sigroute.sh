@@ -113,6 +113,7 @@ static void *worker_main(void *arg) {
 }
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   struct sigaction sa;
   sigset_t block;
   pthread_t worker;

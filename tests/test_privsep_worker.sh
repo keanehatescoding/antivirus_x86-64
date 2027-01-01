@@ -671,6 +671,7 @@ static void test_run(void) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     alarm(120);
     printf("privsep worker: BPF program and IPC loop\n");
     test_bpf();
@@ -1268,6 +1269,7 @@ static void test_pdeathsig(void) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     alarm(180);
     printf("privsep worker: hardening and seccomp against the real kernel\n");
     test_seccomp_kernel();

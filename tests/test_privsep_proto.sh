@@ -95,6 +95,7 @@ static uint32_t rnd(void) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     struct ps_reply r;
     struct ps_verdict v;
     struct ps_request rq;

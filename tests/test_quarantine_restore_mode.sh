@@ -425,6 +425,7 @@ static mode_t restored(const char *dir, const char *name, mode_t want,
 }
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   const char *dir = argv[1];
   uid_t me = getuid();
   gid_t mygid = getgid();
@@ -971,6 +972,7 @@ static int make(const char *dir, const char *name, mode_t mode) {
 }
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
   char alias[PATH_MAX];
   struct stat st;
   int fd;

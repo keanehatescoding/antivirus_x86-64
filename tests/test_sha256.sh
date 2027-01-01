@@ -85,6 +85,7 @@ static void check_fd(const char *label, int fd, const char *expected) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     static const unsigned char two_block[] =
         "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
 

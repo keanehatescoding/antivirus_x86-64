@@ -438,6 +438,7 @@ static void test_assembler(void) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     printf("privsep lockdown: the spawner's seccomp program (ASan+UBSan)\n");
     test_build();
     if (SPN == 0) SUMMARY("privsep_lockdown (bpf)");

@@ -293,6 +293,7 @@ static int parent_caps_available(void) {
 }
 
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     int root = geteuid() == 0;
     int caps = root && parent_caps_available();
     struct { const char *label; int (*fn)(void); } t[] = {

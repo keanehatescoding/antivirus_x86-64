@@ -8,6 +8,9 @@
 # with its output going through sed. Only when stdout is a terminal: CI
 # logs and redirected output stay plain. NO_COLOR=1 turns it off.
 #
+# The filter is a pipe, so a C harness has to make stdout line buffered
+# (setvbuf) or a crash loses the results it already printed.
+#
 # AV_TEST_COLOR marks the rerun, and keeps scripts started by run_all.sh
 # from adding a second filter.
 

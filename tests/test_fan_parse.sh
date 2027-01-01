@@ -57,6 +57,7 @@ static struct mi mi_parse(const char *in) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     struct mi r;
 
     printf("=== mountinfo ===\n");
