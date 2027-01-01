@@ -95,6 +95,11 @@ echo "### test_corpus_format.sh (load-time corpus validation in userspace/avd/av
 "$REPO_ROOT/tests/test_corpus_format.sh" || FAIL=1
 
 echo
+echo "### test_rule_errors.sh (a broken rule file costs avd only that file) ###"
+# Same no-root-needed reasoning as test_corpus_format.sh above.
+"$REPO_ROOT/tests/test_rule_errors.sh" || FAIL=1
+
+echo
 echo "### test_perform_scan.sh (scan pipeline outcomes in userspace/avd/avd.c) ###"
 # Same no-root-needed reasoning as test_sha256.sh above - drives
 # perform_scan() directly against generated fixtures, no netlink involved.
