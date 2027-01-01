@@ -36,7 +36,7 @@ if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ -z "${AV_TEST_COLOR:-}" ] &&
     # Keeps errors in order, but 2>file still gets them.
     if [ -t 2 ]; then exec 2>&1; fi
     exec bash "$0" "$@"
-elif [ "${AV_TEST_COLOR%%:*}" = "$$" ]; then
+elif [[ ${AV_TEST_COLOR:-} == "$$":* ]]; then
     # Not for long: something left running may still hold the pipe open.
     # shellcheck disable=SC2317,SC2329
     _drain() {
