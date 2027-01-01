@@ -159,6 +159,9 @@ as looked up when the restore started. If someone moves or replaces that
 directory before the restore is done, the file is in the moved one, not at the
 original path. A move that has started is not called off, so on a stalled
 filesystem it can still finish after the client gave up waiting.
+Meanwhile a scan that finds the same file malicious still reports it, but waits
+only briefly for the restore and then leaves the file unquarantined, and avd
+logs that.
 
 If the reply is `ERR file was moved back to its original path, but setting its
 mode failed ...`, set the mode by hand to the one in avd's log. Do not take it
