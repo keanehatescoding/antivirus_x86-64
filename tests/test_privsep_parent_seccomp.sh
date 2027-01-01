@@ -162,6 +162,7 @@ static bool want_plain(int nr) {
     case SYS_gettid: case SYS_getuid: case SYS_geteuid: case SYS_getgid:
     case SYS_getegid: case SYS_getrandom: case SYS_wait4: case SYS_exit:
     case SYS_exit_group:
+    case SYS_sysinfo: case SYS_sched_getaffinity: /* glibc qsort(), malloc() */
         return true;
     }
     return false;
@@ -486,6 +487,39 @@ static int c_pthread(void) {
     return 0;
 }
 
+/* What LIST does with a large quarantine. glibc before 2.37 calls sysinfo()
+ * from qsort() for more than 128 entries; on a newer one this passes with or
+ * without the filter allowing it, so the two calls are also made directly. */
+static int c_big_listing(void) {
+    char dir[256], path[300];
+    struct dirent **names;
+    int n, rc = 0;
+
+    snprintf(dir, sizeof(dir), "%s.d", sock_path);
+    if (mkdir(dir, 0700) != 0) return 1;
+    for (int i = 0; i < 300; i++) {
+        snprintf(path, sizeof(path), "%s/%d", dir, i);
+        close(open(path, O_CREAT | O_WRONLY | O_CLOEXEC, 0600));
+    }
+    INSTALL(false);
+    n = scandir(dir, &names, NULL, alphasort);
+    if (n != 302) rc = 2; /* with . and .. */
+    for (int i = 0; i < 300; i++) {
+        snprintf(path, sizeof(path), "%s/%d", dir, i);
+        unlink(path);
+    }
+    return rc;
+}
+
+static int c_glibc_queries(void) {
+    char buf[1024];
+
+    INSTALL(false);
+    if (syscall(SYS_sysinfo, buf) != 0) return 1;
+    if (syscall(SYS_sched_getaffinity, 0, sizeof(buf), buf) <= 0) return 2;
+    return 0;
+}
+
 static int c_clone3_enosys(void) {
     INSTALL(false);
     errno = 0;
@@ -788,6 +822,8 @@ int main(int argc, char **argv) {
         {"PROT_EXEC is refused with EPERM by mmap and mprotect, other mappings work", c_exec_mem, 0},
         {"connect() on the wake-up descriptor reaches a listener", c_connect_wake, 0},
         {"connect() on another descriptor is killed with SIGSYS", c_connect_other, KILLED_SIGSYS},
+        {"listing a directory of 300 files works", c_big_listing, 0},
+        {"sysinfo and sched_getaffinity (glibc's qsort and malloc) work", c_glibc_queries, 0},
         {"kill(spawner, SIGKILL) works", c_kill_spawner, 0},
         {"kill(spawner, 0) is killed with SIGSYS", c_kill_probe, KILLED_SIGSYS},
         {"kill() of another process is killed with SIGSYS", c_kill_parent, KILLED_SIGSYS},

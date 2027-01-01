@@ -906,7 +906,11 @@ neighbours glibc may pick instead were added: `readv`/`writev`, the `*at`
 forms, `ppoll`, `statx`, `accept4`, the time and id getters, `brk`,
 `mremap`, `rseq` and `sched_yield`, and `stat`/`lstat`, which glibc before
 2.33 uses for `stat()` and `lstat()` (avd calls `lstat()` in quarantine and
-restore). The rest of the filter checks arguments:
+restore). Two more only show up under load on some glibc versions, so a short
+trace misses them: `sysinfo`, which `qsort()` before glibc 2.37 calls when it
+sorts a large quarantine listing, and `sched_getaffinity`, which `malloc()` in
+unpatched glibc 2.35 calls to count CPUs when many threads allocate. The rest
+of the filter checks arguments:
 
 | Call | Allowed |
 | --- | --- |

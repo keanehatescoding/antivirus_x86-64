@@ -195,6 +195,11 @@ static const int ps_allow_parent[] = {
     SYS_restart_syscall, SYS_getpid, SYS_gettid, SYS_getuid, SYS_geteuid,
     SYS_getgid, SYS_getegid, SYS_getrandom, SYS_wait4, SYS_exit,
     SYS_exit_group,
+    /* glibc's own, read-only: qsort() before glibc 2.37 asks for the memory
+     * size once an array passes 1 KiB (scandir() of a quarantine with more
+     * than 128 files), and malloc() in some builds asks for the CPU count
+     * when it adds a thread arena. */
+    SYS_sysinfo, SYS_sched_getaffinity,
 };
 #define PS_ALLOW_PARENT_N (sizeof(ps_allow_parent) / sizeof(ps_allow_parent[0]))
 
