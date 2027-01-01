@@ -19,7 +19,8 @@
 # scan must never wait for another scan's quarantine, of the same file or any
 # other: a slow one would delay its verdict. If a scan cannot identify its
 # inode it still quarantines, and excludes every restore meanwhile. The
-# restore gives up, with nothing changed, before its client would.
+# restore gives up, with nothing changed, before its client would. A scan
+# gives up too if a restore stalls: its verdict must not be late.
 #
 # A scan records the mode it finds, even 0000 on an inode that is already
 # quarantined: an older entry's mode could grant more than the file now has.
@@ -59,6 +60,7 @@ for sym in 'struct quarantine_hold {' \
            'static pthread_cond_t quarantine_holds_cv' \
            'static bool quarantine_inode_lock(' \
            'static void quarantine_inode_unlock(' \
+           'static void log_not_quarantined(' \
            'static void quarantine_scanned(' \
            'struct quarantine_meta {' 'struct restore_outcome {' \
            'static int restore_owner_and_mode(' \
@@ -125,6 +127,8 @@ static int restore_wait_secs = 60;
 #define QUARANTINE_RESTORE_WAIT_SECS restore_wait_secs
 static int restore_max_secs = 600;
 #define QUARANTINE_RESTORE_MAX_SECS restore_max_secs
+static int scan_wait_ms = 60000;
+#define QUARANTINE_SCAN_WAIT_MS scan_wait_ms
 
 struct quarantine_meta;
 static const char *quarantine_dir;
@@ -201,6 +205,7 @@ static void probe_claim(void) {
 /* Records the file's mode as the rename is issued; can also fail it. */
 static mode_t mode_at_rename;
 static int rename_errno;
+static const char *occupy; /* somebody creates this just before the rename */
 static bool locked_at_rename, locked_at_chmod;
 /* A path looked up with an inode held, or a rename not relative to an
  * already open directory. */
@@ -246,6 +251,13 @@ static int spy_renameat2(int ofd, const char *from, int nfd, const char *to,
   if (rename_errno) {
     errno = rename_errno;
     return -1;
+  }
+  if (occupy) {
+    int fd = open(occupy, O_WRONLY | O_CREAT | O_EXCL, 0600);
+
+    if (fd < 0 || write(fd, "theirs", 6) != 6)
+      exit(2);
+    close(fd);
   }
   return renameat2(ofd, from, nfd, to, flags);
 }
@@ -564,6 +576,37 @@ int main(int argc, char **argv) {
           "  and succeeds once the scan is done");
   }
 
+  /* Somebody takes the original path after it was found free. */
+  {
+    char entry[PATH_MAX], buf[16] = "";
+    struct stat st;
+
+    snprintf(entry, sizeof(entry), "%s/e.quarantined", dir);
+    close(fresh(dir, "e.quarantined"));
+    if (chmod(entry, 0400) != 0 || unlink(cur_meta.original_path) != 0)
+      return 2;
+    meta_unlinked = false;
+    occupy = cur_meta.original_path;
+    cmd_quarantine_restore(-1, "e");
+    occupy = NULL;
+    fd = open(cur_meta.original_path, O_RDONLY);
+    rc = fd < 0 ? -1 : (int)read(fd, buf, sizeof(buf));
+    if (fd >= 0)
+      close(fd);
+    check(strncmp(reply, "ERR original path is occupied", 29) == 0 &&
+              rc == 6 && memcmp(buf, "theirs", 6) == 0,
+          "restore never overwrites a file that just took the original path");
+    check(!meta_unlinked && stat(entry, &st) == 0 &&
+              (st.st_mode & 07777) == 0400 && !quarantine_holds,
+          "  and the entry stays quarantined, with its sidecar");
+    if (unlink(cur_meta.original_path) != 0)
+      return 2;
+    cmd_quarantine_restore(-1, "e");
+    check(strncmp(reply, "OK", 2) == 0 &&
+              access(cur_meta.original_path, F_OK) == 0,
+          "  and can be restored once the path is free");
+  }
+
   /* When set-uid/set-gid come back. */
   {
     enum { SAME, CHANGED, NODIGEST, WRITER, MAPPED, LIVE, TOUCHED,
@@ -663,6 +706,33 @@ int main(int argc, char **argv) {
   fstat_errno = 0;
   check(quarantined && any_at_quarantine && !quarantine_holds,
         "scan: failed fstat still quarantines, holding every inode");
+
+  /* A restore stalled with the same file, for a scan that knows its inode
+   * and one that does not. */
+  for (int any = 0; any < 2; any++) {
+    struct quarantine_hold hold;
+    struct timespec t0, t1;
+    struct stat st;
+
+    if (fstat(fd, &st) != 0 || !quarantine_inode_lock(&hold, &st, true))
+      return 2;
+    quarantined = false;
+    scan_wait_ms = 1200; /* over a second, to carry into tv_sec */
+    fstat_errno = any ? ESTALE : 0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    quarantine_scanned(fd, "scanned", "rule", "");
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    fstat_errno = 0;
+    scan_wait_ms = 60000;
+    check(!quarantined && quarantine_holds == &hold && !hold.next &&
+              t1.tv_sec - t0.tv_sec >= 1 && t1.tv_sec - t0.tv_sec <= 10,
+          any ? "scan: and so does one whose fstat failed"
+              : "scan: gives up on a stalled restore without quarantining");
+    quarantine_inode_unlock(&hold);
+    quarantine_scanned(fd, "scanned", "rule", "");
+    check(quarantined && !quarantine_holds,
+          "  and quarantines once the restore is done");
+  }
   close(fd);
 
   /* Who waits for whom, holding one file as a scan, then as a restore, then
@@ -826,6 +896,7 @@ for sym in 'struct quarantine_hold {' \
            'static pthread_cond_t quarantine_holds_cv' \
            'static bool quarantine_inode_lock(' \
            'static void quarantine_inode_unlock(' \
+           'static void log_not_quarantined(' \
            'struct quarantine_meta {' \
            'static int write_quarantine_meta(' \
            'static int copy_fd_to_at(' \
@@ -871,6 +942,7 @@ cat > "$BUILD_DIR/qfile.c" <<'EOF'
 #define QUARANTINE_META_SUFFIX ".meta2"
 #define QUARANTINE_META_LEGACY_SUFFIX ".meta"
 #define QUARANTINE_RESTORE_WAIT_SECS 10
+#define QUARANTINE_SCAN_WAIT_MS 100
 static const char *quarantine_dir;
 static int open_quarantine_dir(void) {
   return open(quarantine_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -891,9 +963,19 @@ static int spy_linkat(int fd, const char *from, int dfd, const char *to,
   return linkat(AT_FDCWD, p, dfd, to, AT_SYMLINK_FOLLOW);
 }
 static int spy_fchmodat(int dfd, const char *name, mode_t mode, int flags);
+static int fstatat_errno; /* the copy's inode cannot be told */
+static int spy_fstatat(int dfd, const char *name, struct stat *st, int flags) {
+  if (fstatat_errno) {
+    errno = fstatat_errno;
+    return -1;
+  }
+  return fstatat(dfd, name, st, flags);
+}
+#define fstatat spy_fstatat
 #define linkat spy_linkat
 #define fchmodat spy_fchmodat
 #include "qfile.inc"
+#undef fstatat
 #undef linkat
 #undef fchmodat
 
@@ -961,6 +1043,17 @@ static int sidecar(const char *name) {
   return mode;
 }
 
+static int entries(void) {
+  DIR *d = opendir(quarantine_dir);
+  int n = 0;
+
+  while (d && readdir(d))
+    n++;
+  if (d)
+    closedir(d);
+  return n;
+}
+
 static int make(const char *dir, const char *name, mode_t mode) {
   int fd = open(in(dir, name), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 
@@ -1009,6 +1102,28 @@ int main(int argc, char **argv) {
               (access(in(argv[1], name), F_OK) == 0) == fail,
           fail ? "a copy whose lockdown fails is released, original kept"
                : "a copy is held until it is locked down, then released");
+    close(fd);
+  }
+
+  /* If that hold has to wait for a stalled restore, the copy goes again. */
+  {
+    struct quarantine_hold hold;
+    struct stat other = {0};
+    int before = entries();
+
+    fd = make(argv[1], "stalled", 0640);
+    fchmodat_errno = 0;
+    fstatat_errno = ESTALE;
+    if (!quarantine_inode_lock(&hold, &other, true))
+      return 2;
+    quarantine_file(fd, in(argv[1], "stalled"), "rule", "");
+    fstatat_errno = 0;
+    check(quarantine_holds == &hold && !hold.next &&
+              access(in(argv[1], "stalled"), F_OK) == 0 &&
+              fstat(fd, &st) == 0 && (st.st_mode & 07777) == 0640 &&
+              sidecar("stalled") == -1 && entries() == before,
+          "a copy that cannot be held in time is removed, original kept");
+    quarantine_inode_unlock(&hold);
     close(fd);
   }
 
