@@ -137,16 +137,28 @@ state=$(systemctl is-active avd.service)
 [ "$state" = active ] || fail "avd.service is $state, not active"
 pid=$(systemctl show -p MainPID --value avd.service)
 [ -n "$pid" ] && [ "$pid" != 0 ] || fail "no avd MainPID"
+# The unit is Type=simple, so systemd calls it active as soon as it has forked,
+# before the child has exec'd avd. Until then /proc/$pid describes systemd's
+# own executor, without the unit's Environment= (#321).
+exe=""
+for _ in $(seq 1 100); do
+    exe=$(readlink "/proc/$pid/exe" || true)
+    [ "${exe##*/}" = avd ] && break
+    sleep 0.1
+done
+[ "${exe##*/}" = avd ] || fail "MainPID $pid is '$exe', not avd, after 10s"
 
 JOURNAL="journalctl -u avd.service --since @$SINCE --no-pager"
 log "assert the daemon is under the unit"
 # Do not assert on journal startup lines: with av.ko loaded, the scan flood
 # can make journald rate-limit them away. The live process state below is
 # the evidence that privsep actually came up.
-if journalctl -u avd.service --no-pager | grep -q 'lockdown step [0-9]* failed'; then
+# grep -q reads from < <(...), not a pipe: it exits at the first match, and under
+# pipefail the writer's SIGPIPE would then turn that match into a failure.
+if grep -q 'lockdown step [0-9]* failed' < <(journalctl -u avd.service --no-pager); then
     fail "spawner lockdown failed (see the journal)"
 fi
-tr '\0' '\n' <"/proc/$pid/environ" | grep -qx 'AVD_PRIVSEP=1' || fail "AVD_PRIVSEP=1 not in avd's environment"
+grep -qx 'AVD_PRIVSEP=1' < <(tr '\0' '\n' <"/proc/$pid/environ") || fail "AVD_PRIVSEP=1 not in avd's environment"
 nnp=$(awk '/^NoNewPrivs/{print $2}' "/proc/$pid/status")
 [ "$nnp" = 1 ] || fail "NoNewPrivs=$nnp, expected 1"
 # The spawner is a child of avd that dropped to the scan user with no
