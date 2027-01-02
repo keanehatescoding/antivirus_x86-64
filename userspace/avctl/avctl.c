@@ -1904,7 +1904,8 @@ static int do_scan(const char *path)
          * empty-rule case working while still requiring exactly four
          * fields - a short/long row keeps its ""/0 initializers
          * out of the output by erroring below instead of printing a
-         * plausible-looking but wrong line. */
+         * plausible-looking but wrong line. The sha256 can be empty too:
+         * avd hashes no file over 256 MiB. */
         tab1 = strchr(line, '\t');
         tab2 = tab1 ? strchr(tab1 + 1, '\t') : NULL;
         tab3 = tab2 ? strchr(tab2 + 1, '\t') : NULL;
@@ -1918,7 +1919,7 @@ static int do_scan(const char *path)
         *tab3 = '\0';
         if (strlen(line) == 0 || strlen(line) >= sizeof(verdict) ||
             strlen(tab1 + 1) >= sizeof(rule) ||
-            strlen(tab3 + 1) == 0 || strlen(tab3 + 1) >= sizeof(sha)) {
+            strlen(tab3 + 1) >= sizeof(sha)) {
             fprintf(stderr, "avctl: malformed scan response from avd\n");
             free(resp);
             return 1;
@@ -1941,10 +1942,14 @@ static int do_scan(const char *path)
             return 1;
         }
         if (!strcmp(verdict, "MALICIOUS"))
-            printf("MALICIOUS: %s%s%s (score=%d)\nsha256: %s\n", path,
-                   rule[0] ? " - " : "", rule, score, sha);
+            printf("MALICIOUS: %s%s%s (score=%d)\n", path,
+                   rule[0] ? " - " : "", rule, score);
         else
-            printf("CLEAN: %s\nsha256: %s\n", path, sha);
+            printf("CLEAN: %s\n", path);
+        printf("sha256: %s\n",
+               sha[0] ? sha
+                      : "none (avd could not hash the file; files over 256 MiB "
+                        "are checked with the YARA rules only)");
     } else {
         fprintf(stderr, "avctl: malformed scan response from avd\n");
         free(resp);
