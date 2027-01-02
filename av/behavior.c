@@ -37,6 +37,7 @@
 #include <linux/dcache.h>
 #include <linux/fcntl.h>
 #include <linux/file.h>
+#include <linux/fs_struct.h>
 #include <linux/hashtable.h>
 #include <linux/jiffies.h>
 #include <linux/magic.h>
@@ -46,11 +47,13 @@
 #include <linux/mutex.h>
 #include <linux/namei.h>
 #include <linux/pid.h>
+#include <linux/pid_namespace.h>
 #include <linux/proc_fs.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/task.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -278,6 +281,27 @@ static bool path_is_rapid_write_noise(const char *path) {
 static const char *const sensitive_etc_files[] = {
     "/etc/passwd",  "/etc/passwd-",  "/etc/shadow",  "/etc/shadow-",
     "/etc/gshadow", "/etc/gshadow-", "/etc/sudoers",
+};
+
+/* The programs that maintain the account databases, by file name. What they
+ * do to those databases is logged, not killed: a kill left the system without
+ * the user a package was installing (#359). See is_account_tool() for what
+ * counts as one of these programs. */
+static const char *const account_tools[] = {
+    "systemd-sysusers", "useradd",   "usermod",   "userdel",   "newusers",
+    "groupadd",         "groupmod",  "groupdel",  "groupmems", "gpasswd",
+    "passwd",           "chpasswd",  "chgpasswd", "chage",     "chfn",
+    "chsh",             "pwconv",    "pwunconv",  "grpconv",   "grpunconv",
+    "pwck",             "grpck",     "vipw",      "cppw",      "unix_update",
+    "update-passwd",
+};
+
+/* Where distributions install them. */
+static const char *const account_tool_dirs[] = {
+    "/usr/bin/",
+    "/usr/sbin/",
+    "/bin/",
+    "/sbin/",
 };
 
 /* Per-user credentials: SSH and GnuPG keys, long-lived cloud and cluster
@@ -1733,6 +1757,163 @@ static const char *path_basename(const char *path) {
   return slash ? slash + 1 : path;
 }
 
+/* One of the account databases or its backup, here or in a chroot: every
+ * sensitive_etc_files entry but the sudo policy, which no account tool
+ * writes. */
+static bool path_is_account_file(const char *path) {
+  size_t i;
+
+  for (i = 0; i < ARRAY_SIZE(sensitive_etc_files); i++) {
+    if (strcmp(sensitive_etc_files[i], "/etc/sudoers") &&
+        path_has_bounded_substring(path, sensitive_etc_files[i]))
+      return true;
+  }
+  return false;
+}
+
+/* True if account files are the only reason to kill for these names: one of
+ * them is an account file, and none is anything else that is AV_PATH_KILL. */
+static bool only_account_files(const char *const *names, size_t n) {
+  bool found = false;
+  size_t i;
+
+  for (i = 0; i < n; i++) {
+    if (!names[i])
+      continue;
+    if (path_is_account_file(names[i]) &&
+        !av_behavior_path_is_credential(names[i]) &&
+        !path_has_prefix_in(names[i], sensitive_path_prefixes,
+                            ARRAY_SIZE(sensitive_path_prefixes)))
+      found = true;
+    else if (av_behavior_classify_path(names[i]) == AV_PATH_KILL)
+      return false;
+  }
+  return found;
+}
+
+static bool name_is_account_tool(const char *name) {
+  size_t i;
+
+  for (i = 0; i < ARRAY_SIZE(account_tools); i++) {
+    if (!strcmp(name, account_tools[i]))
+      return true;
+  }
+  return false;
+}
+
+static bool path_is_account_tool(const char *path) {
+  const char *base = path_basename(path);
+  size_t i;
+
+  for (i = 0; i < ARRAY_SIZE(account_tool_dirs); i++) {
+    if (strlen(account_tool_dirs[i]) == (size_t)(base - path) &&
+        !strncmp(path, account_tool_dirs[i], base - path))
+      break;
+  }
+  return i < ARRAY_SIZE(account_tool_dirs) && name_is_account_tool(base);
+}
+
+/* The program `current` is running, if its file has the name of an account
+ * tool, else NULL. Called in the hook, so that the check below looks at the
+ * program that did it: these tools often exit before the worker runs, and any
+ * other program could exec one after its own write. Atomic context. The
+ * caller drops it with fput(). */
+struct file *av_behavior_hold_account_tool(void) {
+  struct mm_struct *mm = current->mm;
+  struct file *exe_file;
+
+  if (!mm)
+    return NULL;
+  rcu_read_lock();
+  exe_file = get_file_rcu(&mm->exe_file);
+  if (exe_file && !name_is_account_tool((const char *)READ_ONCE(
+                      exe_file->f_path.dentry->d_name.name))) {
+    fput(exe_file);
+    exe_file = NULL;
+  }
+  rcu_read_unlock();
+  return exe_file;
+}
+
+/* Look `name` up from the system's own root, i.e. that of its init process,
+ * and return it as an O_PATH file, or an ERR_PTR. This worker's own root will
+ * not do: newer kernels give kernel threads an empty one. */
+static struct file *open_from_system_root(const char *name) {
+  struct task_struct *init;
+  struct path root = {};
+  struct file *file;
+
+  rcu_read_lock();
+  init = pid_task(find_pid_ns(1, &init_pid_ns), PIDTYPE_PID);
+  if (init)
+    get_task_struct(init);
+  rcu_read_unlock();
+  if (!init)
+    return ERR_PTR(-ESRCH);
+  task_lock(init);
+  if (init->fs)
+    get_fs_root(init->fs, &root);
+  task_unlock(init);
+  put_task_struct(init);
+  if (!root.mnt)
+    return ERR_PTR(-ESRCH);
+
+  file = file_open_root(&root, name, O_PATH, 0);
+  path_put(&root);
+  return file;
+}
+
+/* True if `exe_file`, from av_behavior_hold_account_tool() or NULL, is one of
+ * account_tools[] as installed on this system. The name alone is not enough: a
+ * container or a private mount namespace can have any file at
+ * /usr/sbin/useradd. So the path is looked up again from the system's own
+ * root, and must lead to the very file being
+ * executed, which only root may be able to change.
+ *
+ * This does not stop someone who is already root: they can make one of these
+ * programs do the change for them, or run one right after making it
+ * themselves. The access is still logged. Everyone else cannot write the
+ * account files in the first place.
+ *
+ * Worker context only: this sleeps. */
+static bool is_account_tool(const struct file *exe_file) {
+  const struct inode *inode;
+  bool match = false;
+  char *buf, *name;
+
+  if (!exe_file)
+    return false;
+  inode = file_inode(exe_file);
+  buf = kmalloc(PATH_MAX, GFP_KERNEL);
+  if (buf && S_ISREG(inode->i_mode) && uid_eq(inode->i_uid, GLOBAL_ROOT_UID) &&
+      !(inode->i_mode & 0022)) {
+    name = d_path(&exe_file->f_path, buf, PATH_MAX);
+    if (!IS_ERR(name) && path_is_account_tool(name)) {
+      struct file *installed = open_from_system_root(name);
+
+      if (!IS_ERR(installed)) {
+        match = file_inode(installed) == inode;
+        fput(installed);
+      }
+    }
+  }
+  kfree(buf);
+  return match;
+}
+
+/* The class to act on: AV_PATH_KILL becomes AV_PATH_LOG when the only reason
+ * for it is an account file and `tool` is one of the system's own account
+ * tools. `names` may hold NULLs. */
+static enum av_path_class allow_account_tool(enum av_path_class cls,
+                                             const struct file *tool,
+                                             const char *const *names,
+                                             size_t n) {
+  if (cls == AV_PATH_KILL && only_account_files(names, n) &&
+      is_account_tool(tool))
+    return AV_PATH_LOG;
+  return cls;
+}
+
 /* True if new_path's basename is old_path's basename with a non-empty
  * ".something" suffix appended - the observable shape of ransomware's
  * encryption pass (document.docx -> document.docx.crypt), independent
@@ -2100,6 +2281,7 @@ static void entry_begin_incarnation(struct av_behavior_entry *e, u64 cookie) {
 
 static void av_behavior_check_openat_common(
     pid_t pid, const char *path, int flags, struct pid *target_pid,
+    const struct file *tool,
     enum av_path_class cls, bool pseudo, bool noise, u32 path_hash,
     bool created, u64 unlink_identity, u64 unlink_observed_ns,
     u64 process_cookie,
@@ -2211,6 +2393,8 @@ static void av_behavior_check_openat_common(
   }
   mutex_unlock(&behavior_lock);
 
+  cls = allow_account_tool(cls, tool, &path, 1);
+
   /* A log-only path still counts toward the volume heuristics below. */
   if (cls == AV_PATH_LOG)
     log_sensitive(target_pid, NULL, path,
@@ -2229,22 +2413,24 @@ static void av_behavior_check_openat_common(
 
 void av_behavior_check_openat_preclassified(
     pid_t pid, const char *path, int flags, struct pid *target_pid,
+    const struct file *tool,
     enum av_path_class cls, bool pseudo, bool noise, u32 path_hash,
     bool created, u64 unlink_identity, u64 unlink_observed_ns,
     u64 process_cookie,
     u64 observed_ns, unsigned long observed) {
-  av_behavior_check_openat_common(pid, path, flags, target_pid, cls,
+  av_behavior_check_openat_common(pid, path, flags, target_pid, tool, cls,
                                   pseudo, noise, path_hash, created,
                                   unlink_identity, unlink_observed_ns,
                                   process_cookie, observed_ns, observed);
 }
 
-void av_behavior_check_unlink(const char *path, struct pid *target_pid) {
+void av_behavior_check_unlink(const char *path, struct pid *target_pid,
+                              const struct file *tool) {
   enum av_path_class cls;
 
   if (path_is_pseudo_fs(path))
     return;
-  cls = av_behavior_classify_path(path);
+  cls = allow_account_tool(av_behavior_classify_path(path), tool, &path, 1);
   if (cls == AV_PATH_KILL)
     kill_with_reason(target_pid, path, "deletion of sensitive path");
   else if (cls == AV_PATH_LOG)
@@ -2734,10 +2920,11 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
                               const char *newpath, const char *old_outside,
                               const char *new_outside, struct pid *target_pid,
-                              u64 process_cookie) {
+                              const struct file *tool, u64 process_cookie) {
   struct av_behavior_entry *e;
   const char *logged_old = oldpath;
   const char *logged = newpath;
+  const char *const names[] = {oldpath, newpath, old_outside, new_outside};
   enum av_path_class cls, outside = AV_PATH_NORMAL;
   bool rapid = false;
 
@@ -2768,6 +2955,7 @@ void av_behavior_check_rename(pid_t pid, const char *oldpath,
     if (new_outside)
       logged = new_outside;
   }
+  cls = allow_account_tool(cls, tool, names, ARRAY_SIZE(names));
 
   /* Pseudo-filesystem/device paths never count toward the volume-based
    * heuristic - same reasoning as av_behavior_check_openat_preclassified.

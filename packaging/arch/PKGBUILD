@@ -240,6 +240,11 @@ package_hyprav() {
   install -Dm644 packaging/hyprav.sysusers "$pkgdir/usr/lib/sysusers.d/hyprav.conf"
   install -Dm644 packaging/hyprav-modprobe.conf "$pkgdir/usr/lib/modprobe.d/hyprav.conf"
   install -Dm755 packaging/apply-ioc-group.sh "$pkgdir/usr/lib/hyprav/apply-ioc-group"
+  # A module from before #359 kills pacman's sysusers hook; this one runs after
+  # it and creates the accounts if they are still missing.
+  install -Dm755 packaging/create-users.sh "$pkgdir/usr/lib/hyprav/create-users"
+  install -Dm644 packaging/arch/90-hyprav-users.hook \
+    "$pkgdir/usr/share/libalpm/hooks/90-hyprav-users.hook"
 
   # avd contains the BSD-3-Clause TLSH port (userspace/avd/tlsh_core.c);
   # LICENSE carries that notice alongside the dual-license texts.

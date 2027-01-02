@@ -175,10 +175,18 @@ u64 av_behavior_unlink_observation_lookup(pid_t pid, u64 process_cookie,
  * the FMODE_CREATED bit. `pid` is the tgid. */
 void av_behavior_check_openat_preclassified(
     pid_t pid, const char *path, int flags, struct pid *target_pid,
+    const struct file *tool,
     enum av_path_class cls, bool pseudo, bool noise, u32 path_hash,
     bool created, u64 unlink_identity, u64 unlink_observed_ns,
     u64 process_cookie,
     u64 observed_ns, unsigned long observed);
+
+/* Called in the open, unlink and rename hooks: the program `current` is
+ * running if it has the name of an account tool (useradd, passwd, ...), else
+ * NULL. Pass it on as `tool` to the checks below, which log instead of kill
+ * when it is really one of them and only account files are involved. Drop it
+ * with fput(). */
+struct file *av_behavior_hold_account_tool(void);
 
 /* Called from the unlink/rmdir path-hook work handler. Kills target_pid if
  * `path` (the absolute path of the entry the kernel resolved) is
@@ -188,7 +196,8 @@ void av_behavior_check_openat_preclassified(
  * in the inode-level probe, see av_behavior_note_unlink_observed().
  * The self-delete heuristic is not here either: it is decided on the
  * resolved dentry, see av_behavior_exec_ident_match(). */
-void av_behavior_check_unlink(const char *path, struct pid *target_pid);
+void av_behavior_check_unlink(const char *path, struct pid *target_pid,
+                              const struct file *tool);
 
 /* Self-delete detection on exec identity (see the comment above
  * struct av_exec_ident in behavior.c). The first three run in kprobe
@@ -244,7 +253,7 @@ void av_behavior_report_self_delete(pid_t pid, const struct dentry *cookie,
 void av_behavior_check_rename(pid_t pid, const char *oldpath,
                               const char *newpath, const char *old_outside,
                               const char *new_outside, struct pid *target_pid,
-                              u64 process_cookie);
+                              const struct file *tool, u64 process_cookie);
 
 /* #263: log-only accounting for a rename that replaced an EXISTING regular
  * file. Called from the work item queued by the security_inode_rename kprobe

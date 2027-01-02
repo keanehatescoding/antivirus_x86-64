@@ -476,6 +476,28 @@ probe on that same host was dead before #265. If a kernel does show a
 dead rename probe, the #265 approach (probe `vfs_rename` instead) is the
 likely remedy.
 
+## 6. The system's own account tools are logged, not killed
+
+Writing, replacing or deleting `/etc/passwd`, `/etc/shadow`, `/etc/gshadow` or
+their backups is killed, whoever does it. That also killed
+`systemd-sysusers`, `useradd` and `passwd`, so a package that needed a user
+was installed without it (#359). These tools are now logged instead
+(`event=detected action=log`). The list is `account_tools[]` in
+`av/behavior.c`. A process counts as one of them only if all of this holds:
+
+- it runs the file that the system's own root has at that path, so a
+  container or a private mount namespace cannot supply its own `useradd`;
+- that file belongs to root, and neither its group nor others can write it;
+- account files are the only reason for the kill. `/etc/sudoers` is not one.
+
+**What this gives up.** An attacker who is already root can have `useradd` or
+`passwd` make the change, or overwrite one of these files first and run it.
+Only the log line remains. Without root, the account files are not writable in
+the first place.
+
+**What is still killed.** A program outside the list that changes a password
+itself, for example a login program through PAM when a password has expired.
+
 ## Overall takeaways for the report
 
 - Every individual detection layer has a known, demonstrable evasion.

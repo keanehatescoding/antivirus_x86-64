@@ -653,6 +653,136 @@ static int finish_route_case(const struct route_case *c, pid_t pid) {
   return 0;
 }
 
+/* ---- account tools ----
+ *
+ * The system's own account tools replace /etc/passwd and its siblings all the
+ * time; that is logged. Anything else doing it is killed, and so is such a
+ * tool when it touches something that is not an account file. */
+#define AT_UPDATE "--account-update"   /* open, rename over and unlink */
+#define AT_QUICK "--account-quick"     /* same, and exit before the worker runs */
+#define AT_SUDOERS "--account-sudoers" /* an account file and /etc/sudoers */
+
+static const struct account_case {
+  const char *what;
+  const char *image;
+  mode_t mode;
+  const char *arg;
+  int shadowed; /* bind-mounted over the image in a namespace of its own */
+  int kill;
+} account_cases[] = {
+    {"account tool", "/usr/sbin/useradd", 0755, AT_UPDATE, 0, 0},
+    {"account tool in /usr/bin", "/usr/bin/passwd", 04755, AT_QUICK, 0, 0},
+    {"account tool that exits at once", "/usr/sbin/usermod", 0755, AT_QUICK, 0,
+     0},
+    {"its name elsewhere", "/tmp/useradd", 0755, AT_UPDATE, 0, 1},
+    {"another program in /usr/bin", "/usr/bin/other", 0755, AT_UPDATE, 0, 1},
+    {"account tool anyone can change", "/usr/bin/chage", 0777, AT_UPDATE, 0, 1},
+    {"another file mounted on an account tool", "/usr/sbin/userdel", 0755,
+     AT_UPDATE, 1, 1},
+    {"account tool and sudoers", "/usr/sbin/groupadd", 0755, AT_SUDOERS, 0, 1},
+};
+
+/* The child half, running as the copy. */
+static void account_tool_child(const char *arg) {
+  if (!strcmp(arg, AT_SUDOERS)) {
+    if (rename("/etc/passwd+", "/etc/sudoers") != 0)
+      _exit(45);
+  } else {
+    int fd = open("/etc/passwd", O_RDWR);
+
+    if (fd < 0 || close(fd) != 0 ||
+        rename("/etc/passwd+", "/etc/passwd") != 0 ||
+        unlink("/etc/shadow-") != 0)
+      _exit(45);
+  }
+  if (strcmp(arg, AT_QUICK))
+    sleep_ms(1500); /* let the asynchronous kill land */
+  _exit(43);
+}
+
+static int check_account_tools(void) {
+  static const char *const reasons[] = {"write-intent open of sensitive path",
+                                        "rename involving sensitive path",
+                                        "deletion of sensitive path"};
+  static const char *const dirs[] = {"/etc", "/usr", "/usr/bin", "/usr/sbin"};
+  size_t i, j;
+  int failed = 0;
+
+  for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+    if (mkdir(dirs[i], 0755) != 0 && errno != EEXIST)
+      die("account tool directories");
+  }
+  copy_file("/init", "/tmp/at_other");
+  for (i = 0; i < sizeof(account_cases) / sizeof(account_cases[0]); i++) {
+    const struct account_case *c = &account_cases[i];
+    int code, sig, ok;
+    pid_t pid;
+
+    copy_file("/init", c->image);
+    if (chmod(c->image, c->mode) != 0)
+      die("chmod account tool");
+    write_file("/etc/passwd", "x");
+    write_file("/etc/passwd+", "x");
+    write_file("/etc/shadow-", "x");
+    pid = fork();
+    if (pid < 0)
+      die("fork(account tool)");
+    if (pid == 0) {
+      if (c->shadowed &&
+          (unshare(CLONE_NEWNS) != 0 ||
+           mount("/tmp/at_other", c->image, NULL, MS_BIND, NULL) != 0))
+        _exit(44);
+      execl(c->image, c->image, c->arg, (char *)NULL);
+      _exit(44);
+    }
+    wait_for_exit(pid, 15000, &code, &sig);
+    ok = c->kill ? sig == SIGKILL : code == 43 && sig == 0;
+    /* A survivor did all three things, and each was logged as such. One that
+     * exits at once can be gone before the worker gets to it. */
+    for (j = 0; !c->kill && j < sizeof(reasons) / sizeof(reasons[0]); j++) {
+      char needle[160];
+      int waited = 0;
+
+      snprintf(needle, sizeof(needle), "reason=\"%s\" pid=%d\n", reasons[j],
+               (int)pid);
+      while (!strstr(read_kernel_log(), needle) && waited < 1500) {
+        sleep_ms(50);
+        waited += 50;
+      }
+      if (!strstr(read_kernel_log(), needle)) {
+        outmsg("QEMU_TEST: no log line for: %s\n", needle);
+        ok = 0;
+      }
+    }
+    if (!c->kill) {
+      char tail[32];
+      const char *line = read_kernel_log();
+
+      snprintf(tail, sizeof(tail), " pid=%d\n", (int)pid);
+      while ((line = strstr(line, "action=kill")) != NULL) {
+        const char *end = strchr(line, '\n');
+        size_t n = strlen(tail);
+
+        if (end && end + 1 - line > (long)n && !strncmp(end + 1 - n, tail, n)) {
+          outmsg("QEMU_TEST: a kill was logged for pid %d\n", (int)pid);
+          ok = 0;
+          break;
+        }
+        line++;
+      }
+    }
+    outmsg("QEMU_TEST: account files (%s) -> exit=%d sig=%d\n", c->what, code,
+           sig);
+    if (!ok) {
+      outmsg("QEMU_TEST: FAIL: account files (%s) should %s (43 = survived, "
+             "44 = setup broke, 45 = a call failed)\n",
+             c->what, c->kill ? "be killed" : "survive and be logged");
+      failed = 1;
+    }
+  }
+  return failed;
+}
+
 /* ---- write-intent open bursts ----
  *
  * Opening many existing files for writing is killed as a rapid
@@ -1083,6 +1213,9 @@ int main(int argc, char *const argv[]) {
     sleep(5);
     _exit(43);
   }
+  if (argc > 1 && (!strcmp(argv[1], AT_UPDATE) || !strcmp(argv[1], AT_QUICK) ||
+                   !strcmp(argv[1], AT_SUDOERS)))
+    account_tool_child(argv[1]);
   /* Child halves of the self-delete cases below, run as a COPY of this
    * binary. Each blocks until the parent writes one byte to fd 3 (it
    * does so once av.ko has recorded this exec), does its one deletion,
@@ -2181,6 +2314,13 @@ int main(int argc, char *const argv[]) {
     }
   }
   outmsg("QEMU_TEST: unlink/rmdir/rename route check passed\n");
+
+  if (check_account_tools()) {
+    outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
+    reboot(RB_POWER_OFF);
+    return 1;
+  }
+  outmsg("QEMU_TEST: account tool check passed\n");
 
   if (check_open_bursts()) {
     outmsg("QEMU_TEST: --- dmesg dump ---\n%s\n", read_kernel_log());
