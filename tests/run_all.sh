@@ -54,6 +54,11 @@ echo "### test_wire_escape.sh (control-protocol percent-escaping, #59) ###"
 "$REPO_ROOT/tests/test_wire_escape.sh" || FAIL=1
 
 echo
+echo "### test_avctl_scan.sh (how avctl scan reads avd's reply) ###"
+# No root, no module: a stand-in control socket sends the replies.
+"$REPO_ROOT/tests/test_avctl_scan.sh" || FAIL=1
+
+echo
 echo "### test_quarantine_meta_escape.sh (hostile filenames survive the quarantine sidecar, #59) ###"
 # Builds avd's read/write_quarantine_meta() into a harness; no root, no
 # module, no VM.
