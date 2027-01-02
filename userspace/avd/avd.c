@@ -3499,23 +3499,127 @@ static void privsep_release_thread_worker(void) {
     ps_client_release(&privsep_cl, &privsep_w);
 }
 
-/* Parent side of analyze_content(): same contract, same `out`, but the
- * parsing happens in this thread's worker. The log lines that analyze_content()
- * writes are re-created here from the validated verdict, where the worker
- * cannot write them. */
-static void analyze_in_worker(int fd, const char *path, const char *hash,
-                              uint32_t pid, bool on_demand,
-                              struct scan_result *out) {
-  struct ps_spawn_info si;
-  struct ps_verdict v;
-  const char *why = "";
+/* Files on a FUSE filesystem mounted without allow_other. The kernel lets
+ * only the mounting user call fstat() on them, whoever opened the descriptor,
+ * so libyara fails in a worker that runs as another user and the file would
+ * pass unscanned (#361). The parent can read it, so it hands the worker
+ * a copy in memory instead.
+ *
+ * The copy is made only after a worker failed on the original, so a mount that
+ * a worker can read costs nothing extra. It is capped like the other whole-file
+ * passes, and at most AVD_FUSE_COPIES exist at once: each can hold
+ * MAX_FUZZY_TLSH_FILE_SIZE of memory, and there can be many scan threads. */
+#define AVD_FUSE_COPIES 2
+#define AVD_FUSE_COPY_WAIT_SECS 10
+#define AVD_FUSE_SUPER_MAGIC 0x65735546L
+#ifndef MFD_NOEXEC_SEAL
+#define MFD_NOEXEC_SEAL 0x0008U
+#endif
 
-  if (!compiled_rules) {
-    out->inconclusive = true;
-    return;
+static pthread_mutex_t fuse_copy_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t fuse_copy_cond = PTHREAD_COND_INITIALIZER;
+static int fuse_copies;
+
+static bool fd_on_fuse(int fd) {
+  struct statfs sfs;
+
+  return fstatfs(fd, &sfs) == 0 && (long)sfs.f_type == AVD_FUSE_SUPER_MAGIC;
+}
+
+/* Takes one of the AVD_FUSE_COPIES places, waiting a while for it. */
+static bool fuse_copy_begin(void) {
+  struct timespec until;
+  bool ok;
+
+  clock_gettime(CLOCK_REALTIME, &until);
+  until.tv_sec += AVD_FUSE_COPY_WAIT_SECS;
+  pthread_mutex_lock(&fuse_copy_lock);
+  while (fuse_copies >= AVD_FUSE_COPIES &&
+         pthread_cond_timedwait(&fuse_copy_cond, &fuse_copy_lock, &until) == 0)
+    ;
+  ok = fuse_copies < AVD_FUSE_COPIES;
+  if (ok)
+    fuse_copies++;
+  pthread_mutex_unlock(&fuse_copy_lock);
+  return ok;
+}
+
+static void fuse_copy_end(void) {
+  pthread_mutex_lock(&fuse_copy_lock);
+  fuse_copies--;
+  pthread_cond_signal(&fuse_copy_cond);
+  pthread_mutex_unlock(&fuse_copy_lock);
+}
+
+/* Copies up to `max` bytes of `fd` into a new memfd and seals it, so that the
+ * worker can only read it. Returns the memfd, or -1 with errno set: EFBIG when
+ * the file is longer than `max`, ETIMEDOUT when reading it took longer than
+ * `max_secs` (checked between reads). Reads to the end of the file instead of
+ * trusting st_size, which a FUSE server makes up. Leaves fd's offset alone. */
+static int copy_to_memfd(int fd, size_t max, int max_secs) {
+  struct timespec t0, t;
+  char *buf;
+  size_t total = 0;
+  int mfd, err = 0;
+
+  /* NOEXEC_SEAL implies ALLOW_SEALING. Kernels before 6.3 do not know it. */
+  mfd = memfd_create("avd-scan", MFD_CLOEXEC | MFD_NOEXEC_SEAL);
+  if (mfd < 0 && errno == EINVAL)
+    mfd = memfd_create("avd-scan", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  if (mfd < 0)
+    return -1;
+  buf = malloc(64 * 1024);
+  if (!buf)
+    err = ENOMEM;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  while (!err) {
+    ssize_t n = pread(fd, buf, 64 * 1024, (off_t)total);
+    ssize_t off = 0;
+
+    if (n == 0)
+      break;
+    if (n < 0) {
+      if (errno != EINTR)
+        err = errno;
+      continue;
+    }
+    if ((size_t)n > max - total) {
+      err = EFBIG;
+      break;
+    }
+    while (off < n && !err) {
+      ssize_t w = write(mfd, buf + off, (size_t)(n - off));
+
+      if (w > 0)
+        off += w;
+      else if (w == 0)
+        err = EIO;
+      else if (errno != EINTR)
+        err = errno;
+    }
+    total += (size_t)n;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    if (!err && t.tv_sec - t0.tv_sec > max_secs)
+      err = ETIMEDOUT;
   }
-  printf("avd: %sscan \"%s\" pid=%u sha256=%s\n",
-         on_demand ? "on-demand " : "", path, pid, hash[0] ? hash : "(unknown)");
+  free(buf);
+  if (!err && fcntl(mfd, F_ADD_SEALS,
+                    F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK |
+                        F_SEAL_SEAL) != 0)
+    err = errno;
+  if (err) {
+    close(mfd);
+    errno = err;
+    return -1;
+  }
+  return mfd;
+}
+
+/* One scan of `fd` in this thread's worker, which is spawned or recycled as
+ * needed. False (logged) when there is no verdict. */
+static bool scan_in_worker(int fd, const char *path, struct ps_verdict *v) {
+  struct ps_spawn_info si;
+  const char *why = "";
 
   if (!privsep_w_init) {
     ps_worker_init(&privsep_w);
@@ -3533,21 +3637,85 @@ static void analyze_in_worker(int fd, const char *path, const char *hash,
               "detail %d%s%s) - result inconclusive\n",
               path, (int)st, (unsigned)si.reason, si.detail,
               si.why[0] ? ", " : "", si.why);
-      out->inconclusive = true;
-      return;
+      return false;
     }
     privsep_w_scans = 0;
   }
   privsep_w_scans++;
 
-  if (!ps_client_scan(&privsep_cl, &privsep_w, fd, AVD_PRIVSEP_SCAN_WAIT_MS,
-                      &v, &why)) {
+  if (!ps_client_scan(&privsep_cl, &privsep_w, fd, AVD_PRIVSEP_SCAN_WAIT_MS, v,
+                      &why)) {
     /* The worker has been killed and its socket dropped. This is either a
      * bug or an exploit attempt, so it is logged as loudly as a scan error. */
     fprintf(stderr,
             "avd: privsep: scan of \"%s\" failed: %s - worker replaced, "
             "result inconclusive\n",
             path, why);
+    return false;
+  }
+  return true;
+}
+
+/* Second attempt, with a copy in memory, for a file on FUSE that the worker
+ * could not scan. Same contract as scan_in_worker(). A file too big to copy
+ * keeps its inconclusive verdict but is reported as over the limit, like any
+ * other file that is not scanned because of its size. */
+static bool rescan_fuse_copy(int fd, const char *path, struct ps_verdict *v) {
+  bool ok = true;
+  int mfd;
+
+  if (!fuse_copy_begin()) {
+    fprintf(stderr,
+            "avd: privsep: \"%s\" is on FUSE and was not copied for the "
+            "worker: %d copies already in progress\n",
+            path, AVD_FUSE_COPIES);
+    return true;
+  }
+  mfd = copy_to_memfd(fd, MAX_FUZZY_TLSH_FILE_SIZE,
+                      AVD_PRIVSEP_SCAN_WAIT_MS / 1000);
+  if (mfd >= 0) {
+    ok = scan_in_worker(mfd, path, v);
+    close(mfd);
+  } else {
+    if (errno == EFBIG)
+      v->over_limit = 1;
+    fprintf(stderr,
+            "avd: privsep: \"%s\" is on FUSE and could not be copied for the "
+            "worker: %s\n",
+            path, strerror(errno));
+  }
+  fuse_copy_end();
+  return ok;
+}
+
+/* Parent side of analyze_content(): same contract, same `out`, but the
+ * parsing happens in this thread's worker. The log lines that analyze_content()
+ * writes are re-created here from the validated verdict, where the worker
+ * cannot write them. */
+static void analyze_in_worker(int fd, const char *path, const char *hash,
+                              uint32_t pid, bool on_demand,
+                              struct scan_result *out) {
+  struct ps_verdict v;
+  struct timespec t0, t1;
+
+  if (!compiled_rules) {
+    out->inconclusive = true;
+    return;
+  }
+  printf("avd: %sscan \"%s\" pid=%u sha256=%s\n",
+         on_demand ? "on-demand " : "", path, pid, hash[0] ? hash : "(unknown)");
+
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  if (!scan_in_worker(fd, path, &v)) {
+    out->inconclusive = true;
+    return;
+  }
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  /* A worker that may not read the file fails at once. One that took as long
+   * as YARA's timeout could read it, and would time out on a copy as well. */
+  if (v.inconclusive && !v.over_limit &&
+      t1.tv_sec - t0.tv_sec < SCAN_TIMEOUT_SECS - 1 && fd_on_fuse(fd) &&
+      !rescan_fuse_copy(fd, path, &v)) {
     out->inconclusive = true;
     return;
   }
