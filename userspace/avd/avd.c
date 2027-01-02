@@ -6665,6 +6665,12 @@ int main(int argc, char **argv) {
   const char *corpus_file = DEFAULT_CORPUS_FILE;
   const char *tlsh_corpus_file = DEFAULT_TLSH_CORPUS_FILE;
 
+  /* Under systemd stdout is a socket, which stdio block-buffers: line-buffer
+   * it, so that a log line appears when it is written and is not lost if avd
+   * is killed. Here, before any output: once stdout has been written to, glibc
+   * goes on filling its old buffer (4 KiB) before the new mode counts. */
+  setvbuf(stdout, NULL, _IOLBF, 0);
+
   if (argc > 1)
     rules_dir = argv[1];
   else if (getenv("AVD_RULES_DIR"))
