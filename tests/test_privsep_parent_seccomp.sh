@@ -137,7 +137,8 @@ static uint32_t run(int nr, uint64_t a0, uint64_t a1, uint64_t a2) {
  * neighbours glibc may pick instead (readv/writev, *at forms, ppoll, statx,
  * accept4, the time and id getters, and stat/lstat, which glibc before 2.33
  * uses), plus brk/mremap/rseq/sched_yield, plus lgetxattr for the directory
- * trust check's ACL probe and fstatfs for restore's filesystem check. */
+ * trust check's ACL probe, fstatfs for restore's filesystem check and
+ * fremovexattr for the ACL a restored copy inherits. */
 static bool want_plain(int nr) {
     switch (nr) {
     case SYS_read: case SYS_write: case SYS_readv: case SYS_writev:
@@ -145,7 +146,7 @@ static bool want_plain(int nr) {
     case SYS_fcntl: case SYS_fstat: case SYS_newfstatat: case SYS_statx:
     case SYS_stat: case SYS_lstat:
     case SYS_getdents64: case SYS_readlink: case SYS_readlinkat:
-    case SYS_lgetxattr: case SYS_fstatfs:
+    case SYS_lgetxattr: case SYS_fstatfs: case SYS_fremovexattr:
     case SYS_open: case SYS_openat: case SYS_mkdir: case SYS_mkdirat:
     case SYS_chmod: case SYS_fchmod: case SYS_fchmodat: case SYS_fchown:
     case SYS_linkat: case SYS_rename: case SYS_renameat: case SYS_renameat2:
@@ -781,6 +782,9 @@ static int c_ordinary(void) {
     if (fd < 0) return 1;
     if (write(fd, "abc", 3) != 3 || fsync(fd) != 0) return 2;
     if (pread(fd, buf, 3, 0) != 3 || memcmp(buf, "abc", 3)) return 3;
+    if (fremovexattr(fd, "system.posix_acl_access") != 0 &&
+        errno != ENODATA && errno != ENOTSUP)
+        return 10;
     if (fchmod(fd, 0640) != 0) return 4;
     close(fd);
     if (unlink(tmpl) != 0) return 5;
