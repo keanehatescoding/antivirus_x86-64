@@ -1834,6 +1834,7 @@ static bool av_task_is_chrooted(void) {
 struct av_fileopen_work {
   struct work_struct work;
   struct pid *target_pid;
+  struct file *tool; /* av_behavior_hold_account_tool(), or NULL */
   pid_t pid; /* tgid, not thread id - behavior.c keys by thread group */
   int flags;
   enum av_path_class cls; /* verdict from the entry-rendered path */
@@ -1874,6 +1875,15 @@ static void av_fileopen_work_fn(struct work_struct *w) {
     char *rendered = d_path(&fw->path, buf, PATH_MAX);
 
     if (!IS_ERR(rendered)) {
+      /* Account tools open /etc/passwd and then rename a new one over it.
+       * Without the suffix it is still recognised as an account file. */
+      if (fw->tool && d_unlinked(fw->path.dentry)) {
+        size_t len = strlen(rendered);
+        size_t suffix = strlen(" (deleted)");
+
+        if (len > suffix && !strcmp(rendered + len - suffix, " (deleted)"))
+          rendered[len - suffix] = '\0';
+      }
       abs_path = rendered;
       render_ok = true;
     }
@@ -1920,7 +1930,7 @@ static void av_fileopen_work_fn(struct work_struct *w) {
    * drop a chrooted /etc/passwd (rendered under /dev/) or turn
    * /documents/fN into a fake cache path under /.cache/rootfs/. */
   av_behavior_check_openat_preclassified(fw->pid, abs_path, fw->flags,
-                                         fw->target_pid, cls,
+                                         fw->target_pid, fw->tool, cls,
                                          pseudo, fw->noise,
                                          fw->path_hash, fw->created,
                                          fw->unlink_identity,
@@ -1929,6 +1939,8 @@ static void av_fileopen_work_fn(struct work_struct *w) {
                                          fw->observed);
   kfree(buf);
   path_put(&fw->path);
+  if (fw->tool)
+    fput(fw->tool);
   put_pid(fw->target_pid);
   kfree(fw);
   av_work_release();
@@ -2278,6 +2290,7 @@ static int exit_file_open(struct kretprobe_instance *ri,
   /* The group: a thread that exits right after its open must not take the
    * target with it. */
   fw->target_pid = get_pid(task_tgid(current));
+  fw->tool = av_behavior_hold_account_tool();
   fw->pid = obs->pid;
   fw->flags = obs->flags;
   fw->cls = obs->cls;
@@ -2678,6 +2691,7 @@ struct av_remove_work {
   struct work_struct work;
   struct pid *target_pid; /* the thread group: an io_uring worker thread
                            * may be the one running, and may exit first */
+  struct file *tool; /* av_behavior_hold_account_tool(), or NULL */
   struct path dir; /* pinned only if `late`; released by the worker */
   bool late;       /* av_task_is_chrooted(): render from outside too */
   char path[AV_EVENT_PATH_MAX];
@@ -2703,7 +2717,9 @@ static void av_remove_work_fn(struct work_struct *w) {
     }
     path_put(&rw->dir);
   }
-  av_behavior_check_unlink(rw->path, rw->target_pid);
+  av_behavior_check_unlink(rw->path, rw->target_pid, rw->tool);
+  if (rw->tool)
+    fput(rw->tool);
 
   put_pid(rw->target_pid);
   kfree(rw);
@@ -2743,6 +2759,7 @@ static int schedule_remove_work(const struct path *dir,
     path_get(&rw->dir);
   }
   rw->target_pid = get_pid(task_tgid(current));
+  rw->tool = av_behavior_hold_account_tool();
   INIT_WORK(&rw->work, av_remove_work_fn);
   queue_work(av_wq, &rw->work);
   return 0;
@@ -2768,6 +2785,7 @@ static int handler_pre_path_rmdir(struct kprobe *p, struct pt_regs *regs) {
 struct av_rename_work {
   struct work_struct work;
   struct pid *target_pid; /* the thread group, as in av_remove_work */
+  struct file *tool;      /* as in av_remove_work */
   pid_t pid;              /* tgid - behavior.c keys by thread group */
   u64 process_cookie;     /* renaming thread group's leader start_time,
                            * captured at probe time like the open probe's:
@@ -2802,8 +2820,10 @@ static void av_rename_work_fn(struct work_struct *w) {
     path_put(&rw->new_dir);
   }
   av_behavior_check_rename(rw->pid, rw->oldpath, rw->newpath, rw->old_outside,
-                           rw->new_outside, rw->target_pid,
+                           rw->new_outside, rw->target_pid, rw->tool,
                            rw->process_cookie);
+  if (rw->tool)
+    fput(rw->tool);
   kfree(rw->new_outside);
   kfree(rw->old_outside);
 
@@ -2855,6 +2875,7 @@ static int handler_pre_path_rename(struct kprobe *p, struct pt_regs *regs) {
   rw->pid = task_tgid_nr(current);
   rw->process_cookie = current->group_leader->start_time;
   rw->target_pid = get_pid(task_tgid(current));
+  rw->tool = av_behavior_hold_account_tool();
   INIT_WORK(&rw->work, av_rename_work_fn);
   queue_work(av_wq, &rw->work);
   return 0;

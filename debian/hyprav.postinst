@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+# Before the systemd-sysusers call that debhelper adds below: an av.ko from
+# before #359 would kill it, and the package would stay half-configured.
+if [ "$1" = configure ]; then
+    /usr/lib/hyprav/create-users
+fi
+
+#DEBHELPER#
+
+exit 0

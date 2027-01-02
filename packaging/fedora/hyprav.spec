@@ -170,6 +170,7 @@ install -dm700 %{buildroot}%{_localstatedir}/lib/av-quarantine
 install -D -m644 packaging/hyprav.sysusers %{buildroot}/usr/lib/sysusers.d/hyprav.conf
 install -D -m644 packaging/hyprav-modprobe.conf %{buildroot}/usr/lib/modprobe.d/hyprav.conf
 install -D -m755 packaging/apply-ioc-group.sh %{buildroot}/usr/lib/hyprav/apply-ioc-group
+install -D -m755 packaging/create-users.sh %{buildroot}/usr/lib/hyprav/create-users
 
 install -dm755 %{buildroot}%{_usrsrc}/hyprav-av-%{version}
 cp -r av/* %{buildroot}%{_usrsrc}/hyprav-av-%{version}/
@@ -197,11 +198,13 @@ make -C userspace/av-gui install DESTDIR=%{buildroot} PREFIX=%{_prefix}
 
 %post
 %systemd_post avd.service
-# Create the hyprav trusted-reader group now (#143): the sysusers file
-# above is the declarative record for image builds, while this covers
-# a plain `rpm -i` on a system where no sysusers trigger has run yet.
-# Idempotent - getent passes on upgrade/reinstall when it exists.
-getent group hyprav >/dev/null || groupadd -r hyprav || :
+
+%posttrans
+# The accounts from sysusers.d/hyprav.conf, in case rpm has not created them:
+# an rpm without sysusers support, or a module from before #359 that killed
+# systemd-sysusers. In %%posttrans because hyprav-dkms has built the new module
+# by then. Does nothing when they exist.
+/usr/lib/hyprav/create-users || :
 
 %preun
 %systemd_preun avd.service
@@ -226,6 +229,7 @@ dkms remove -m hyprav-av -v %{version} --all || :
 /usr/lib/sysusers.d/hyprav.conf
 /usr/lib/modprobe.d/hyprav.conf
 /usr/lib/hyprav/apply-ioc-group
+/usr/lib/hyprav/create-users
 %dir %{_sysconfdir}/hyprav
 %dir %{_sysconfdir}/hyprav/rules
 %config(noreplace) %{_sysconfdir}/hyprav/rules/*.yar

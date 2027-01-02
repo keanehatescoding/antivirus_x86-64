@@ -82,6 +82,11 @@ echo "### test_path_class.sh (which paths are killed for, logged or ignored, #33
 "$REPO_ROOT/tests/test_path_class.sh" || FAIL=1
 
 echo
+echo "### test_create_users.sh (packages create their users with av.ko loaded, #359) ###"
+# Runs packaging/create-users.sh with stub commands; no module, no root.
+"$REPO_ROOT/tests/test_create_users.sh" || FAIL=1
+
+echo
 echo "### test_quarantine_dirfd.sh (quarantine created through the pinned dirfd, #231) ###"
 # Same no-root-needed reasoning as test_sha256.sh above - pure
 # source-level greps, no module, no VM.

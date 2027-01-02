@@ -1103,6 +1103,10 @@ fanotify 29 and 34). Two limits:
   `hyprav-scan` (declared in `packaging/hyprav.sysusers` and its Debian twin)
   and **refuses to start** if the user is missing or is root, or if the
   spawner cannot be started. It never falls back to scanning as root.
+  The packages create the user. If an av.ko from before #359 is loaded during
+  the upgrade, it would kill `systemd-sysusers`, so
+  `packaging/create-users.sh` unloads the module for a moment and puts it back
+  with its settings.
 - The spawner is forked in the window the design names: after
   `load_tlsh_corpus()`, while single-threaded, before `nl_socket_alloc()`.
   stdio is flushed first so no buffered output is duplicated into the spawner

@@ -35,6 +35,11 @@ case "$1" in
             dkms add -m hyprav-av -v "$DKMS_VER" || true
             dkms autoinstall -m hyprav-av -v "$DKMS_VER" || true
         fi
+        # hyprav's postinst may have run first and unloaded the old module
+        # with no new one to load yet. Finish what it started.
+        if [ -d /run/hyprav-upgrade ] && [ -x /usr/lib/hyprav/create-users ]; then
+            /usr/lib/hyprav/create-users
+        fi
         ;;
 esac
 

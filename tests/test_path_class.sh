@@ -18,8 +18,9 @@ WORK="$(mktemp -d -- /tmp/av_path_class.XXXXXX)" || exit 1
 trap 'rm -rf "$WORK"' EXIT
 
 awk '
-  /^static const char \*const (sensitive_etc_files|sensitive_path_substrings|sensitive_path_prefixes|log_only_path_prefixes)\[\]/ {p=1}
-  /^static bool (path_has_bounded_substring|path_has_prefix_in)\(/ {p=1}
+  /^static const char \*const (sensitive_etc_files|account_tools|account_tool_dirs|sensitive_path_substrings|sensitive_path_prefixes|log_only_path_prefixes)\[\]/ {p=1}
+  /^static bool (path_has_bounded_substring|path_has_prefix_in|path_is_account_file|only_account_files|name_is_account_tool|path_is_account_tool)\(/ {p=1}
+  /^static const char \*path_basename\(/ {p=1}
   /^bool av_behavior_path_is_credential\(/ {p=1}
   /^enum av_path_class av_behavior_classify_(unrooted_)?path\(/ {p=1}
   p {print}
@@ -27,7 +28,7 @@ awk '
 ' "$SRC" >"$WORK/fn.inc"
 awk '/^enum av_path_class \{/{p=1} p{print} p&&/^}/{exit}' \
   "$ROOT/av/behavior.h" >"$WORK/enum.inc"
-if [ "$(grep -c '^}' "$WORK/fn.inc")" -ne 9 ] || ! [ -s "$WORK/enum.inc" ]; then
+if [ "$(grep -c '^}' "$WORK/fn.inc")" -ne 16 ] || ! [ -s "$WORK/enum.inc" ]; then
   echo "FAIL: could not extract the path classifier from $SRC"
   exit 1
 fi
@@ -109,6 +110,46 @@ static const struct {
     {"/boot/vmlinuz-linux", false},
 };
 
+/* Whether account files are all there is to kill for. NULLs are names that a
+ * rename does not have. */
+static const struct {
+  const char *names[3];
+  bool want;
+} account_cases[] = {
+    {{"/etc/passwd"}, true},
+    {{"/etc/gshadow-"}, true},
+    {{"/etc/passwd+", "/etc/passwd"}, true},
+    {{"/etc/.#gshadow-Xy", "/etc/gshadow-"}, true},
+    {{"/etc/shadow", "/etc/shadow-", "/tmp/rootfs/etc/shadow-"}, true},
+    {{"/etc/sudoers"}, false},
+    {{"/etc/passwd", "/etc/sudoers"}, false},
+    {{"/etc/passwd", "/etc/sudoers.d/99-x"}, false},
+    {{"/root/.ssh/key", "/etc/passwd"}, false},
+    {{"/etc/passwd", NULL, "/root/.ssh/etc/passwd"}, false},
+    {{"/root/.ssh/etc/passwd"}, false},
+    {{"/etc/sudoers.d/etc/passwd"}, false},
+    {{"/etc/hosts"}, false},
+};
+
+static const struct {
+  const char *path;
+  bool want;
+} tool_cases[] = {
+    {"/usr/bin/systemd-sysusers", true},
+    {"/usr/sbin/useradd", true},
+    {"/sbin/groupadd", true},
+    {"/usr/bin/passwd", true},
+    {"/usr/bin/passwd2", false},
+    {"/usr/bin/pass", false},
+    {"/usr/local/bin/passwd", false},
+    {"/tmp/usr/bin/passwd", false},
+    {"/usr/bin/x/passwd", false},
+    {"/usr/bin/", false},
+    {"/usr/bin/passwd (deleted)", false},
+    {"passwd", false},
+    {"/usr/bin/tee", false},
+};
+
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   static const char *const names[] = {"normal", "log", "kill"};
@@ -147,6 +188,25 @@ int main(void) {
            got == credential_cases[i].want ? "PASS" : "FAIL", path,
            got ? "" : "not ");
     fails += got != credential_cases[i].want;
+  }
+  total += ARRAY_SIZE(account_cases) + ARRAY_SIZE(tool_cases);
+  for (i = 0; i < ARRAY_SIZE(account_cases); i++) {
+    const char *const *n = account_cases[i].names;
+    bool got = only_account_files(n, 3);
+
+    printf("  %s: \"%s\" + \"%s\" + \"%s\": %s\n",
+           got == account_cases[i].want ? "PASS" : "FAIL", n[0],
+           n[1] ? n[1] : "", n[2] ? n[2] : "",
+           got ? "only account files" : "not only account files");
+    fails += got != account_cases[i].want;
+  }
+  for (i = 0; i < ARRAY_SIZE(tool_cases); i++) {
+    bool got = path_is_account_tool(tool_cases[i].path);
+
+    printf("  %s: \"%s\" is %san account tool\n",
+           got == tool_cases[i].want ? "PASS" : "FAIL", tool_cases[i].path,
+           got ? "" : "not ");
+    fails += got != tool_cases[i].want;
   }
   printf("path class tests: %u passed, %u failed\n", total - fails,
          fails);

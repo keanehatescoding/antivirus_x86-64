@@ -1,0 +1,12 @@
+# After systemd's own sysusers hook (20-) and the dkms build (70-): see
+# /usr/lib/hyprav/create-users.
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/lib/sysusers.d/hyprav.conf
+
+[Action]
+Description = Checking the HyprAV system accounts...
+When = PostTransaction
+Exec = /usr/lib/hyprav/create-users

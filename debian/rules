@@ -59,6 +59,7 @@ override_dh_auto_install:
 	# installed explicitly.
 	install -D -m644 packaging/hyprav-modprobe.conf $(CURDIR)/debian/hyprav/usr/lib/modprobe.d/hyprav.conf
 	install -D -m755 packaging/apply-ioc-group.sh $(CURDIR)/debian/hyprav/usr/lib/hyprav/apply-ioc-group
+	install -D -m755 packaging/create-users.sh $(CURDIR)/debian/hyprav/usr/lib/hyprav/create-users
 
 # dh_fixperms (standard part of the dh sequence) normalizes every
 # shipped directory back toward 0755 regardless of what
