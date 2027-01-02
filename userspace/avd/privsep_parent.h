@@ -180,6 +180,9 @@ static const int ps_allow_parent[] = {
     /* fstatfs: lease_sees_mappings() checks the filesystem of a quarantined
      * file before a restore puts set-uid/set-gid back. Descriptor only. */
     SYS_fstatfs, SYS_open, SYS_openat,
+    /* memfd_create: copy_to_memfd(), for a file on FUSE that only root may
+     * stat. No way to run code: execve and PROT_EXEC stay refused. */
+    SYS_memfd_create,
     SYS_mkdir, SYS_mkdirat, SYS_chmod, SYS_fchmod, SYS_fchmodat, SYS_fchown,
     SYS_linkat, SYS_rename, SYS_renameat, SYS_renameat2, SYS_unlink,
     SYS_unlinkat, SYS_fsync, SYS_fdatasync,

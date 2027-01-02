@@ -610,6 +610,32 @@ so it cannot be misattributed to `AVD_PRIVSEP_DATA_HEADROOM_MB`. A
 quarantine and is not cached. The deterministic over-limit case described
 below is the one exception. This regression is tracked in #257.
 
+#### Files only root may read
+
+Reading through a passed descriptor is not always enough. On a FUSE filesystem
+mounted without `allow_other`, the kernel answers `fstat()` with `EACCES` for
+every user but the one who mounted it, whoever opened the descriptor. libyara
+calls `fstat()` before it maps the file, so a worker running as `hyprav-scan`
+cannot scan a file on a mount made by root, and the file used to pass as
+`CLEAN` plus `inconclusive` (#361). `read()` and `pread()` on the descriptor
+have no such check.
+
+When a worker returns an inconclusive result for a file on FUSE
+(`fstatfs()`), without having used up YARA's timeout, the parent copies the
+file into a sealed memfd and has the worker scan that. The parent only copies
+bytes; it parses nothing. A mount that the worker can read costs nothing
+extra. The limits:
+
+- a file over `MAX_FUZZY_TLSH_FILE_SIZE` (256 MiB) is not copied. It is treated
+  like a file past the scan cap, see "Over-limit policy"
+- at most two copies exist at once. A scan that waits more than 10 seconds for
+  a place stays inconclusive, which is logged
+- a copy that takes longer than a worker may is given up, also logged
+
+A mount made by an ordinary user is not covered. Root cannot open files on it
+at all, so neither mode can scan them. At exec the module logs such a file as
+`event=unverified`.
+
 ### Over-limit policy
 
 An `inconclusive` result has two distinct causes and they are no longer
@@ -909,7 +935,8 @@ forms, `ppoll`, `statx`, `accept4`, the time and id getters, `brk`,
 restore). Two more only show up under load on some glibc versions, so a short
 trace misses them: `sysinfo`, which `qsort()` before glibc 2.37 calls when it
 sorts a large quarantine listing, and `sched_getaffinity`, which `malloc()` in
-unpatched glibc 2.35 calls to count CPUs when many threads allocate. The rest
+unpatched glibc 2.35 calls to count CPUs when many threads allocate.
+`memfd_create` is for the copy described in "Files only root may read". The rest
 of the filter checks arguments:
 
 | Call | Allowed |

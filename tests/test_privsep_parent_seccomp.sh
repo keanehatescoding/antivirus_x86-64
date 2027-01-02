@@ -145,7 +145,7 @@ static bool want_plain(int nr) {
     case SYS_fcntl: case SYS_fstat: case SYS_newfstatat: case SYS_statx:
     case SYS_stat: case SYS_lstat:
     case SYS_getdents64: case SYS_readlink: case SYS_readlinkat:
-    case SYS_lgetxattr: case SYS_fstatfs:
+    case SYS_lgetxattr: case SYS_fstatfs: case SYS_memfd_create:
     case SYS_open: case SYS_openat: case SYS_mkdir: case SYS_mkdirat:
     case SYS_chmod: case SYS_fchmod: case SYS_fchmodat: case SYS_fchown:
     case SYS_linkat: case SYS_rename: case SYS_renameat: case SYS_renameat2:
@@ -222,7 +222,7 @@ int main(void) {
             SYS_setuid, SYS_setresuid, SYS_setgid, SYS_ptrace, SYS_mount,
             SYS_umount2, SYS_bpf, SYS_seccomp, SYS_unshare, SYS_setns,
             SYS_init_module, SYS_finit_module, SYS_kexec_load,
-            SYS_open_by_handle_at, SYS_process_vm_writev, SYS_memfd_create,
+            SYS_open_by_handle_at, SYS_process_vm_writev,
             SYS_ioctl, SYS_pipe, SYS_pipe2, SYS_chown, SYS_lchown,
             SYS_fchownat, SYS_symlink, SYS_link, SYS_mknod, SYS_chroot,
             SYS_pivot_root, SYS_reboot, SYS_tkill, SYS_rt_sigqueueinfo,
